@@ -25,6 +25,10 @@ pub fn retry_decision(
 ) -> RetryDecision {
     let attempt = call.args["attempt"].as_u64().unwrap_or(1);
     match class {
+        // A hand-out records each place's deadline, then relinquishes the item.
+        AskError::Quota if call.args["route_quota"] == true => quota_reset_ms(error)
+            .filter(|time| *time > now)
+            .map_or(RetryDecision::None, RetryDecision::ReleaseLongQuota),
         AskError::Quota if call.args["has_fallback"] != true => {
             match quota_reset_ms(error).filter(|time| *time > now) {
                 Some(time) if time.saturating_sub(now) <= QUOTA_WAIT_CAP_MS => {
@@ -138,5 +142,22 @@ mod tests {
             let error = format!(r#"{{"reset_at_ms":{reset}}}"#);
             assert_eq!(retry_decision(&call, AskError::Quota, &error, 0, "fixed"), expected);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hand_out_reports_quota_without_waiting_even_with_a_fallback() {
+    for (has_fallback, reset, expected) in [
+        (true, 4_102_444_800_000u64, RetryDecision::ReleaseLongQuota(4_102_444_800_000)),
+        (false, 4_102_444_800_000, RetryDecision::ReleaseLongQuota(4_102_444_800_000)),
+        (false, 1_798_000_000_000, RetryDecision::None),
+    ] {
+        let call = PendingCall {
+            key: "ask".into(), kind: "agent.ask".into(), issued_rev: 0,
+            args: serde_json::json!({"route_quota":true, "has_fallback":has_fallback}),
+        };
+        let error = format!(r#"usage limit reached {{"reset_at_ms":{reset}}}"#);
+        assert_eq!(retry_decision(&call, AskError::Quota, &error, 1_799_000_000_000, "run"), expected);
     }
 }

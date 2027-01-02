@@ -105,8 +105,10 @@ impl WorkflowApplication {
         let decision = if retry_here && error.starts_with(super::opencode_model_quota::EXHAUSTED) {
             // The route should move now, not spend the ordinary retry budget on a
             // skipped place. Only a last place with release enabled needs a wake-up.
-            if call.args["has_fallback"] != true && call.args["release_long_quota"] == true {
-                quota_reset_ms(error).map(RetryDecision::ReleaseLongQuota)
+            if call.args["route_quota"] == true
+                || (call.args["has_fallback"] != true && call.args["release_long_quota"] == true)
+            {
+                quota_reset_ms(error).filter(|at| *at > now).map(RetryDecision::ReleaseLongQuota)
             } else {
                 None
             }
@@ -206,6 +208,7 @@ impl WorkflowApplication {
             "error": error,
             "unsent": unsent,
             "busy": unsent && busy.is_some(),
+            "quota": allow_retry && busy.is_none() && class == AskError::Quota,
         });
         if let Some(resets_at) = resets_at {
             failure["resetsAt"] = json!(resets_at);

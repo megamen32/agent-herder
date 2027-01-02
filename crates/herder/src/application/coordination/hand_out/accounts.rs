@@ -278,6 +278,21 @@ impl Slots {
         Ok(slots)
     }
 
+    pub(super) fn known_quota(&self, route: &[Place]) -> Vec<super::quota::Reset> {
+        route.iter().filter_map(|place| {
+            let limit = self.limits.get(place.model.as_deref()?)?;
+            let until = super::quota::reset(limit, self.now * 1000)?;
+            Some(super::quota::Reset { place: place.clone(), until })
+        }).collect()
+    }
+
+    pub(super) fn quota_recovered(&self, route: &[Place], task: &Task) -> bool {
+        let Some(slept_at) = task.goal.at.as_deref().and_then(super::super::channel::parse_due) else { return false };
+        route.iter().filter_map(|place| place.model.as_deref()).any(|model|
+            super::quota::recovered(&self.limits[model], slept_at, self.now * 1000)
+        )
+    }
+
     /// The places an item may begin at: those behind the mark of the time. With none the item
     /// waits, it never goes on to a place past its mark. An urgent item needs no mark.
     pub(in crate::application::coordination) fn fitting(&self, route: Vec<Place>, urgent: bool) -> Option<Vec<Place>> {

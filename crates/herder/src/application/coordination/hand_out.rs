@@ -12,6 +12,8 @@ use std::cmp::Reverse;
 mod accounts;
 mod ladder;
 mod pace;
+pub(crate) mod quota;
+pub(super) use quota::sleep_due;
 mod route;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
@@ -62,6 +64,8 @@ pub struct Start {
     #[serde(rename = "briefRevision")]
     pub brief_revision: String,
     pub route: Vec<Place>,
+    #[serde(flatten)]
+    quota: quota::QuotaRoute,
     /// The first places of the route in groups, one model and effort each: tried one by one from
     /// the same beginning until one solves the item.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -235,6 +239,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
             Standing::Held | Standing::Asked if is_busy(&task) && !slots.only_waits(topic, task) => busy += 1,
             Standing::Free => free.push((key, task, false)),
+            Standing::Later if quota::can_wake(channel, task, now_ms) => free.push((key, task, false)),
             Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
             _ => (),
         }
@@ -252,7 +257,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         if planner { route.retain(|place| place.members.is_empty()); }
         if route.is_empty() { return None; }
         let folder = resolve(models, topic, task)?;
-        let route = slots.fitting(in_folder(models, route, &folder), task.urgent)?;
+        let quota::Dispatchable { allowed: allowed_route, route, known: known_quota } = quota::dispatchable(
+            &slots, in_folder(models, route, &folder), task, planner, now_ms)?;
         let by_member = slots.by_member(&route);
         if full && !by_member { return None; }
         slots.take(&route);
@@ -263,8 +269,8 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
         planning |= planner;
         // New measurement places are not destinations for a policy-refusal retry.
         let refusal_route = refusal_names.map(|names| worker_models::project_route(models, topic, &names));
-        let away = refusal_route.as_deref().unwrap_or(&route).iter()
-            .filter(|place| !worker_models::gpt(models, place) && route.contains(place)).cloned().collect();
+        let (allowed_away, away) = quota::refusal_places(refusal_route.as_deref().unwrap_or(&allowed_route),
+            &allowed_route, &route, |place| worker_models::gpt(models, place));
         let router = if !planner && task.kind.is_none() {
             let prompt = router_prompt(models, task);
             let configured = models.router.as_ref();
@@ -282,6 +288,7 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
             prompt: if planner { planner::prompt(channel, topic, task, now_ms) } else { prompt(channel, topic, task, &lessons::advice(topic, task, fitting)) },
             brief_revision: brief_revision(&task.goal.text, task.goal.check.as_deref()),
             route,
+            quota: quota::QuotaRoute { allowed_route, allowed_away, known_quota },
             steps,
             away,
             router,
@@ -359,7 +366,7 @@ pub enum Ended {
     Broken,
     /// Its PR is a draft of which nothing was compiled or tested, and GitHub gave no answer either.
     Unchecked,
-    /// The last model of the route is out of quota until `until`: the item waits in the list, no run does.
+    /// Every allowed place is out of quota: the item waits in the list, no run does.
     Quota,
 }
 
@@ -374,7 +381,7 @@ pub struct Answer {
     /// A GPT model refused it as `cyber_policy`; the item keeps the mark.
     #[serde(default, rename = "gptRefused")]
     pub gpt_refused: bool,
-    /// With `quota`: when the provider lets the last model work again, in ms.
+    /// With `quota`: the first reset across all allowed places, in ms.
     #[serde(default)]
     pub until: Option<i64>,
 }
@@ -415,7 +422,7 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         Change { state, size: None, assignee: Some(to), note: format!("{note} (run {tries} of {RUNS} without a result): {result}"), due, tries: Some(tries) }
     };
     let free = |note| Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note, due: None, tries: None };
-    let due = answer.until.and_then(time);
+    let due = answer.until.filter(|until| *until > now_ms).and_then(time);
     match (answer.outcome, stronger) {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
@@ -425,8 +432,9 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         // No place answered, so it says nothing about the item and is not counted.
         (Ended::Unchecked, _) => Change { due: time(now_ms + NO_BUILDS_PAUSE_MS), tries: None, ..free(format!("Not compiled and not tested anywhere yet; go on in its draft PR: {result}")) },
         (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}"), due: None, tries: None },
-        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}"), due: None, tries: None },
+        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("No place started the work; the next run tries again: {result}"), due: None, tries: None },
         // Nobody holds it: with a `due` and no word about the assignee it would stay with the worker.
+        (Ended::Quota, _) if due.is_none() => free(format!("The quota reset has passed or is unknown; the next run tries again: {result}")),
         (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("No model had quota until {}: {result}", due.as_deref().unwrap_or("an unknown time")), due, tries: None },
     }
 }

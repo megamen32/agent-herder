@@ -91,6 +91,9 @@ fn a_quota_answer_frees_the_item_until_the_reset_unless_somebody_else_has_it() {
         let standing = |now| super::super::channel::standing(&channel, task, now);
         assert_eq!(standing(until - 1), super::super::channel::Standing::Later);
         assert_ne!(standing(until + 1), super::super::channel::Standing::Later);
+        let claim = serde_json::from_value(json!({"id":"a","from":"herder-hands-r1","state":"active"})).unwrap();
+        assert_eq!(clear_taken_quota_due(&channel, claim).due.as_deref(), Some(""));
+
     }
 }
 
@@ -106,6 +109,25 @@ fn a_gpt_refusal_is_kept_on_planned_items_too() {
             assert_eq!(channel.tasks["a"].without_gpt, kept, "{planned} {refused} {holder}");
         }
     }
+}
+
+#[test]
+fn a_proven_busy_route_is_free_for_the_next_minute() {
+    use super::super::channel::{Entry, Standing, render_entry, standing};
+    let original = concat!(
+        r#"{"type":"task","id":"a","from":"lead","text":"do a","size":"S","state":"active","assignee":"herder-hands-r0","at":"1970-01-01T00:00:00Z","tries":1}"#,
+        "\n",
+    );
+    let line: TaskLine = serde_json::from_value(json!({"id":"a","from":"herder-hands-r0"})).unwrap();
+    let no_effect = hand_out::Answer {
+        outcome: hand_out::Ended::Unsent, result: "GPT busy; GLM quota".into(),
+        again: 0, gpt_refused: false, until: None,
+    };
+    let ended = answered(&fold(original), line, Some(&no_effect), None, 0);
+    let channel = fold(&format!("{original}{}\n", render_entry(&Entry::Task(ended))));
+    let item = &channel.tasks["a"];
+    assert_eq!((item.due.as_deref(), item.assignee.as_deref(), item.tries), (None, None, 1));
+    assert_eq!(standing(&channel, item, 60_000), Standing::Free);
 }
 
 /// OpenAI warned the owner after 24 `cyber_policy` refusals: an item GPT refused never goes to GPT again.

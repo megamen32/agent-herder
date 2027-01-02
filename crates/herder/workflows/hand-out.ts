@@ -56,17 +56,6 @@ export function afterLook(w: Waiting, look: Look): Waiting | { note: string } {
   return { ...w, errors, delayMs: Math.min(w.delayMs * 2, rarest) };
 }
 
-// Pure: the last model of the route is out of quota for long: herder puts the item off until the reset.
-// `before` is what this run already has, so that the next worker goes on with its PR and opens no second one.
-export function quotaAnswer(error: unknown, route: any[], before?: { result?: string; pr?: string }): { outcome: "quota"; result: string; until: number } | undefined {
-  const until = (error as { resetsAt?: unknown })?.resetsAt;
-  if (typeof until !== "number" || !Number.isSafeInteger(until)) return undefined;
-  const names = route.filter(place => place.model).map(place => String(place.model)).join(", ") || "the configured route";
-  const pr = before?.pr ? ` Its PR is open, go on with it: ${before.pr}` : "";
-  const earlier = before ? `. Work was begun: ${String(before.result ?? "").slice(0, 600)}${pr}` : "";
-  return { outcome: "quota", result: names + earlier, until };
-}
-
 // Pure: what the checks of a PR say about the model that made it; undefined while they run.
 export function verdict(pull: Pick<GitPull, "state" | "checks">): "green" | "red" | undefined {
   if (pull.state === "MERGED") return "green";
@@ -200,6 +189,7 @@ export function failure(error: any): string {
 type Part = { members: string[] } | { models: any[] };
 
 type Place = { instance?: string; model?: string; members?: string[] };
+const placeKey = (place: Place) => JSON.stringify([place.instance ?? null, place.model ?? null, place.members ?? null]);
 
 // Keep the chosen accounts in order. A move is safe only when the old and new
 // places left over for that model can be paired unambiguously.
@@ -328,9 +318,8 @@ export function parts(route: any[]): Part[] {
 
 // Pure: the kind of an item only takes places away. The order, the chosen account included, is that of the start.
 export function keptPlaces(route: any[], judged: any[]): any[] {
-  const key = (place: any) => JSON.stringify([place.instance ?? null, place.model ?? null, place.members ?? null]);
-  const allowed = new Set(judged.map(key));
-  return route.filter(place => allowed.has(key(place)));
+  const allowed = new Set(judged.map(placeKey));
+  return route.filter(place => allowed.has(placeKey(place)));
 }
 
 // `args` may shorten the member limits and the look interval (tests); herder keeps the usual ones.
@@ -346,10 +335,17 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
     let route = start.route;
+    let allowed: Place[] = start.allowedRoute ?? route;
+    let judged: Place[] | undefined;
+    const known = start.planner ? [] : (start.knownQuota ?? []);
+    const attempts: Array<{ places: Place[]; resets: unknown[] }> = [];
+    const quotaAnswer = (before?: unknown) => known.length || attempts.some(attempt => attempt.resets.length)
+      ? decide("hand-out.quota", { route: allowed, known, attempts, before })
+      : null;
     let steps: any[][] = start.steps ?? [];
     if (start.router) {
       try {
-        const judged = await ask<any>(start.router.prompt, {
+        const kind = await ask<any>(start.router.prompt, {
           route: start.router.models.map((place: any) => ({ ...place, cwd: start.folder, retries: 0 })),
           schema: ROUTER_SCHEMA,
           maxMs: 90000,
@@ -359,14 +355,16 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           ...item,
           state: "active",
           assignee: start.me,
-          kindAnswer: `${judged.kind}: ${judged.reason}`,
+          kindAnswer: `${kind.kind}: ${kind.reason}`,
           kindBy: start.router.by,
         });
         const judgedRoute = saved.task?.route;
         if (typeof saved.task?.kind !== "string" || !Array.isArray(judgedRoute)) {
           await log(`router: ${start.id}: unknown kind; using usual route`);
         } else {
+          judged = judgedRoute;
           route = keptPlaces(start.route, judgedRoute);
+          allowed = keptPlaces(allowed, judgedRoute);
           steps = steps.map(step => keptPlaces(step, judgedRoute)).filter(step => step.length);
           if (!route.length) {
             await call("goal_set", { ...item, state: "open", assignee: "", note: "Router kind has no free place; the next pass tries again." });
@@ -382,14 +380,23 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const runner = (places: Place[]) => {
       let current = places;
       return async (prompt: string) => {
-        asked += 1;
-        if (asked > 1 || start.router) {
+        if (asked > 0 || start.router) {
           // Active is an open state: the holder gets the current route even when nothing changes.
           try { current = currentPlaces(current, await call("goal_set", { ...item, state: "active" })); }
           catch (_) { /* Keep the last known route when refresh fails. */ }
         }
-        const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
-        return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, coordinatorTopic: topic, releaseLongQuota: !start.planner });
+        const available: Place[] = known.length ? await decide("hand-out.available", { route: current, known }) : current;
+        if (!available.length) throw Object.assign(new Error("No available place in the route"), { unsent: true });
+        asked += 1;
+        const attempt = { places: available, resets: [] as unknown[] };
+        attempts.push(attempt);
+        const route = available.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
+        try {
+          return await ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, coordinatorTopic: topic, routeQuota: !start.planner });
+        } catch (error) {
+          attempt.resets = (error as any)?.quotaResets ?? [];
+          throw error;
+        }
       };
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
@@ -477,6 +484,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     // A GPT `cyber_policy` refusal: the item goes at once to the places that are not GPT (`start.away`),
     // and herder keeps the mark, so no later start or GPT account is asked again.
     let refused = false;
+    let unavailable: unknown;
+    const noEffect = (error: any) => error?.routeUnavailable ?? (error?.unsent === true);
     const walk = async (route: any[]) => {
       const all = parts(route);
       for (let n = 0; n < all.length && !answer; n++) {
@@ -485,7 +494,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           const said = await give(part.members, prompt);
           if (said.dotActionExport) dotActionExports.push(said.dotActionExport);
           if (said.gone) return "gone";
-          if (said.back) { prompt += `\n\nA member of the mail had this item before you: ${said.note}`; continue; }
+          if (said.back) { if (!said.member) unavailable = new Error(said.note); prompt += `\n\nA member of the mail had this item before you: ${said.note}`; continue; }
           answer = said;
         } else {
           const run = runner(part.models);
@@ -506,8 +515,13 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           // One model and effort after the other, each from the same beginning, until one solves it.
           for (const [n, step] of steps.entries()) {
             measured = true;
-            const said = await runner(step)(prompt + (n ? AFRESH : ""));
-            if (said.outcome === "done") { answer = said; break; }
+            try {
+              const said = await runner(step)(prompt + (n ? AFRESH : ""));
+              if (said.outcome === "done") { answer = said; break; }
+            } catch (error) {
+              if (start.planner || !noEffect(error) || /cyber_policy/i.test(String(error))) throw error;
+              unavailable = error;
+            }
           }
         }
         if (steps.length && !answer) {
@@ -521,9 +535,14 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         answer = undefined;
         const said = String(error).slice(0, 600);
         prompt += `\n\nA GPT model refused this item (cyber_policy); it is not asked on GPT again: ${said}`;
-        const away = start.away ?? [];
+        let away = start.away ?? [];
+        allowed = start.allowedAway ?? away;
+        if (judged) {
+          allowed = keptPlaces(allowed, judged);
+          away = keptPlaces(away, judged);
+        }
         if (away.length && await walk(away) === "gone") return { id: start.id, outcome: "gone" };
-        if (!away.length) answer = { outcome: "refused", result: `GPT refused it (cyber_policy) and no model that is not GPT has a place; it waits: ${said}` };
+        if (!allowed.length) answer = { outcome: "refused", result: `GPT refused it (cyber_policy) and no model that is not GPT has a place; it waits: ${said}` };
       }
       if (answer?.outcome === "done" && answer.pr && answer.checked === "nothing") {
         const rest = `${answer.result}\n${answer.pr}`;
@@ -538,11 +557,15 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         const note = start.awaited ? `\n${await merged(answer.pr)}` : "";
         answer = { ...answer, result: `${answer.result}\n${answer.pr}${note}` };
       }
-      if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
+      if (!answer) answer = await quotaAnswer() ?? (unavailable || start.knownQuota?.length || refused
+        ? { outcome: "unsent", result: unavailable ? failure(unavailable) : "No available place in the route" }
+        : { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() });
     } catch (error) {
-      // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
-      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
-      answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
+      // Quota and proven admission failures leave the item for the next run
+      // unless every allowed place has a known reset.
+      answer = noEffect(error)
+        ? await quotaAnswer(answer) ?? { outcome: "unsent", result: failure(error) }
+        : { outcome: "lost", result: failure(error) };
     }
     if (answer.outcome === "waits") {
       await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), dueForHandOut: true, note: `Waits, nothing to do until then: ${answer.result}` });

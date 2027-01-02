@@ -1,6 +1,6 @@
 use super::*;
 use crate::application::coordination::{
-    channel_store::ChannelStore, goals, hand_out, mailbox, worker_models::Place,
+    channel_store::ChannelStore, goals, hand_out, mailbox,
 };
 
 struct EditedItem {
@@ -37,20 +37,18 @@ impl ApplicationPort for EditedItem {
                     let text = task["text"].as_str().unwrap();
                     let check = task["check"].as_str().unwrap();
                     let run = arguments["runId"].as_str().unwrap();
-                    let start = hand_out::Start {
-                        planner: false,
-                        topic: "p".into(),
-                        id: "one".into(),
-                        me: format!("herder-hands-{run}"),
-                        folder: self.folder.clone(),
-                        prompt: format!("one: you do this one item of the shared list \"p\".\n\n{text}\n\nDone when: {check}"),
-                        brief_revision: hand_out::brief_revision(text, Some(check)),
-                        route: vec![Place { instance: "test-instance".into(), model: Some("test-model".into()), members: vec![] }],
-                        steps: vec![],
-                        away: vec![],
-                        router: None,
-                        awaited: false,
-                    };
+                    let start = json!({
+                        "planner": false,
+                        "topic": "p",
+                        "id": "one",
+                        "me": format!("herder-hands-{run}"),
+                        "folder": self.folder,
+                        "prompt": format!("one: you do this one item of the shared list \"p\".\n\n{text}\n\nDone when: {check}"),
+                        "briefRevision": hand_out::brief_revision(text, Some(check)),
+                        "route": [{"instance":"test-instance","model":"test-model"}],
+                        "away": [],
+                        "awaited": false,
+                    });
                     json!({"start":[start],"held":[]})
                 }
                 catalog::Request::Coordination { name, arguments } => self.goals(name, arguments),

@@ -114,7 +114,7 @@ fn hand_out_reports_the_last_dispatch_error_even_with_only_one_place() {
                 journal.insert(call.key, entry);
             }
         }
-        assert_eq!(report["outcome"], "lost", "{report}");
+        assert_eq!(report["outcome"], "unsent", "{report}");
         let result = report["result"].as_str().unwrap();
         let expected = places[..count].iter().map(|(instance, model, error)| format!("- {instance}/{model}: {error}")).collect::<Vec<_>>().join("\n");
         assert_eq!(result.split_once("\nPlaces tried:\n").map(|(_, details)| details), Some(expected.as_str()), "{result}");
@@ -169,7 +169,7 @@ fn the_free_judge_answer_is_read_by_the_engine_and_moves_the_item() {
 }
 
 #[test]
-fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
+fn a_terminal_quota_observation_defers_a_single_place_but_a_pending_retry_does_not() {
     for (action, expected_due) in [("fallback", true), ("retry", false)] {
         let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
         let start = json!({
@@ -189,6 +189,10 @@ fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
                 other => panic!("{other:?}"),
             };
             for call in calls {
+                if call.kind == "decide" {
+                    journal.insert(call.key, super::super::dispatch_decide::decision_entry(&call.args));
+                    continue;
+                }
                 let answer = match (call.kind.as_str(), call.args["tool"].as_str()) {
                     ("agent.ask", _) => {
                         asks += 1;
@@ -223,11 +227,77 @@ fn the_last_quota_model_holds_a_long_reset_but_waits_for_a_short_one() {
         if expected_due {
             let answer = &sets.last().unwrap()["answer"];
             assert_eq!(answer["until"], 4_102_444_800_000u64, "{sets:?}");
-            assert_eq!((&answer["outcome"], &answer["result"]), (&json!("quota"), &json!("opus")));
+            assert_eq!((&answer["outcome"], &answer["result"]), (&json!("quota"), &json!("i/opus")));
         } else {
             assert!(sets.iter().all(|args| args["answer"].is_null()));
             assert!(asks >= 2);
         }
+    }
+}
+
+#[test]
+fn quota_due_requires_every_allowed_place_and_uses_the_earliest_reset() {
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let early = 4_102_444_800_000u64;
+    let late = early + 86_400_000;
+    let model = |name| json!({"instance": "i", "model": name});
+    for (first, filtered, expected) in [
+        ("busy", false, None),
+        ("busy", true, None),
+        ("refused", false, None),
+        ("quota", false, Some(early)),
+        ("known", false, Some(early)),
+        ("free", false, None),
+    ] {
+        let first_model = if first == "free" { "deepseek-v4.1-flash-free" } else { "gpt-6.2" };
+        let route = json!([model(first_model), model("glm")]);
+        let start = json!({
+            "topic": "plan", "id": "one", "me": "herder-hands-job", "folder": "/", "prompt": "work",
+            "allowedRoute": route,
+            "route": if filtered { json!([model("glm")]) } else { route.clone() },
+            "knownQuota": if first == "known" { json!([{"place":model(first_model), "until":early}]) } else { json!([]) }
+        });
+        let mut journal = Journal::new();
+        let mut answer = Value::Null;
+        let mut asked = vec![];
+        for _ in 0..12 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Completed(_) => break,
+                StepResult::Suspended(calls) => calls,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                if call.kind == "decide" {
+                    journal.insert(call.key, super::super::dispatch_decide::decision_entry(&call.args));
+                    continue;
+                }
+                let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
+                    ("agent.ask", _) => {
+                        let name = call.args["model"].as_str().unwrap();
+                        asked.push(name.to_owned());
+                        let resets = if name == "glm" { Some(late) } else { (first == "quota").then_some(early) };
+                        let failure = json!({
+                            "action": "fallback", "error": if resets.is_some() { "quota exhausted" } else { first },
+                            "unsent": resets.is_none(), "busy": first == "busy" && name != "glm", "resetsAt": resets
+                        });
+                        journal.insert(call.key, JournalValue::Err {
+                            ok: false, error: format!("workflow_ask:{failure}"), issued_rev: 0, rev: 0
+                        });
+                        continue;
+                    }
+                    (_, Some("goal_list")) => json!({"start":[start]}),
+                    (_, Some("goal_set")) => {
+                        if let Some(told) = call.args["args"].get("answer") { answer = told.clone(); }
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                journal.insert(call.key, JournalValue::Ok { ok: true, value, issued_rev: 0, rev: 0 });
+            }
+        }
+        assert_eq!(answer["until"].as_u64(), expected, "{first}, {filtered}: {answer}");
+        assert_eq!(answer["outcome"], if expected.is_some() { "quota" } else { "unsent" }, "{first}: {answer}");
+        assert_eq!(asked.len(), if filtered || first == "known" { 1 } else { 2 }, "{first}: {asked:?}");
     }
 }
 
