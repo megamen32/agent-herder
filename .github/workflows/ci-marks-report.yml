@@ -1,0 +1,17 @@
+name: CI marks report
+# This is a scanner-only receipt on main, not a second PR gate.
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-marks-report
+

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { afterEach, expect, test, vi } from 'vitest';
-import main, { continuation, iso, jobCostLines, on, reason, superseded } from '../crates/herder/workflows/daily-check.js';
+import main, { ciMarksOverdueLine, continuation, iso, jobCostLines, on, reason, superseded } from '../crates/herder/workflows/daily-check.js';
 
 afterEach(() => vi.unstubAllGlobals());
 test('one item per open fault, independent probes and a letter even on recovery', async () => {
@@ -295,3 +295,12 @@ async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[
   });
   return {report:await main(),letters,calls};
 }
+
+test("daily check lists only confirmed overdue CI-mark receipts in one line", () => {
+  expect(ciMarksOverdueLine({ state: [
+    { key: "repo/a/main", value: { overdue: ["old", "old"], verifiedAt: 1 } },
+    { key: "repo/b/main", value: { overdue: ["not-verified"] } },
+    { key: "settings", value: { overdue: ["not-repo"], verifiedAt: 1 } },
+  ] })).toBe("CI-метки: сроки прошли (последние подтверждённые отчёты): a/main:old");
+  expect(ciMarksOverdueLine({ state: [] })).toBeUndefined();
+});

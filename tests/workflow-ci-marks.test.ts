@@ -1,5 +1,5 @@
-import { expect, test } from "vitest";
-import { plan, emptyState, type Report, type Mark, type Item } from "../crates/herder/workflows/ci-marks";
+import { expect, test, vi } from "vitest";
+import main, { plan, emptyState, type Report, type Mark, type Item } from "../crates/herder/workflows/ci-marks";
 
 const a = "a".repeat(40), b = "b".repeat(40), c = "c".repeat(40);
 const now = Date.parse("2027-01-02T00:00:00Z");
@@ -107,3 +107,56 @@ test("direction measure shows marks, lines, uses; absent direction and duplicate
   expect(action(run([m]), "one-harness-interface")).toBeUndefined();
 });
 
+test("planner has no dependency on Date in the deterministic workflow VM", () => {
+  vi.stubGlobal("Date", undefined);
+  try {
+    expect(action(run([mark({ by: "2027-01-03" })]))!.fields.note).toContain("Срочно");
+  } finally { vi.unstubAllGlobals(); }
+});
+
+test("saved workflow reads back synthetic main reports, files once and closes with exact removing SHA", async () => {
+  let snapshot = report([mark()]), revision = 0, writes = 0;
+  let stored: unknown = null;
+  const items = new Map<string, Item>();
+  vi.stubGlobal("now", async () => now);
+  vi.stubGlobal("sleep", async () => {});
+  vi.stubGlobal("state", {
+    get: async () => ({ repos: [{ repository: "megamen32/agent-herder", topic: "agent-herder", branch: "main" }] }),
+    list: async () => stored ? [{ key: "repo/megamen32/agent-herder", value: stored, revision }] : [],
+    set: async (_key: string, value: unknown, options: { expectedRevision: number }) => {
+      expect(options.expectedRevision).toBe(revision); stored = value; return { revision: ++revision };
+    },
+  });
+  const reader = vi.fn(async () => ({ exitCode: 0, stdout: JSON.stringify(snapshot), timedOut: false, truncated: false }));
+  vi.stubGlobal("exec", reader);
+  vi.stubGlobal("herder", async (tool: string, fields: Record<string, unknown>) => {
+    if (tool === "goal_list") return { tasks: [...items.values()] };
+    expect(tool).toBe("goal_set"); writes++;
+    const key = String(fields.id), old = items.get(key) ?? item(key, { from: "ci-marks" });
+    const updated = { ...old, ...fields } as Item; items.set(key, updated);
+    return { task: updated, changed: true };
+  });
+  try {
+    expect(await main({ source: "github", event: "push", payload: { ref: "refs/heads/other" } })).toEqual({ skipped: "not main" });
+    expect(reader).not.toHaveBeenCalled();
+    await main();
+    expect(items.get(id)?.state).toBe("open");
+    expect(writes).toBe(1);
+    await main();
+    expect(writes).toBe(1);
+    snapshot = report([], b, a);
+    await main();
+    expect(items.get(id)?.state).toBe("done");
+    expect(items.get(id)?.note).toContain(b);
+    expect(writes).toBe(2);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+test("policy counters deduplicate exact evidence and keep absent data unknown", () => {
+  const withEvidence = { ...report([mark({ moved: 1 })]), policy: [{ id: "run:1", rule: "R1", outcome: "red" as const }] };
+  const first = plan(withEvidence, [], emptyState(), now);
+  const second = plan(withEvidence, [], first.next, now);
+  expect(Object.keys(second.next.metrics.policy)).toEqual(["run:1"]);
+  expect(second.next.metrics.moved).toEqual({ "old-wire": 1 });
+  expect(plan(report([]), [], emptyState(), now).next.metrics.policy).toEqual({});
+});

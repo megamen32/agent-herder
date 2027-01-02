@@ -16,6 +16,20 @@ export function iso(ms: number) {
 }
 const moscowDay = (ms: number) => iso(ms + 10800000).slice(0,10);
 const parsed = (v: any) => typeof v === 'string' ? JSON.parse(v) : v;
+// CI-mark deadlines are measured by their own saved workflow, not guessed by
+// this daily check. A missing/stale receipt is not a new overdue reading.
+export function ciMarksOverdueLine(receipt: any): string | undefined {
+  if (!Array.isArray(receipt?.state)) return undefined;
+  const rows = receipt.state.filter((r:any) => typeof r.key === "string" && r.key.startsWith("repo/")
+    && typeof r.value?.verifiedAt === "number" && Array.isArray(r.value?.overdue));
+  const names = [...new Set<string>(rows.flatMap((r:any) => r.value.overdue
+    .filter((id:any) => typeof id === "string" && /^[a-z0-9-]{1,160}$/.test(id))
+    .map((id:string) => r.key.slice(5) + ":" + id)))].sort();
+  if (!names.length) return undefined;
+  const visible = names.slice(0, 20);
+  return `CI-метки: сроки прошли (последние подтверждённые отчёты): ${visible.join(", ")}${names.length > visible.length ? `; ещё ${names.length - visible.length}` : ""}`;
+}
+
 
 // Keep credentials and letter contents outside the workflow journal. Only counts leave the process.
 const tools = `import pathlib,json,tomllib,urllib.request as u
@@ -330,6 +344,13 @@ export default async function main() {
   if (waiting.length > told.length) told.push(`${waiting.length - told.length} more`);
   if (told.length) lines.push(`waiting: ${told.join('; ')}`);
   lines.push(...costLines);
+  // Read only the bounded projection of CI-marks' saved receipt; an absent workflow is fine.
+  try {
+    const marks = parsed(await herder('workflow_state_list',{name:'ci-marks'},{select:{state:[{key:true,value:{overdue:true,verifiedAt:true}}]}}));
+    const line = ciMarksOverdueLine(marks);
+    if (line) lines.push(line);
+  } catch { /* No receipt: do not invent deadlines or a repair task. */ }
+
   // If the list failed, defer writes until open items can be checked again.
   if (!tasks) notes.push('Open items unavailable; filing deferred.');
   else for (const [key,detail] of Object.entries(faults)) {
