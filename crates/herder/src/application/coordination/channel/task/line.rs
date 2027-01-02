@@ -43,6 +43,9 @@ pub struct TaskLine {
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// The hand-out's own look-again time, not a requested deferral.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub due_for_hand_out: bool,
     /// The items to close first; an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,

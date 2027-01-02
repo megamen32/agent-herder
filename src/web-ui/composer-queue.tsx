@@ -395,14 +395,15 @@ export function creationPayload(draft: CreationDraft, nowIso: string, uuid: stri
 }
 
 
-const agentNames = {opencode:'OpenCode', codex:'Codex', zcode:'ZCode'};
+const agentNames: Readonly<Record<string, string>> = {opencode:'OpenCode', codex:'Codex', zcode:'ZCode'};
+export const agentLabel = (harness: string) => Object.hasOwn(agentNames, harness) ? agentNames[harness] : harness;
 export const projectName = (path:string) => path.split('/').filter(Boolean).pop() || path;
 export const availableHosts = (hosts:FleetHost[],now:number) => hosts.filter(h=>h.state==='ready' && h.createHarnesses.length && (h.expiresAt??0)>now);
 /** The machine just picked on «Машины» wins over the remembered one. */
 export const creationHost = (hosts:FleetHost[],{picked,saved,fallback}:{picked?:string;saved?:string;fallback?:string}) =>
   [picked,saved,fallback].map(id=>hosts.find(h=>h.hostId===id)).find(Boolean) ?? hosts[0];
 export const creationSummary = (host:FleetHost,agent:FleetHarness,cwd:string) =>
-  `${agentNames[agent]} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
+  `${agentLabel(agent)} · ${machineName(host.hostId,host.label)} · ${projectName(cwd)||'проект не выбран'}`;
 /** What a failed start means. The task goes out only into a created chat, so trying again never sends it twice. */
 export const startFailure = (error:unknown) => error instanceof FleetClientError && error.status>=400 && error.status<500
   ? ['Чат не создан, задача не начата.',readProblem(error),'Текст сохранён здесь.'].filter(Boolean).join(' ')
@@ -555,7 +556,7 @@ function NewChat({creation:c}:{creation:ReturnType<typeof useCreateSession>}) {
         {!!c.suggestions.length && <div className="cwd-suggestions">{c.suggestions.map(p=><button type="button" className="btn" key={p.path} onClick={()=>c.pick(p.path)}><span>{p.name}</span><span className="hint">{p.path}</span></button>)}</div>}
         {c.query!==undefined && !c.suggestions.length && !cwd && <div className="hint" role="status">{c.query ? 'Такого проекта нет в списке. Впишите полный путь к папке, он начинается с «/».' : 'Проектов на этой машине пока нет. Впишите полный путь к папке, он начинается с «/».'}</div>}
       </div>
-      <label className="field">Агент<select value={agent} onChange={e=>c.chooseAgent(e.target.value as FleetHarness)}>{host.createHarnesses.map(id=><option key={id} value={id}>{agentNames[id]}</option>)}</select></label>
+      <label className="field">Агент<select value={agent} onChange={e=>c.chooseAgent(e.target.value as FleetHarness)}>{host.createHarnesses.map(id=><option key={id} value={id}>{agentLabel(id)}</option>)}</select></label>
       <label className="field">Машина<select value={host.hostId} onChange={e=>c.chooseHost(c.hosts[e.target.selectedIndex]!)}>{c.hosts.map(h=><option key={h.hostId} value={h.hostId}>{machineName(h.hostId,h.label)}</option>)}</select></label>
       <label className="field">Модель{c.models.length?<select value={c.model} onChange={e=>c.setModel(e.target.value)}><option value="">Выберет сам агент</option>{c.models.map(m=><option key={m}>{m}</option>)}</select>:<input placeholder="Выберет сам агент" value={c.model} onChange={e=>c.setModel(e.target.value)}/>}</label>
       {agent==='codex' && <label className="field">Режим Codex<select value={c.tier} onChange={e=>c.setTier(e.target.value as Choice['serviceTier'])}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}

@@ -17,7 +17,9 @@ use super::trial::Trial;
 use serde::Serialize;
 use std::cell::RefCell;
 
+mod decision;
 mod line;
+pub use decision::{Clock, TaskDecision};
 pub use line::TaskLine;
 
 /// The member with this area gets whatever nobody else has declared.
@@ -69,6 +71,8 @@ pub struct Task {
     pub owner_said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub due_for_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
     /// A condition in words; its branch's planner looks at it again.
@@ -279,6 +283,10 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         member_reservation,
         tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
+        due_for_hand_out: match &line.due {
+            Some(_) => line.due_for_hand_out && given(&line.due).is_some(),
+            None => current.is_some_and(|task| task.due_for_hand_out),
+        },
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
@@ -338,31 +346,6 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
         .filter(|holder| (reserved || (working && (taking || hands(holder)))) && *holder != line.goal.from)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskDecision {
-    pub task: Task,
-    /// This change saved herder's default date for put-off work.
-    pub defaulted_due: bool,
-    /// Somebody else is on it, so nothing changed.
-    pub held_by: Option<String>,
-    /// Who gets a letter about it.
-    pub asked: Option<String>,
-    /// The items that waited only for this one and may start now.
-    pub released: Vec<String>,
-    /// Who gets the news, of those that follow it.
-    pub told: Vec<String>,
-    /// Every `to` of the letters written, as named: whom the change reaches.
-    pub reached: Vec<String>,
-    /// The lines to append.
-    pub line: Option<String>,
-}
-
-pub struct Clock<'a> {
-    pub now_ms: i64,
-    pub at: &'a str,
-    pub new_id: &'a str,
-}
-
 /// Closing needs the proof in the same call: an older note tells of the work
 /// on the way, not of its end.
 fn lacks_proof(current: Option<&Task>, line: &TaskLine) -> bool {
@@ -410,6 +393,15 @@ fn check_letter(topic: &str, task: &Task, by: &str) -> String {
     )
 }
 
+/// An explicit release for new work drops only the hand-out's own timer.
+fn clears_hand_out_due(current: Option<&Task>, line: &TaskLine) -> bool {
+    current.is_some_and(|task| task.due_for_hand_out)
+        && line.goal.state == Some(GoalState::Open)
+        && line.assignee.is_some()
+        && given(&line.assignee).is_none()
+        && line.due.is_none()
+}
+
 /// Decides a change of a shared item. An item nobody holds is offered to the
 /// member of its area by a letter, which is what wakes that member.
 pub fn decide_task(
@@ -428,11 +420,15 @@ pub fn decide_task(
     let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
-    let line = if line.question.is_some() || line.choice.is_some() {
+    let mut line = if line.question.is_some() || line.choice.is_some() {
         owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
+    if clears_hand_out_due(current, &line) {
+        // Record the clear explicitly so rereads do not reinterpret older lines.
+        line.due = Some(String::new());
+    }
     let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;

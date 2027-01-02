@@ -79,13 +79,8 @@ pub fn membership_source(
     membership_source_inner(db, principal, instance, generation, session, None)
 }
 
-pub fn extra_harness_kind(kind: &str) -> bool {
-    crate::adapters::profiles::profile(kind).extra_registration
-}
-
 pub(super) fn registration_harness(kind: &str) -> bool {
-    let profile = crate::adapters::profiles::profile(kind);
-    profile.extra_registration || profile.registration
+    crate::adapters::profiles::valid_harness_id(kind)
 }
 
 pub fn membership_source_for_harness(
@@ -241,7 +236,7 @@ pub(super) fn verified_source(
                         && proof.session_ref == session.0
                         && proof.parent_ref.is_none()
                 })
-                .map(|_| ("verified_fresh_root_receipt", None))
+                .map(|proof| ("verified_fresh_root_receipt", proof.harness))
         } else {
             serde_json::from_str::<RegistrationProof>(&raw)
                 .ok()
@@ -276,7 +271,7 @@ pub(super) fn verified_source(
         Some((source, observed_harness))
             if expected_harness.is_none_or(|expected| {
                 observed_harness.as_deref().map_or_else(
-                    || !extra_harness_kind(expected),
+                    || crate::adapters::profiles::profile(expected).registration,
                     |observed| observed == expected,
                 )
             }) =>
