@@ -49,14 +49,14 @@ Mac is unavailable, the ordinary hosted job runs the entire leg.
 
 ## Install / disable
 
-1. On the Mac, copy `install.sh`, `worker.py`, and `uninstall.sh` into a
-   staging directory under `~/.herder-mac-ci` and run
+1. On the Mac, copy `install.sh`, `worker.py`, `provenance.py`, and
+   `uninstall.sh` into a staging directory under `~/.herder-mac-ci` and run
    `bash install.sh macbook-m1-node arm64 2 "$HOME/.local/bin"` there. Remove
    the staging copies. This stages the worker and settings only.
 2. On server-100, verify the existing host-key-pinned SSH route, without a
    terminal or agent forwarding:
    `python3 deploy/mac-ci/watch.py --probe macm1 macbook-m1-node aarch64-apple-darwin`.
-3. Install `watch.py` in `~/.local/lib/mac-ci/` and `mac-ci-watch.{service,timer}`
+3. Install `watch.py` and `provenance.py` in `~/.local/lib/mac-ci/` and `mac-ci-watch.{service,timer}`
    in `~/.config/systemd/user/`. Create `~/.config/mac-ci/broker.env` (0600)
    with `MAC_ARM64_SSH=macm1`, `MAC_ARM64_NAME=macbook-m1-node`. Leave
    `MAC_X64_SSH` / `MAC_X64_NAME` unset until a native Intel Mac is ready.
@@ -96,3 +96,18 @@ does not rerun it on GitHub.
 3. For an eligible fork PR, confirm its hosted job ran and there was no
    matching dispatch in the watcher journal. Never register the laptop to
    try this check.
+
+### Standing integration (arm64 only)
+
+The dispatcher records each joined PR's exact head, repository ID, merge
+commit and tree in the manifest, then publishes an owner-authenticated status
+on the exact final commit. The broker and installed Mac worker separately read
+the live GitHub run, refs, open PRs, commit chain and status creator. The Mac\nalso replays each merge tree from the public Git objects before checkout;\nmissing ancestry, conflict or an older Git falls back. A receipt
+with a different owner, moved ref/head, missing or different merge/tree, fork,
+non-integration push, or API failure falls back to hosted. A ledger change in
+the final manifest commit is not attested. The Mac uses only the public API,
+without credentials; rate limits also fall back. The owner account issuing the
+receipt is trusted in the same way as the existing first-party PR admission;
+a commit message or arbitrary branch push alone is never evidence. No archive
+or release checks are admitted. Existing installations must update both the
+broker and worker scripts together before the new lane can be used.

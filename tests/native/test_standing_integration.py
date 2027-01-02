@@ -1,5 +1,6 @@
 """One fake GitHub for the CI dispatcher; never touches a real repository."""
 import importlib.util
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -74,6 +75,48 @@ class StandingIntegrationTest(unittest.TestCase):
     def tick(self, gh, members, urgent=(), mode="merge"):
         admitted = [p for p in members if gh.statuses.get(tuple(p), ("",))[0] != "failure"]
         queue.tick(gh, mode, admitted, list(urgent))
+
+    def test_mac_receipt_is_bound_to_the_exact_published_tree(self):
+        base, head, joined, tree, tip = (c * 40 for c in "abcde")
+        for final_tree, pushed, status_error, expected_receipt in (
+                (tree, True, False, True), ("f" * 40, True, False, False),
+                (tree, False, False, False), (tree, True, True, True)):
+            with self.subTest(final_tree=final_tree, pushed=pushed, status_error=status_error):
+                gh = object.__new__(queue.GitHub)
+                gh.repo = "megamen32/agent-herder"
+                gh.join = Mock(return_value=True)
+                gh.record_workflows = Mock()
+                gh.push = Mock(return_value=pushed)
+                observed = []
+                def git(*args):
+                    if args == ("rev-parse", "HEAD"):
+                        return (0, tip if observed else joined)
+                    if args == ("rev-parse", "HEAD^{tree}"):
+                        return (0, tree)
+                    if args == ("write-tree",):
+                        return (0, final_tree)
+                    if args[0] == "commit":
+                        observed.append(json.loads(args[-1][len(queue.MARKER):]))
+                    return (0, "")
+                gh.git = git
+                def api(path, *args):
+                    if path == "pulls/45":
+                        return {"head": {"sha": head, "repo": {"id": 4, "full_name": gh.repo}}}
+                    self.assertEqual(path, f"statuses/{tip}")
+                    gh.push.assert_called_once_with(tip, "integration", "old")
+                    self.assertIn("context=mac-ci / batch-provenance", args)
+                    self.assertIn("description=" + tree, args)
+                    if status_error:
+                        raise queue.CommandError("synthetic status publication failure")
+                gh.api = Mock(side_effect=api)
+                self.assertEqual(gh.publish(base, "old", [[45, head]], []), pushed)
+                self.assertEqual(gh.api.call_count, 2 if expected_receipt else 1)
+                if final_tree == tree:
+                    self.assertEqual(observed[0]["members"], [{"number": 45, "head": head,
+                        "repository_id": 4, "merge": joined, "tree": tree}])
+                    self.assertEqual(observed[0]["tree"], tree)
+                else:
+                    self.assertNotIn("members", observed[0])
 
     def test_40_pushes_wait_in_prs_and_become_one_next_run(self):
         gh = FakeGitHub()

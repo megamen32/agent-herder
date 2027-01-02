@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+import provenance
 
 ROOT = Path(__file__).resolve().parent
 MOUNT = ROOT / "work"
@@ -82,7 +83,7 @@ def clean():
         MOUNT.rmdir()
 
 
-def build(source, target, jobs, tool_paths, herder, watch, owner_home):
+def build(source, target, jobs, tool_paths, herder, watch, owner_home, batch=None):
     MOUNT.mkdir(mode=0o700)
     run("/usr/bin/hdiutil", "create", "-size", f"{CAP_GIB}g", "-fs", "APFS", "-type",
         "SPARSE", "-volname", "Herder CI", str(IMAGE), timeout=40, stdout=subprocess.DEVNULL)
@@ -107,9 +108,22 @@ def build(source, target, jobs, tool_paths, herder, watch, owner_home):
     }
     options = dict(cwd=repo, env=env, timeout=60, stdin=subprocess.DEVNULL)
     run("/usr/bin/git", "init", "-q", **options)
-    run("/usr/bin/git", "fetch", "--no-tags", "--depth=1",
+    run("/usr/bin/git", "fetch", "--no-tags", "--depth=128" if batch else "--depth=1",
         "https://github.com/megamen32/agent-herder.git", source, **options)
-    run("/usr/bin/git", "checkout", "--detach", "FETCH_HEAD", **options)
+    if batch:
+        run_id, attempt, proof = batch
+
+        def merge_tree(previous, head):
+            result = subprocess.run(["/usr/bin/git", "merge-tree", "--write-tree", previous, head],
+                                    text=True, capture_output=True, **options)
+            return result.stdout.strip() if result.returncode == 0 else None
+
+        # No checkout or candidate script before independently replaying every
+        # joined tree. Missing ancestry, conflict or older Git falls back.
+        if (not provenance.replay(proof, merge_tree)
+                or not provenance.verify_run(run_id, attempt, source, watch)):
+            return FALLBACK
+    run("/usr/bin/git", "-c", "core.hooksPath=/dev/null", "checkout", "--detach", "FETCH_HEAD", **options)
     if subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], text=True, **options).strip() != source:
         return FALLBACK
     channel = re.search(r'^channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"',
@@ -177,14 +191,24 @@ def main(argv):
         if argv == ["probe"]:
             print(f"{name} {configured} {free // GIB} GiB free")
             return 0
-        if len(argv) != 6 or argv[0] != "run":
+        if len(argv) not in (6, 8) or argv[0] != "run":
             return FALLBACK
-        _, source, target, expires, herder, watch = argv
+        _, source, target, expires, herder, watch, *batch = argv
         if not valid_job(source, target, configured, int(expires), (herder, watch), time.time()):
             return FALLBACK
+        proof = None
+        if batch:
+            if target != "aarch64-apple-darwin" or herder != "false":
+                return FALLBACK
+            run_id, attempt = map(int, batch)
+            evidence = provenance.verify_run(run_id, attempt, source, watch, fresh=True)
+            if (not evidence
+                    or not valid_job(source, target, configured, int(expires), (herder, watch), time.time())):
+                return FALLBACK
+            proof = (run_id, attempt, evidence)
         clean()
         try:
-            return build(source, target, jobs, tool_paths, herder, watch, owner_home)
+            return build(source, target, jobs, tool_paths, herder, watch, owner_home, proof)
         finally:
             clean()
 

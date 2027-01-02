@@ -17,7 +17,7 @@ root="$HOME/.herder-mac-ci"
 here="$(cd "$(dirname "$0")" && pwd)"
 [ ! -L "$root" ]
 mkdir -p -m 700 "$root"
-for file in worker.py uninstall.sh; do
+for file in worker.py provenance.py uninstall.sh; do
   install -m 700 "$here/$file" "$root/.$file.new"
   mv -f "$root/.$file.new" "$root/$file"
 done

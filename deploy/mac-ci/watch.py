@@ -7,13 +7,14 @@ import os
 import re
 import subprocess
 import time
+import provenance
 
 PUBLIC = "megamen32/agent-herder"
 TARGETS = {
     "aarch64-apple-darwin": "MAC_ARM64_SSH_RUNNER",
     "x86_64-apple-darwin": "MAC_X64_SSH_RUNNER",
 }
-REQUEST = re.compile(r"Mac request ([a-z0-9_-]+) ([1-9][0-9]*) ([0-9a-f]{40}) (true|false) (true|false)")
+REQUEST = re.compile(r"Mac request ([a-z0-9_-]+) ([1-9][0-9]*|batch) ([0-9a-f]{40}) (true|false) (true|false)")
 SENT, RUNNING, PASS, FAIL, FALLBACK = "Mac dispatch requested", "Mac running", "Mac passed", "Mac failed", "Use GitHub"
 WORKER = "/usr/bin/python3 ~/.herder-mac-ci/worker.py"
 
@@ -22,17 +23,37 @@ def age(now, timestamp):
     return (now - datetime.fromisoformat(timestamp.replace("Z", "+00:00"))).total_seconds()
 
 
+def direct_pr_ready(pr):
+    # Mirror the workflow's live draft/full-ci admission. The triggering event
+    # is a snapshot and its job can remain in progress after the label changes.
+    draft = pr.get("draft")
+    labels = pr.get("labels")
+    return draft is False or (
+        draft is True and isinstance(labels, list)
+        and any(isinstance(label, dict) and label.get("name") == "full-ci" for label in labels)
+    )
+
+
 def candidate(run, job, pr, repo_id, now):
     match = REQUEST.fullmatch(job["name"].rsplit(" / ", 1)[-1])
-    if not match or run["event"] != "pull_request" or job["status"] != "in_progress":
+    if not match or job["status"] != "in_progress":
         return None
     target, number, source, herder, watch = match.groups()
     if not job["started_at"] or not 0 <= age(now, job["started_at"]) <= 90 or target not in TARGETS:
+        return None
+    if number == "batch":
+        if target != "aarch64-apple-darwin" or herder != "false" or not provenance.valid(run, pr, repo_id, source):
+            return None
+        return {"key": f"mac-ci/{target}/{run['id']}/{run['run_attempt']}",
+                "source": source, "target": target, "expires": str(int(now.timestamp()) + 75),
+                "herder": herder, "watch": watch, "batch": True}
+    if run["event"] != "pull_request":
         return None
     if not (
         pr["number"] == int(number)
         and any(link["number"] == int(number) for link in run.get("pull_requests", ()))
         and pr["state"] == "open"
+        and direct_pr_ready(pr)
         and (pr.get("head", {}).get("repo") or {}).get("id") == repo_id
         and (pr.get("base", {}).get("repo") or {}).get("id") == repo_id
         and (run.get("head_repository") or {}).get("id") == repo_id
@@ -134,6 +155,8 @@ def execute(host, run, task):
     publish(head, key, SENT)  # Never send again after an ambiguous connection.
     set_offers(set())
     args = [task[field] for field in ("source", "target", "expires", "herder", "watch")]
+    if task.get("batch"):
+        args.extend([str(run["id"]), str(run["run_attempt"])])
     print(f"Starting {host} {key} {task['source']}", flush=True)
     state = FALLBACK
     start = time.monotonic()
@@ -170,16 +193,19 @@ def tick(machines):
     print(f"Offered architectures: {', '.join(sorted(capacity)) or 'none'}", flush=True)
     if not capacity:
         return
-    repo_id = api()["id"]
-    for run in pages("actions/workflows/macos.yml/runs?event=pull_request&status=in_progress",
-                     "workflow_runs"):
+    repository = api()
+    repo_id = repository["id"]
+    runs = (run for workflow, event in (("macos.yml", "pull_request"), ("integration-ci.yml", "push"))
+            for run in pages(f"actions/workflows/{workflow}/runs?event={event}&status=in_progress", "workflow_runs"))
+    for run in runs:
         if (run.get("head_repository") or {}).get("id") != repo_id:
             continue
         for job in pages(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs"):
             match = REQUEST.fullmatch(job["name"].rsplit(" / ", 1)[-1])
             if not match or match[1] not in capacity or job["status"] != "in_progress":
                 continue
-            pr = api(f"pulls/{match[2]}")
+            pr = (provenance.collect(api, run, repository) if match[2] == "batch"
+                  else api(f"pulls/{match[2]}"))
             task = candidate(run, job, pr, repo_id, datetime.now(timezone.utc))
             if task and not existing(run["head_sha"], task["key"]):
                 execute(machines[task["target"]][0], run, task)
