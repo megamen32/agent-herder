@@ -57,10 +57,6 @@ impl Mail {
                     }
                 })
             }),
-            recall: Arc::new(|session, word| {
-                let found = json!({"matches": [{"message_no": 7, "role": "assistant", "snippet": format!("{session} said {word}")}]});
-                Box::pin(std::future::ready(Some(found)))
-            }),
         };
         let store = self.store.clone();
         let mut waker = Waker::holding(Arc::new(|session, _| Box::pin(async move { session == "session:cold" }))).trying(
@@ -101,6 +97,36 @@ async fn a_sure_answer_comes_from_the_model_and_the_chat_sleeps_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn screened_mail_in_another_topic_never_reaches_the_fast_model_through_session_recall() {
+    let mail = Mail::new();
+    const SECRET: &str = "CROSS_TOPIC_SCREENED_MARKER";
+    // The same underlying chat has another member name in the other topic.
+    mail.call("mailbox_join", json!({"topic":"private","me":"other-cold","session":"session:cold"}));
+    mail.call("mailbox_join", json!({"topic":"private","me":"writer"}));
+    let ctx = Context::now("mcp:test".into()).unwrap();
+    mailbox::call_with_audience(&mail.store, "mailbox_post", json!({
+        "topic":"private","me":"writer","text":SECRET,"to":["other-cold"],"tag":"important"
+    }), &ctx, None, Some(&["other-cold".to_owned()])).unwrap();
+    let delivered = mail.round(&[Some(Ok("NOW: never asked"))]).await;
+    assert!(delivered.iter().any(|(session, text)| session == "session:cold" && text.contains(SECRET)), "{delivered:?}");
+    assert!(mail.prompts.lock().unwrap().is_empty());
+    // The underlying chat has received the private letter, but ordinary
+    // public context in the new topic remains useful to the fast model.
+    mail.call("mailbox_post", json!({
+        "topic":"t","me":"cold","text":"PUBLIC_CONTEXT_MARKER","to":["asker"],"tag":"report"
+    }));
+    mail.call("mailbox_post", json!({
+        "topic":"t","me":"asker","text":"what is WAKE_TICK?","to":["cold"],"tag":"question"
+    }));
+    mail.round(&[Some(Ok("PASS"))]).await;
+    let prompts = mail.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1, "ordinary question still reaches the fast-answer model");
+    assert!(prompts[0].contains("what is WAKE_TICK?"));
+    assert!(prompts[0].contains("PUBLIC_CONTEXT_MARKER"));
+    assert!(!prompts[0].contains(SECRET), "screened cross-topic mail leaked through raw transcript recall");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn without_a_sure_answer_the_chat_is_woken_at_once() {
     for said in [Some(Ok("PASS")), Some(Err("runner_busy")), None] {
         let mail = Mail::new();
@@ -136,7 +162,7 @@ async fn the_next_model_is_asked_only_when_the_one_before_is_silent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_sees_the_chat_the_items_and_the_code() {
+async fn the_model_sees_public_letters_items_and_code_not_raw_session_transcripts() {
     let mail = Mail::new();
     let git = |args: &[&str]| {
         let mut git = std::process::Command::new("git");
@@ -148,10 +174,11 @@ async fn the_model_sees_the_chat_the_items_and_the_code() {
     git(&["add", "a.rs"]);
     git(&["commit", "-qm", "x"]);
     mail.call("goal_set", json!({"topic":"u","me":"cold","id":"tick-1","text":"tune the waker","state":"active"}));
+    mail.call("mailbox_post", json!({"topic":"t","me":"cold","text":"Earlier public WAKE_TICK report","to":["asker"],"tag":"report"}));
     mail.call("mailbox_post", json!({"topic":"t","me":"asker","text":"what is WAKE_TICK?","to":["cold"],"tag":"question"}));
     mail.round(&[Some(Ok("ANSWER: 15"))]).await;
     let prompts = mail.prompts.lock().unwrap();
-    for part in ["session:cold said WAKE_TICK", "u/tick-1 [in work]: tune the waker", "a.rs:1:const WAKE_TICK: u8 = 15;"] {
+    for part in ["Earlier public WAKE_TICK report", "u/tick-1 [in work]: tune the waker", "a.rs:1:const WAKE_TICK: u8 = 15;"] {
         assert!(prompts[0].contains(part), "{part}: {}", prompts[0]);
     }
 }

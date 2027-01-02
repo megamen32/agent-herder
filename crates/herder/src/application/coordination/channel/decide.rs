@@ -81,6 +81,13 @@ pub fn visible(post: &Post, now_ms: i64) -> bool {
     post.expires_at_ms.is_none_or(|expires| expires > now_ms)
 }
 
+/// The mail convention, not an access check: names can be self-declared.
+pub fn visible_to(post: &Post, me: Option<&str>) -> bool {
+    post.audience.as_ref().is_none_or(|audience| {
+        me.is_some_and(|me| post.from == me || audience.iter().any(|member| member == me))
+    })
+}
+
 /// Letters for `me` that came after the last one `me` read or wrote.
 pub fn unread_for<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Post> {
     let seen = channel.read.get(me).copied().unwrap_or(0);
@@ -90,6 +97,7 @@ pub fn unread_for<'a>(channel: &'a Channel, me: &str, now_ms: i64) -> Vec<&'a Po
         .iter()
         .filter(|post| {
             post.from != me
+                && visible_to(post, Some(me))
                 && visible(post, now_ms)
                 && (role_wait(channel, me, post.seq).is_some()
                     || (post.seq > seen && !given(post.seq) && !only_roles(channel, post, me)))
@@ -147,6 +155,29 @@ pub fn decide_post(
     at: &str,
     new_id: &str,
 ) -> Result<PostDecision, Code> {
+    decide_post_for(channel, input, None, now_ms, at, new_id)
+}
+
+/// A reply without an explicit recipient names the unique visible parent
+/// author, never the topic or a role that may have changed hands.
+pub(crate) fn reply_author<'a>(channel: &'a Channel, from: &str, seq: u64, now_ms: i64) -> Result<&'a str, Code> {
+    let mut matches = channel.posts.iter().filter(|post| post.seq == seq);
+    let parent = matches.next().ok_or("reply_to_unknown")?;
+    if matches.next().is_some() || !visible(parent, now_ms) || !visible_to(parent, Some(from)) {
+        return Err("reply_to_unknown");
+    }
+    validate_member(&parent.from).map_err(|_| "reply_to_unknown")
+}
+
+/// Like `decide_post`, with the audience already decided at the mailbox boundary.
+pub(crate) fn decide_post_for(
+    channel: &Channel,
+    input: PostInput<'_>,
+    audience: Option<&[String]>,
+    now_ms: i64,
+    at: &str,
+    new_id: &str,
+) -> Result<PostDecision, Code> {
     let from = validate_member(input.from)?;
     if input.text.is_empty() {
         return Err("empty_text");
@@ -177,9 +208,22 @@ pub fn decide_post(
     {
         return Err("reply_to_unknown");
     }
-    for to in &input.to {
-        validate_member(to)?;
+    let implicit = if input.to.is_empty() {
+        input.reply_to.map(|seq| reply_author(channel, from, seq, now_ms)).transpose()?
+    } else {
+        None
+    };
+    if let Some(author) = implicit {
+        if audience.is_some_and(|readers| !readers.iter().any(|reader| reader == author)) {
+            return Err("reply_to_unknown");
+        }
     }
+    let to = implicit.map_or(input.to, |author| vec![author.to_owned()]);
+    for recipient in &to {
+        validate_member(recipient)?;
+    }
+    let audience = implicit.map(|author| vec![author.to_owned()])
+        .or_else(|| audience.map(<[String]>::to_vec));
     let mut post = Post {
         seq: 0,
         id: new_id.into(),
@@ -187,7 +231,8 @@ pub fn decide_post(
         from: from.into(),
         kind: input.kind,
         tag: input.tag,
-        to: input.to,
+        to,
+        audience,
         reply_to: input.reply_to,
         text: input.text.into(),
         paths: input.paths,

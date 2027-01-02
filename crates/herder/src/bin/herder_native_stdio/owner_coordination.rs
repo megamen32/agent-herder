@@ -92,14 +92,15 @@ impl OwnerCoordination {
             // A project that bans accounts or models holds what its agent sends to a member on a banned
             // or unknown account or model: its own letters, and herder's letters about an item it changes.
             // A border that cannot be asked stops no mail: the log says so.
-            let border = mail_border::ask(&channels, &name, &mut args, &context).unwrap_or_else(|error| {
+            let border = mail_border::ask(&channels, &name, &mut args, &context, jobs.as_deref()).unwrap_or_else(|error| {
                 herder::qlog!("mail border could not be asked, the call goes on: {error}");
                 None
             });
             if let Some(border) = border.as_ref().filter(|border| border.none()) {
                 return Ok(border.warning());
             }
-            let mut result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            let audience = border.as_ref().and_then(mail_border::Border::audience);
+            let mut result = mailbox::call_with_audience(&channels, &name, args, &context, jobs.as_deref(), audience)?;
             if let Some(border) = border {
                 border.merge(&mut result);
             }

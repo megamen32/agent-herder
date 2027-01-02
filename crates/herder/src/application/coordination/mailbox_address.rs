@@ -6,7 +6,7 @@
 use super::{
     channel::{
         Channel, Code, Entry, JoinDecision, Kind, MAX_TEXT_BYTES, Member, Outcome, Post, PostDecision, PostInput,
-        Tag, Wake, decide_join, decide_post, due_wakes, key_hash, render_entry,
+        Tag, Wake, decide_join, decide_post_for, due_wakes, key_hash, render_entry,
         session::canonical,
         address::{
             Address, AddressKind, COORDINATOR, RoleDecision, RoleRequest, RoleStatus, Standing, decide_aliases,
@@ -153,6 +153,7 @@ pub struct Forward {
     pub text: String,
     pub tag: Option<Tag>,
     pub to: Vec<String>,
+    pub audience: Option<Vec<String>>,
     pub nonce: String,
     /// The live holder, when the letter names it directly and it surely has the letter.
     pub given_to: Option<String>,
@@ -211,6 +212,16 @@ pub fn forwards(source: &str, channel: &Channel, topics: &[(String, Channel)], n
     for post in &channel.posts {
         let mut by_target: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for to in &post.to {
+            // A screened cross-topic delivery names the exact member and
+            // actual topic, never a role whose holder might change later.
+            if let Some((member, target)) = to.rsplit_once('@')
+                && post.audience.as_ref().is_some_and(|audience| audience.iter().any(|name| name == member))
+            {
+                if topics.iter().any(|(topic, _)| topic == target) {
+                    by_target.entry(target.to_owned()).or_default().insert(member.to_owned());
+                }
+                continue;
+            }
             let Some((role, project)) = parse_address(to) else {
                 continue;
             };
@@ -237,6 +248,7 @@ pub fn forwards(source: &str, channel: &Channel, topics: &[(String, Channel)], n
                 tag: post.tag,
                 given_to,
                 to: roles.into_iter().collect(),
+                audience: post.audience.clone(),
                 nonce: format!("fwd:{}", &key_hash(&format!("{source}|{}", post.id))[..32]),
             });
         }
@@ -259,7 +271,7 @@ pub fn forward_outcome(channel: &Channel, forward: &Forward, now_ms: i64, at: &s
         via: Some("forward"),
         verified: false,
     };
-    match decide_post(channel, input, now_ms, at, new_id) {
+    match decide_post_for(channel, input, forward.audience.as_deref(), now_ms, at, new_id) {
         Ok(PostDecision::Append { post, line }) => {
             // `up_to` 0: only this letter is given, older ones still go out.
             let given = forward.given_to.as_ref().map(|holder| {

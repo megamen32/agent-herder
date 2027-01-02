@@ -13,7 +13,7 @@ use axum::{
 };
 use herder::{
     application::coordination::{
-        channel::{validate_member, validate_topic, visible, Channel, Post},
+        channel::{validate_member, validate_topic, visible, visible_to, Channel, Post},
         channel_store::ChannelStore,
     },
     mcp::catalog_watch::Closing,
@@ -90,6 +90,7 @@ impl Audience {
     fn receives(&self, post: &Post, now_ms: i64) -> bool {
         post.from != self.recipient
             && visible(post, now_ms)
+            && visible_to(post, Some(&self.recipient))
             && (post.to.is_empty() || post.to.contains(&self.recipient))
     }
 }

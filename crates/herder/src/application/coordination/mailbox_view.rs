@@ -2,7 +2,7 @@
 //! in, the letters out. Reports and logs that do not call for the reader are
 //! counted in one line instead of being shown.
 
-use super::channel::{Channel, Member, Post, Tag, calls_for, decide_read, events_after, unread_for};
+use super::channel::{Channel, Member, Post, Tag, calls_for, decide_read, events_after, unread_for, visible_to};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -103,7 +103,7 @@ fn folded_json(folded: &[&Post]) -> Option<Value> {
 fn letter_json(post: &Post) -> Value {
     let mut letter = serde_json::to_value(post).expect("post serializes");
     if let Some(fields) = letter.as_object_mut() {
-        fields.retain(|name, _| !matches!(name.as_str(), "id" | "nonce" | "via"));
+        fields.retain(|name, _| !matches!(name.as_str(), "id" | "nonce" | "via" | "audience"));
     }
     letter
 }
@@ -137,6 +137,7 @@ pub fn read_view(channel: &Channel, ask: Ask<'_>, now_ms: i64) -> Value {
             _ => events_after(channel, 0, now_ms),
         }
     };
+    posts.retain(|post| visible_to(post, ask.me));
     if by_tag {
         posts.retain(|post| post.tag.is_some_and(|tag| ask.tags.contains(&tag)));
     }

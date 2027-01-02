@@ -88,7 +88,8 @@ stand still until then: decide yourself what your task allows and what can be un
 pub fn relay_lines(channel: &Channel, wake: &Wake, until_ms: i64, ctx: &Context) -> Vec<String> {
     let until = timestamp(until_ms);
     let line = |post: &&Post| {
-        let deputy = deputy(channel, wake, &post.from);
+        // A deputy was not screened by the sender. Return only the wait note.
+        let deputy = post.audience.is_none().then(|| deputy(channel, wake, &post.from)).flatten();
         // Nobody reads the letters of herder itself.
         let to = deputy.clone().or_else(|| (post.from != HERDER).then(|| post.from.clone()))?;
         let text = if deputy.is_some() { for_deputy(wake, post, &until) } else { for_writer(wake, post, &until) };
@@ -181,6 +182,16 @@ mod tests {
         assert!(text.contains("may I restart?") && text.contains("leave the rest to boss"), "{text}");
         assert_eq!(written(&channel)[0].from, "worker", "so an answer goes there");
         assert!(text.contains(&timestamp(NOW + 60_000)), "{text}");
+    }
+
+    #[test]
+    fn screened_mail_waits_without_quoting_it_to_the_deputy() {
+        let mut restricted = letter("question", "screened text");
+        restricted["audience"] = json!(["boss"]);
+        let channel = topic(&[deputy_is("stand-in"), restricted]);
+        let [(to, text, _)] = &relayed(&channel)[..] else { panic!() };
+        assert_eq!(to, "worker");
+        assert!(!text.contains("screened text"), "{text}");
     }
 
     #[test]

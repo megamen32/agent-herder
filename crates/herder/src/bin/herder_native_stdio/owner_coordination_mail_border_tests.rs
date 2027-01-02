@@ -42,8 +42,12 @@ fn mail(settings: Value) -> Mail {
 
 /// The call of an agent through MCP, as `Mounted` makes it.
 fn call(store: &ChannelStore, name: &str, args: Value) -> Value {
+    call_with_jobs(store, None, name, args)
+}
+
+fn call_with_jobs(store: &ChannelStore, jobs: Option<Arc<herder::application::automation_jobs::JobRegistry>>, name: &str, args: Value) -> Value {
     let coordinator = OwnerCoordination {
-        jobs: None,
+        jobs,
         registry: Arc::new(DependencyRegistry::new()),
         store: None,
         channels: Some(store.clone()),
@@ -84,6 +88,166 @@ fn journal(store: &ChannelStore) -> Vec<Value> {
 
 fn item_of(store: &ChannelStore, id: &str) -> Task {
     fold(&std::fs::read_to_string(store.topic_path("films").unwrap()).unwrap()).tasks[id].clone()
+}
+
+/// A reply without explicit addresses has exactly one recipient: the
+/// author of the parent letter, not every member of the topic.
+#[test]
+fn an_implicit_reply_screens_only_the_exact_visible_parent_author() {
+    let mail = mail(settings());
+    let parent = direct(&mail.store, "mailbox_post", json!({
+        "topic":"films", "me":"astra-pro100", "text":"is the review ready?"
+    }));
+    let seq = parent["post"]["seq"].as_u64().unwrap();
+    let answer = |seq| json!({
+        "topic":"films", "me":"worker", "cwd":"/srv/films/src",
+        "text":"review ready", "replyTo":seq
+    });
+    let sent = call(&mail.store, "mailbox_post", answer(seq));
+    assert_eq!(sent["post"]["to"], json!(["astra-pro100"]), "{sent}");
+    assert_eq!(posts(&mail.store, "worker"), ["review ready"]);
+    let seen = |me| call(&mail.store, "mailbox_read", json!({"topic":"films","me":me,"all":true}));
+    assert!(seen("astra-pro100")["posts"].as_array().unwrap().iter().any(|post| post["text"] == "review ready"));
+    assert!(!seen("sonnet-own")["posts"].as_array().unwrap().iter().any(|post| post["text"] == "review ready"));
+
+    let banned = direct(&mail.store, "mailbox_post", json!({
+        "topic":"films", "me":"sonnet-own", "text":"please review"
+    }));
+    let held = call(&mail.store, "mailbox_post", answer(banned["post"]["seq"].as_u64().unwrap()));
+    assert_eq!(held["code"], "owner_consent_needed", "{held}");
+    assert_eq!(held["refused"].as_array().unwrap().len(), 1, "{held}");
+    assert_eq!(held["refused"][0]["to"], "sonnet-own", "{held}");
+    let missing = call(&mail.store, "mailbox_post", answer(u64::MAX));
+    assert_eq!(missing["code"], "reply_to_unknown", "{missing}");
+    assert_eq!(posts(&mail.store, "worker"), ["review ready"]);
+}
+
+/// One-time workflow question addresses are not ordinary joined members.
+/// Exact canonical job evidence determines the recipient; forged or stale
+/// addresses remain unknown, never inferred from the letter's text.
+#[test]
+fn a_one_time_question_requires_the_exact_recorded_worker() {
+    use herder::application::automation_jobs::{JobRegistry, JobState};
+    for banned in [true, false] {
+        let mut config = settings();
+        config["accountPlaces"]["claude/own"] = json!(["sonnet-own", "fixture-claude"]);
+        if !banned {
+            config["projects"]["films"].as_object_mut().unwrap().remove("without");
+        }
+        let mail = mail(config);
+        let jobs = Arc::new(JobRegistry::open(mail._dir.path().join("jobs.json")).unwrap());
+        let job = jobs.start("workflow", "mail-provenance-fixture", None).unwrap();
+        let question_id = json!("fixture-q");
+        let nonce = workflows_core::digest::digest(format!("{}:ask-key:{}", job.id, question_id).as_bytes());
+        let actor = format!("herder-question-{nonce}");
+        let text = format!("A worker in workflow run {} needs your decision.\nQuestion: fixture", job.id);
+        let parent = direct(&mail.store, "mailbox_post", json!({
+            "topic":"films", "me":actor, "nonce":nonce, "tag":"question",
+            "to":["coordinator"], "text":text
+        }));
+        let seq = parent["post"]["seq"].as_u64().unwrap();
+        jobs.update(&job.id, |job| {
+            job.state = JobState::Waiting;
+            job.result = Some(json!({"dispatch":{"ask-key":{
+                "coordinator_topic":"films", "question":{"id":question_id,"mail_seq":seq},
+                "harness":"claude-web", "native_session_id":"fixture-native",
+                "session_ref":"session:fixture", "child_instance":"fixture-claude", "remote":false
+            }}}));
+        }).unwrap().unwrap();
+        let reply = |to: &str, seq| json!({"topic":"films","me":"worker","cwd":"/srv/films/src",
+            "to":[to],"replyTo":seq,"text":"answer"});
+        let actual = call_with_jobs(&mail.store, Some(jobs.clone()), "mailbox_post", reply(&actor, seq));
+        if banned {
+            assert_eq!(actual["code"], "owner_consent_needed", "{actual}");
+            assert_eq!(actual["refused"][0]["reason"], "project films does not use claude-web", "{actual}");
+        } else {
+            assert_eq!(actual["post"]["to"], json!([actor]), "{actual}");
+        }
+
+        let forged = format!("herder-question-{}", "f".repeat(64));
+        let fake = direct(&mail.store, "mailbox_post", json!({
+            "topic":"films","me":forged,"nonce":"fake","tag":"question",
+            "to":["coordinator"],"text":text
+        }));
+        let fake_seq = fake["post"]["seq"].as_u64().unwrap();
+        let unknown = call_with_jobs(&mail.store, Some(jobs.clone()), "mailbox_post", reply(&forged, fake_seq));
+        assert_eq!(unknown["code"], "owner_consent_needed", "{unknown}");
+        assert!(unknown["refused"][0]["reason"].as_str().unwrap().contains("does not know"), "{unknown}");
+    }
+}
+
+#[test]
+fn a_screened_role_delivery_remains_addressed_to_its_approved_member() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"films", "me":"astra-pro100", "role":"coordinator"
+    }));
+    let sent = call(&mail.store, "mailbox_post", letter("coordinator"));
+    assert_eq!(sent["post"]["to"], json!(["astra-pro100"]), "{sent}");
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"films", "me":"astra-maha", "role":"coordinator", "ownerSaid":"fixture takeover"
+    }));
+    let channel = fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap());
+    let post = channel.posts.iter().find(|post| post.from == "worker" && post.text == "the list is ready").unwrap();
+    use herder::application::coordination::channel::calls_for;
+    assert!(calls_for(&channel, post, "astra-pro100"));
+    assert!(!calls_for(&channel, post, "astra-maha"));
+}
+
+#[test]
+fn a_screened_cross_project_role_delivery_pins_the_exact_member() {
+    use herder::application::coordination::{channel::calls_for, mailbox_address::{forwards, forward_outcome}};
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"free", "me":"astra-pro100", "role":"coordinator"
+    }));
+    let sent = call(&mail.store, "mailbox_post", letter("coordinator@free"));
+    assert!(sent["post"]["seq"].is_number(), "{sent}");
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"free", "me":"astra-maha", "role":"coordinator", "ownerSaid":"fixture takeover"
+    }));
+    let source = fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap());
+    let target = fold(&std::fs::read_to_string(mail.store.topic_path("free").unwrap()).unwrap());
+    let topics = [("free".to_owned(), target.clone())];
+    let copy = forwards("films", &source, &topics, 0).into_iter().find(|copy| copy.text.contains("the list is ready")).unwrap();
+    let line = forward_outcome(&target, &copy, 0, "at", "copy").line.unwrap();
+    let copied = fold(&line);
+    let post = &copied.posts[0];
+    assert_eq!(post.to, ["astra-pro100"]);
+    assert!(calls_for(&target, post, "astra-pro100"));
+    assert!(!calls_for(&target, post, "astra-maha"));
+}
+
+#[test]
+fn an_unheld_role_cannot_be_published_to_a_guessed_future_holder() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({"topic":"free","me":"astra-pro100"}));
+    let mut args = letter("coordinator@free");
+    args["ownerSaid"] = json!("fixture consent");
+    let answer = call(&mail.store, "mailbox_post", args);
+    assert_eq!(answer["sent"], false, "{answer}");
+    assert_eq!(answer["effect"], "none", "{answer}");
+    assert!(answer.get("post").is_none(), "{answer}");
+    assert!(posts(&mail.store, "worker").is_empty());
+}
+
+#[test]
+fn an_alias_is_not_evidence_of_the_senders_project() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({
+        "topic":"free", "me":"worker", "aliases":["alternate"]
+    }));
+    direct(&mail.store, "mailbox_join", json!({"topic":"free","me":"sonnet-own"}));
+    let filed = direct(&mail.store, "goal_set", json!({
+        "topic":"films","me":"worker","state":"open","text":"cut","check":"cut"
+    }));
+    assert!(filed["task"]["id"].is_string(), "{filed}");
+    let answer = call(&mail.store, "mailbox_post", json!({
+        "topic":"free", "me":"worker","text":"review ready","to":["sonnet-own"]
+    }));
+    assert_eq!(answer["code"], "owner_consent_needed", "{answer}");
+    assert_eq!(answer["refused"][0]["reason"], "project films does not use Claude Sonnet", "{answer}");
+    assert!(posts_in(&mail.store,"free","worker").is_empty());
 }
 
 #[test]
@@ -165,6 +329,29 @@ fn of_several_recipients_the_allowed_ones_get_it_and_the_answer_names_the_others
     assert_eq!(posts(&mail.store, "worker").len(), 1);
 }
 
+/// The common topic must not show a partially delivered letter to a held
+/// reader, even when they request full history rather than their own mail.
+#[test]
+fn the_common_topic_does_not_show_a_partial_letter_to_the_held_reader() {
+    let mail = mail(settings());
+    for me in ["astra-pro100", "astra-maha"] {
+        direct(&mail.store, "mailbox_join", json!({"topic": "agents", "me": me}));
+    }
+    let mut both = letter("astra-pro100");
+    both["topic"] = json!("agents");
+    both["to"] = json!(["astra-pro100", "astra-maha"]);
+    let answer = call(&mail.store, "mailbox_post", both);
+    assert_eq!(answer["post"]["to"], json!(["astra-pro100"]), "{answer}");
+
+    for (me, expected) in [(Some("astra-pro100"), true), (Some("worker"), true), (Some("astra-maha"), false), (None, false)] {
+        let view = call(&mail.store, "mailbox_read", json!({
+            "topic": "agents", "me": me, "cursor": 0, "all": true
+        }));
+        let posts = view["posts"].as_array().expect("a mailbox view");
+        assert_eq!(posts.iter().any(|post| post["text"] == "the list is ready"), expected, "{me:?}: {view}");
+    }
+}
+
 /// A recipient without a current member record needs consent, too.
 #[test]
 fn a_recipient_who_has_not_joined_is_unknown() {
@@ -202,7 +389,7 @@ fn a_letter_that_names_nobody_is_judged_by_everyone_who_can_read_it() {
     let mail = mail(settings());
     direct(&mail.store, "mailbox_post", json!({"topic": "films", "me": "stranger", "text": "is the list ready?"}));
     let written = fold(&std::fs::read_to_string(mail.store.topic_path("films").unwrap()).unwrap()).posts;
-    let mut reply = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "text": "yes", "replyTo": written[0].seq});
+    let mut reply = json!({"topic": "films", "me": "worker", "cwd": "/srv/films/src", "text": "yes"});
     let answer = call(&mail.store, "mailbox_post", reply.clone());
     assert_eq!((answer["code"].as_str(), answer["refused"][0]["to"].as_str()), (Some("owner_consent_needed"), Some("*films")), "{answer}");
     let reason = answer["refused"][0]["reason"].as_str().unwrap();
@@ -214,8 +401,10 @@ fn a_letter_that_names_nobody_is_judged_by_everyone_who_can_read_it() {
     assert_eq!(rows[0]["session"], "zcode:sess_1", "{rows:?}");
     assert_eq!(rows[0]["missing"], json!(["account", "model"]), "{rows:?}");
     reply["to"] = json!(["astra-pro100"]);
+    reply["replyTo"] = json!(written[0].seq);
     assert_ne!(call(&mail.store, "mailbox_post", reply.clone())["code"], "owner_consent_needed");
     reply.as_object_mut().unwrap().remove("to");
+    reply.as_object_mut().unwrap().remove("replyTo");
     reply["ownerSaid"] = json!("можно");
     let sent = call(&mail.store, "mailbox_post", reply);
     assert_ne!(sent["code"], "owner_consent_needed", "{sent}");
@@ -342,6 +531,59 @@ fn an_open_item_in_a_banned_project_holds_the_members_letters_from_any_folder() 
     direct(&mail.store, "goal_set", json!({"topic": "films", "me": "worker", "id": filed["task"]["id"], "state": "cancelled"}));
     assert_ne!(call(&mail.store, "mailbox_post", letter)["code"], "owner_consent_needed");
     assert_eq!(posts_in(&mail.store, "free", "worker"), ["the list is ready"]);
+}
+
+#[test]
+fn mail_uses_the_project_the_sender_is_working_in_not_all_their_projects() {
+    let mail = mail(settings());
+    direct(&mail.store, "mailbox_join", json!({
+        "topic": "free", "me": "coordinator", "role": "coordinator", "about": "coordinates the project"
+    }));
+    direct(&mail.store, "mailbox_join", json!({"topic": "films", "me": "coordinator"}));
+    let filed = direct(&mail.store, "goal_set", json!({
+        "topic": "films", "me": "coordinator", "state": "open", "text": "cut the trailer", "check": "it is cut",
+        "assignee": "astra-pro100"
+    }));
+    assert!(filed["task"]["id"].is_string(), "{filed}");
+    assert_eq!(filed["task"]["assignee"], "astra-pro100", "{filed}");
+    for topic in ["free", "general"] {
+        direct(&mail.store, "mailbox_join", json!({"topic": topic, "me": "sonnet-own"}));
+    }
+
+    let letter = |topic| json!({"topic": topic, "me": "coordinator", "text": "review ready", "to": ["sonnet-own"]});
+    let sent = call(&mail.store, "mailbox_post", letter("free"));
+    assert_eq!(sent["post"]["to"], json!(["sonnet-own"]), "{sent}");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["review ready"]);
+
+    let held = call(&mail.store, "mailbox_post", letter("films"));
+    assert_eq!(held["code"], "owner_consent_needed", "{held}");
+    assert_eq!(held["refused"][0]["reason"], "project films does not use Claude Sonnet", "{held}");
+    assert!(!posts(&mail.store, "coordinator").iter().any(|text| text == "review ready"));
+
+    // A letter can be addressed to another project without changing where the sender works.
+    let mut cross_project = letter("free");
+    cross_project["cwd"] = json!("/srv/films/src");
+    let held = call(&mail.store, "mailbox_post", cross_project);
+    assert_eq!(held["refused"][0]["reason"], "project films does not use Claude Sonnet", "{held}");
+    assert_eq!(posts_in(&mail.store, "free", "coordinator"), ["review ready"]);
+
+    let ambiguous = call(&mail.store, "mailbox_post", letter("general"));
+    let reason = "herder cannot determine the sender's project";
+    assert_eq!(ambiguous["code"], "owner_consent_needed", "{ambiguous}");
+    assert_eq!(ambiguous["refused"][0]["reason"], reason, "{ambiguous}");
+    assert!(!ambiguous["message"].as_str().unwrap().contains("films"), "{ambiguous}");
+    assert!(posts_in(&mail.store, "general", "coordinator").is_empty());
+    let rows = journal(&mail.store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["reason"], reason, "{rows:?}");
+    assert!(rows[0].get("projects").is_none(), "{rows:?}");
+
+    let mut unscoped = letter("general");
+    unscoped["me"] = json!("visitor");
+    let sent = call(&mail.store, "mailbox_post", unscoped);
+    assert_eq!(sent["post"]["to"], json!(["sonnet-own"]), "{sent}");
+    assert_eq!(sent["warning"], reason, "{sent}");
+    assert_eq!(journal(&mail.store)[1]["reason"], reason);
 }
 
 #[test]

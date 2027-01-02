@@ -14,7 +14,7 @@ use herder::application::coordination::{
     mailbox_wake::TopicWake,
 };
 use crate::mailbox::Owners;
-use futures_util::future::{BoxFuture, join_all};
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -33,13 +33,11 @@ const SEARCH: Duration = Duration::from_secs(20);
 /// The pauses before each try to put a chat away: the runner may be busy with another one.
 const ARCHIVE_TRIES: [Duration; 3] = [Duration::ZERO, Duration::from_secs(30), Duration::from_secs(120)];
 
-/// What reaches outside: a model, and the chat of a session.
+/// What reaches outside: the model that may try an ordinary question.
 #[derive(Clone)]
 pub struct Edges {
     /// Asks a model and gives what it said.
     pub ask: Arc<dyn Fn(Model, String) -> BoxFuture<'static, Result<String, String>> + Send + Sync>,
-    /// Searches the chat of a session for a word.
-    pub recall: Arc<dyn Fn(String, String) -> BoxFuture<'static, Option<Value>> + Send + Sync>,
 }
 
 /// Whether nobody needs to be woken any more: every question has an answer by
@@ -88,6 +86,7 @@ async fn all_can_wait(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer
     let judges = letter_judge::judges(&config.models);
     let limit = Duration::from_secs(config.timeout_seconds);
     for letter in letters {
+        if letter.audience.is_some() { return false; }
         let text = letter_judge::prompt(&channel, member, letter);
         let left = letter_judge::PATIENCE.saturating_sub(started.elapsed());
         let (by, said) = tokio::time::timeout(left, ask_any(&judges, limit, &text, edges)).await.unwrap_or(("nobody", Err("no answer in time".into())));
@@ -113,7 +112,8 @@ async fn try_all(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, edg
     let memory = tokio::task::spawn_blocking(move || herder::application::coordination::memory_files::records(&topic))
         .await.unwrap_or_default();
     for question in open_questions(&channel, &due.wake) {
-        let facts = facts(store, due, first, question, edges).await;
+        if question.audience.is_some() { return false; }
+        let facts = facts(store, due, first, question).await;
         let text = prompt(&channel, &due.topic, member, question, &facts, &memory);
         let (by, said) = ask_any(&models, limit, &text, edges).await;
         let sent = match next(said.as_deref().map_err(String::as_str)) {
@@ -164,22 +164,19 @@ pub(crate) async fn ask_valid<'a>(models: &[&'a Model], limit: Duration, prompt:
 
 /// What plain search finds for the question. A search that fails or takes too
 /// long gives nothing; the model then has less to go by and passes.
-async fn facts(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, question: &Post, edges: &Edges) -> Facts {
+async fn facts(store: &ChannelStore, due: &TopicWake, first: &FirstAnswer, question: &Post) -> Facts {
     let words = first_facts::words(&question.text);
-    let recalled = join_all(words.iter().map(|word| (edges.recall)(due.wake.session.clone(), word.clone())));
-    let recalled = async { tokio::time::timeout(SEARCH, recalled).await.unwrap_or_default() };
-    let code = async {
-        match first.folder(&due.topic) {
-            Some(folder) => tokio::time::timeout(SEARCH, grep(folder, &first_facts::names(&words))).await.unwrap_or_default(),
-            None => Vec::new(),
-        }
+    // Session transcript search is not an audience-aware source. One chat can
+    // receive screened letters in other topics, under old or different names.
+    // Do not retrieve that material for a separate model at all.
+    let code = match first.folder(&due.topic) {
+        Some(folder) => tokio::time::timeout(SEARCH, grep(folder, &first_facts::names(&words))).await.unwrap_or_default(),
+        None => Vec::new(),
     };
-    let (recalled, code) = tokio::join!(recalled, code);
     let topics = store.topics().unwrap_or_default().into_iter();
     let topics: Vec<_> = topics.filter_map(|topic| Some((topic.clone(), store.read(&store.topic_path(&topic)?).ok()?))).collect();
     Facts {
         items: first_facts::items(&topics, &due.wake.member, &due.wake.session),
-        said: first_facts::said(&recalled.into_iter().flatten().collect::<Vec<_>>()),
         code,
     }
 }
@@ -208,7 +205,6 @@ async fn grep(folder: &Path, names: &[&str]) -> Vec<String> {
 
 /// The edges of a running herder.
 pub fn edges(owners: Arc<Owners>) -> Edges {
-    let searched = owners.clone();
     Edges {
         ask: Arc::new(move |model, prompt| {
             let owners = owners.clone();
@@ -218,11 +214,6 @@ pub fn edges(owners: Arc<Owners>) -> Edges {
                     Model::Api { url, model } => ask_api(&url, &model, prompt).await,
                 }
             })
-        }),
-        recall: Arc::new(move |session, word| {
-            let args = json!({"query": word, "limit": 3, "around": 1});
-            let owners = searched.clone();
-            Box::pin(async move { owners.read("search_transcripts", &session, args).await })
         }),
     }
 }

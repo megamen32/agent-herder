@@ -68,6 +68,22 @@ fn render_then_parse_is_identity() {
 }
 
 #[test]
+fn screened_posts_keep_their_audience_when_folded() {
+    let channel = Channel::default();
+    let readers = vec!["allowed".to_owned()];
+    let decision = super::decide_post_for(&channel, post("sender", "letter"), Some(&readers), 0, "at", "id").unwrap();
+    let PostDecision::Append { line, .. } = decision else { panic!("expected an append") };
+    let folded = fold(&line);
+    let post = &folded.posts[0];
+    for (me, sees) in [(Some("sender"), true), (Some("allowed"), true), (Some("held"), false), (None, false)] {
+        assert_eq!(visible_to(post, me), sees, "{me:?}");
+    }
+    assert!(unread_for(&folded, "held", 0).is_empty());
+    assert_eq!(unread_for(&folded, "allowed", 0).len(), 1);
+    assert!(visible_to(&Post::default(), None));
+}
+
+#[test]
 fn fold_numbers_posts_by_file_order_and_lists_bad_lines() {
     let content = "{\"from\":\"a\",\"text\":\"one\",\"seq\":40}\nbroken\n\n{\"from\":\"b\",\"text\":\"two\"}\n";
     let channel = fold(content);
@@ -144,6 +160,29 @@ fn nonce_makes_a_repeated_link_write_once() {
         decide_post(&ch, other, 0, "t", "m4"),
         Ok(PostDecision::Append { .. })
     ));
+}
+
+#[test]
+fn an_implicit_reply_requires_one_visible_parent_and_pins_its_author() {
+    let parent = Post {
+        seq: 1, from: "author".into(), audience: Some(vec!["reader".into()]),
+        ..Post::default()
+    };
+    let mut channel = Channel::default();
+    channel.last_seq = 1;
+    channel.posts.push(parent.clone());
+    let mut reply = post("reader", "answer");
+    reply.reply_to = Some(1);
+    let PostDecision::Append { post: written, .. } = decide_post(&channel, reply, 0, "t", "reply").unwrap() else { panic!() };
+    assert_eq!(written.to, ["author"]);
+    assert_eq!(written.audience, Some(vec!["author".into()]));
+    assert_eq!(super::decide::reply_author(&channel, "stranger", 1, 0), Err("reply_to_unknown"));
+    assert_eq!(super::decide::reply_author(&channel, "reader", 2, 0), Err("reply_to_unknown"));
+    channel.posts[0].expires_at_ms = Some(0);
+    assert_eq!(super::decide::reply_author(&channel, "reader", 1, 0), Err("reply_to_unknown"));
+    channel.posts[0].expires_at_ms = None;
+    channel.posts.push(parent);
+    assert_eq!(super::decide::reply_author(&channel, "reader", 1, 0), Err("reply_to_unknown"));
 }
 
 #[test]

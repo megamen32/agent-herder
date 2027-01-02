@@ -40,8 +40,9 @@ pub use attend::{Finished, Work, coordinator, key as session_key};
 pub use decide::{
     Code, JoinDecision, Outcome, PostDecision, PostInput, decide_answer, decide_claim,
     decide_delete, decide_edit, decide_join, decide_post, decide_read, events_after, key_hash,
-    key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible,
+    key_matches, topic_for_workspace, unread_for, validate_member, validate_topic, visible, visible_to,
 };
+pub(crate) use decide::{decide_post_for, reply_author};
 /// Internal provenance for directed reports that are only read in the mailbox.
 pub(crate) const READ_ONLY_REPORT_VIA: &str = "mailbox-only";
 

@@ -154,20 +154,23 @@ pub fn askable(channel: &Channel, letters: &[&Post], can_wait: impl Fn(&Post) ->
         channel.posts.iter().find(answers).is_some_and(by_herder)
     };
     let urgent: Vec<&&Post> = letters.iter().filter(|post| !can_wait(post)).collect();
-    let plain = urgent.iter().all(|post| post.tag == Some(Tag::Question) && post.to.len() <= 1 && !again(post));
+    let plain = urgent.iter().all(|post| post.audience.is_none() && post.tag == Some(Tag::Question) && post.to.len() <= 1 && !again(post));
     if plain { urgent.iter().map(|post| post.seq).collect() } else { Vec::new() }
 }
 
 /// Everything the model is told about one question. `facts` are lines that
 /// herder found for it (`first_facts`), the most telling first.
 pub fn prompt(channel: &Channel, topic: &str, member: &str, question: &Post, facts: &Facts, memory: &[super::memory_record::Memory]) -> String {
+    // Screened mail is not approved for this separate model, even if it
+    // is approved for the human-named reader.
+    if question.audience.is_some() { return "PASS".into(); }
     let about = channel.members.get(member).and_then(|member| member.about.as_deref()).unwrap_or("unknown");
     let notes: Vec<String> =
         memory.iter().take(NOTES).map(|note| format!("- {}", short(&note.text, NOTE_CHARS))).collect();
     let earlier: Vec<&Post> = channel
         .posts
         .iter()
-        .filter(|post| post.seq < question.seq && [&question.from, member].contains(&post.from.as_str()))
+        .filter(|post| post.audience.is_none() && post.seq < question.seq && [&question.from, member].contains(&post.from.as_str()))
         .collect();
     let earlier: Vec<String> = earlier[earlier.len().saturating_sub(EARLIER)..]
         .iter()
@@ -187,7 +190,6 @@ The question, #{} from {}:\n  {}\n",
     );
     let sections = [
         ("What it worked on last", facts.items.as_slice()),
-        ("What was said in its chat", &facts.said),
         ("Earlier letters of the two", &earlier),
         ("Project notes", &notes),
         ("Lines of the code", &facts.code),
@@ -247,8 +249,11 @@ pub fn send(
     text: &str,
     ctx: &Context,
 ) -> std::io::Result<()> {
+    if question.audience.is_some() {
+        return Err(std::io::Error::other("screened question must go to its approved reader"));
+    }
     let signed = format!(
-        "{text}\n\n({} answered from the notes, the code and what {member} said before, without waking {member}. If this is wrong or not enough, ask again \
+        "{text}\n\n({} answered from the notes, the code and earlier public letters, without waking {member}. If this is wrong or not enough, ask again \
 with replyTo set to this letter and to:[\"{member}\"]: that goes to {member}.)",
         first.name
     );
@@ -268,7 +273,7 @@ with replyTo set to this letter and to:[\"{member}\"]: that goes to {member}.)",
             via: Some(VIA),
             verified: false,
         };
-        super::channel::decide_post(channel, input, ctx.now_ms, &ctx.at, &ctx.new_id)
+        super::channel::decide_post_for(channel, input, Some(std::slice::from_ref(&question.from)), ctx.now_ms, &ctx.at, &ctx.new_id)
     };
     store
         .transact(&path, |channel| match input(channel) {
@@ -368,11 +373,48 @@ mod tests {
     #[test]
     fn the_prompt_holds_what_is_known() {
         let channel = fold(TOPIC);
-        let facts = Facts { items: vec!["- t/x [done]: rolled out".into()], said: vec!["- port".into()], code: vec!["a.rs:1:x".into()] };
+        let facts = Facts { items: vec!["- t/x [done]: rolled out".into()], code: vec!["a.rs:1:x".into()] };
         let text = prompt(&channel, "t", "b", &channel.posts[0], &facts, &notes());
-        for part in ["`b` (deploys herder)", "- Example project note", "#1 from a:\n  which port?", "PASS", "- t/x [done]", "- port", "a.rs:1:x"] {
+        for part in ["`b` (deploys herder)", "- Example project note", "#1 from a:\n  which port?", "PASS", "- t/x [done]", "a.rs:1:x"] {
             assert!(text.contains(part), "{part}: {text}");
         }
+    }
+
+    #[test]
+    fn screened_history_never_reaches_an_unapproved_fast_model() {
+        let channel = fold(&format!("{}\n{}\n{}\n{}",
+            r#"{"from":"b","text":"PUBLIC_VISIBLE_MARKER","to":["a"]}"#,
+            r#"{"from":"b","text":"OTHER_READER_SECRET_MARKER","to":["c"],"audience":["c"]}"#,
+            r#"{"from":"b","text":"NO_MODEL_CONSENT_MARKER","to":["a"],"audience":["a"]}"#,
+            TOPIC));
+        let question = channel.posts.last().unwrap();
+        let facts = Facts { items: vec![], code: vec![] };
+        let text = prompt(&channel, "t", "b", question, &facts, &[]);
+        assert!(text.contains("PUBLIC_VISIBLE_MARKER"), "{text}");
+        assert!(!text.contains("OTHER_READER_SECRET_MARKER"), "{text}");
+        assert!(!text.contains("NO_MODEL_CONSENT_MARKER"), "{text}");
+        let screened = TOPIC.replace(r#""tag":"question""#, r#""tag":"question","audience":["b"]"#);
+        assert!(wake(&screened).asks.is_empty(), "a screened question goes to its approved reader, not the fast model");
+    }
+
+    #[test]
+    fn a_fast_answer_is_visible_only_to_the_question_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path().join("mail"));
+        let path = store.topic_path("t").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, TOPIC).unwrap();
+        let channel = store.read(&path).unwrap();
+        let question = channel.posts.last().unwrap();
+        let first = FirstAnswer { name:"cheap".into(), models:vec![], folders:BTreeMap::new(), timeout_seconds:1 };
+        let ctx = Context::now("fixture".into()).unwrap();
+        send(&store, "t", &first, ("b", question), "PUBLIC_ANSWER_MARKER", &ctx).unwrap();
+        let channel = store.read(&path).unwrap();
+        let answer = channel.posts.last().unwrap();
+        assert!(answer.text.contains("PUBLIC_ANSWER_MARKER"));
+        assert_eq!(answer.audience, Some(vec!["a".into()]));
+        assert!(super::super::channel::visible_to(answer, Some("a")));
+        assert!(!super::super::channel::visible_to(answer, Some("c")));
     }
 
     #[test]
@@ -387,12 +429,12 @@ mod tests {
     #[test]
     fn a_prompt_is_never_too_long_and_every_section_gets_room() {
         let many: Vec<String> = (0..2000).map(|line| format!("- line {line} {}", "ж".repeat(50))).collect();
-        let facts = Facts { items: many.clone(), said: many.clone(), code: many };
+        let facts = Facts { items: many.clone(), code: many };
         let long = TOPIC.replace("which port?", &"щ".repeat(8000));
         let channel = fold(&long);
         let text = prompt(&channel, "t", "b", &channel.posts[0], &facts, &notes());
         assert!(text.chars().count() <= PROMPT_CHARS && text.chars().count() > PROMPT_CHARS * 9 / 10);
-        for title in ["What it worked on last", "What was said", "Project notes", "Lines of the code"] {
+        for title in ["What it worked on last", "Project notes", "Lines of the code"] {
             assert!(text.contains(title), "{title}");
         }
         assert_eq!(fit("h".into(), &[("T", &[])], 100), "h", "no empty sections");

@@ -106,6 +106,9 @@ pub struct Post {
     pub tag: Option<Tag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
+    /// Members cleared when a project screened the letter; absent for ordinary mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
     pub text: String,

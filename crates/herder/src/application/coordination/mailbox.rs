@@ -5,7 +5,7 @@
 
 use super::channel::{
     Channel, Code, Entry, JoinDecision, Kind, Member, Outcome, Post, PostDecision, PostInput,
-    TAGS, Tag, calls_for, can_wait, decide_join, decide_post, key_hash, render_entry, unread_for,
+    TAGS, Tag, calls_for, can_wait, decide_join, decide_post_for, key_hash, render_entry, unread_for,
     validate_member, validate_topic,
 };
 #[cfg(unix)]
@@ -162,7 +162,9 @@ pub fn guide(topic: &str, link: Option<&str>, file: &str) -> String {
 }
 
 fn post_json(post: &Post) -> Value {
-    serde_json::to_value(post).expect("post serializes")
+    let mut value = serde_json::to_value(post).expect("post serializes");
+    value.as_object_mut().expect("post object").remove("audience");
+    value
 }
 
 #[derive(Deserialize)]
@@ -241,12 +243,27 @@ pub fn post_outcome(
     args: &PostArgs,
     ctx: &Context,
 ) -> Outcome<Result<Value, Code>> {
+    post_outcome_for(channel, args, ctx, None)
+}
+
+fn post_outcome_for(
+    channel: &Channel,
+    args: &PostArgs,
+    ctx: &Context,
+    audience: Option<&[String]>,
+) -> Outcome<Result<Value, Code>> {
     let input = PostInput {
         from: &args.me,
         text: &args.text,
         kind: Kind::Message,
         tag: args.tag.as_deref().and_then(Tag::parse),
-        to: args.to.iter().flatten().map(|to| local_to(channel, &args.topic, to)).collect(),
+        to: args.to.iter().flatten().map(|to| {
+            if audience.is_some_and(|readers| readers.iter().any(|reader| to.rsplit_once('@').is_some_and(|(member, _)| member == reader))) {
+                to.clone()
+            } else {
+                local_to(channel, &args.topic, to)
+            }
+        }).collect(),
         reply_to: args.reply_to,
         paths: vec![],
         ttl_ms: None,
@@ -254,7 +271,7 @@ pub fn post_outcome(
         via: Some(&ctx.via),
         verified: false,
     };
-    match decide_post(channel, input, ctx.now_ms, &ctx.at, &ctx.new_id) {
+    match decide_post_for(channel, input, audience, ctx.now_ms, &ctx.at, &ctx.new_id) {
         Ok(PostDecision::Duplicate(post)) => Outcome {
             line: None,
             result: Ok(json!({"post": post_json(&post), "duplicate": true})),
@@ -386,15 +403,22 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
 
 /// The same call for the MCP boundary, whose refusal says what was wrong with it.
 #[cfg(unix)]
-pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
+pub fn call_with_jobs(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
     jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
+    call_with_audience(store, name, args, ctx, jobs, None)
+}
+
+/// The audience is supplied by the mailbox edge, never by an MCP argument.
+#[cfg(unix)]
+pub fn call_with_audience(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>, audience: Option<&[String]>) -> Result<Value, Refusal> {
     if matches!(name, "project_memory_read" | "project_memory_write") {
         return super::project_memory::call(name, args, ctx);
     }
     let _ = mailbox_address::settle_topic(store, name, &mut args);
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
-    let result = dispatch(store, name, args, ctx, jobs);
+    let result = dispatch(store, name, args, ctx, jobs, audience);
     if let (Ok(answer), Some(me)) = (&result, caller) {
         if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set")
             && answer["code"] != "ambiguous_goal"
@@ -407,7 +431,7 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
 
 #[cfg(unix)]
 fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
-    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>, audience: Option<&[String]>) -> Result<Value, Refusal> {
     let ctx = &super::mailbox_marks::recognise(store, &mut args, ctx);
     match name {
         "mailbox_list" => {
@@ -499,7 +523,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             let path = topic_path(store, &args.topic)?;
             let _ = super::newcomers::introduce(store, &path, args.to.as_deref().unwrap_or_default(), &ctx.at);
             let mut sent = store
-                .transact(&path, |channel| post_outcome(channel, &args, ctx))
+                .transact(&path, |channel| post_outcome_for(channel, &args, ctx, audience))
                 .map_err(io)??;
             // The letter is written: from here on nothing may fail the call.
             sent["topic"] = json!(args.topic);
