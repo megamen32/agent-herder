@@ -46,9 +46,14 @@ impl Iterator for RefreshTurn {
             self.tried += 1;
             return Some((self.start + self.tried - 1) % self.len);
         }
+        None
+    }
+}
+
+impl Drop for RefreshTurn {
+    fn drop(&mut self) {
         let next = next_start(self.start, self.tried, self.len);
         STARTS.lock().unwrap_or_else(|e| e.into_inner()).insert(self.key.clone(), next);
-        None
     }
 }
 

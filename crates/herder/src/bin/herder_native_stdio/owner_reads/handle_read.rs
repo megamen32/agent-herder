@@ -365,8 +365,17 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             let mut partial_snapshot = false;
             let mut failures = Vec::new();
             let readable = search_refresh_count(harness.search_refresh, allowed_rows.len());
-            let turn = RefreshTurn::new(&policy.db, &instance.instance_id, readable);
-            for (session, address) in turn.map(|n| allowed_rows[n]) {
+            let mut turn = RefreshTurn::new(&policy.db, &instance.instance_id, readable);
+            loop {
+                // A workflow search prioritizes its existing authorized index
+                // when the optional metadata/refresh slice is nearly spent.
+                if herder::application::session_search_budget::current()
+                    .is_some_and(|budget| !budget.may_start_optional_work())
+                {
+                    break;
+                }
+                let Some(position) = turn.next() else { break; };
+                let (session, address) = allowed_rows[position];
                 checkpoint()?;
                 // Recheck before each exact read, even though enumeration already
                 // authorized this immutable binding. No discovery ID is granted.
@@ -389,6 +398,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     Err(code) => failures.push(json!({"session_ref":session.0,"code":code})),
                 }
             }
+            drop(turn); // Preserve the next refresh position even after a short slice.
             checkpoint()?;
             let stage_start = std::time::Instant::now();
             let stages = rag

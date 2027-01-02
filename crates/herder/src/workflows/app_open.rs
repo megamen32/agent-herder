@@ -52,6 +52,7 @@ impl WorkflowApplication {
             remote_paces: Arc::default(),
             aborts: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
+            search_read_slots: Arc::new(tokio::sync::Semaphore::new(search_read::SEARCH_WORKERS)),
             #[cfg(test)]
             immediate_test_effect: None,
             #[cfg(test)]
@@ -183,6 +184,7 @@ impl WorkflowApplication {
             remote_paces: Arc::clone(&self.remote_paces),
             aborts: Arc::clone(&self.aborts),
             slots: Arc::clone(&self.slots),
+            search_read_slots: Arc::clone(&self.search_read_slots),
             #[cfg(test)]
             immediate_test_effect: self.immediate_test_effect.clone(),
             #[cfg(test)]

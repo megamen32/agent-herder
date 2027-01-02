@@ -106,6 +106,7 @@ mod app_cancel;
 mod cancel_pause;
 mod app_record;
 mod app_immediate;
+mod search_read;
 #[cfg(unix)]
 mod memory_tidy;
 

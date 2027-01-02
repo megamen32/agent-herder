@@ -13,6 +13,7 @@ pub struct WorkflowApplication {
     pub(crate) remote_paces: Arc<Mutex<BTreeMap<String, (u64, RemotePace)>>>,
     pub(crate) aborts: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     pub(crate) slots: Arc<Mutex<ModelSlots>>,
+    pub(super) search_read_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     pub(crate) immediate_test_effect: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]

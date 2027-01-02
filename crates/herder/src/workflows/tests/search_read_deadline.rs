@@ -1,6 +1,7 @@
 use super::*;
 
-struct SearchReads;
+#[derive(Default)]
+struct SearchReads(AtomicUsize);
 
 fn cached_partial() -> Value {
     json!({
@@ -20,9 +21,13 @@ impl ApplicationPort for SearchReads {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
             assert_eq!(identity.caller(), principal().caller());
-            let catalog::Request::Search(catalog::Search::Search { query, project_ref, cursor }) =
-                request
+            let catalog::Request::Search(catalog::Search::Search {
+                query,
+                project_ref,
+                cursor,
+            }) = request
             else {
                 panic!("only authorized search requests reach the fixture");
             };
@@ -66,7 +71,7 @@ async fn search(application: &WorkflowApplication, query: &str) -> Result<Value,
 #[tokio::test]
 async fn workflow_search_keeps_ready_partial_hits_and_paging_under_five_seconds() {
     let directory = tempfile::tempdir().unwrap();
-    let port: Arc<dyn ApplicationPort> = Arc::new(SearchReads);
+    let port: Arc<dyn ApplicationPort> = Arc::new(SearchReads::default());
     let application = hosted(directory.path(), port.clone());
     assert!(application.attach_reads(port));
     let start = Instant::now();
@@ -78,7 +83,7 @@ async fn workflow_search_keeps_ready_partial_hits_and_paging_under_five_seconds(
 #[tokio::test]
 async fn workflow_search_does_not_wait_for_an_unresponsive_blocking_reader() {
     let directory = tempfile::tempdir().unwrap();
-    let port: Arc<dyn ApplicationPort> = Arc::new(SearchReads);
+    let port: Arc<dyn ApplicationPort> = Arc::new(SearchReads::default());
     let application = hosted(directory.path(), port.clone());
     assert!(application.attach_reads(port));
     let start = Instant::now();
@@ -87,4 +92,28 @@ async fn workflow_search_does_not_wait_for_an_unresponsive_blocking_reader() {
     let error = result.expect_err("a late unverified hit is not a ready answer");
     assert!(error.contains("owner_read_timeout"), "{error}");
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn timed_out_workflow_searches_keep_the_worker_slots_until_the_reader_exits() {
+    let directory = tempfile::tempdir().unwrap();
+    let port = Arc::new(SearchReads::default());
+    let application = hosted(directory.path(), port.clone());
+    assert!(application.attach_reads(port.clone()));
+    let another_workflow = application.clone_for_task();
+    let start = Instant::now();
+    let (first, second, third) = tokio::join!(
+        search(&application, "unresponsive"),
+        search(&another_workflow, "unresponsive"),
+        search(&application, "unresponsive")
+    );
+    for result in [first, second, third] {
+        assert!(result.unwrap_err().contains("owner_read_timeout"));
+    }
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        port.0.load(Ordering::SeqCst),
+        2,
+        "a caller timing out must not free the running reader's slot"
+    );
 }

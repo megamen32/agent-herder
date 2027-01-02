@@ -7,6 +7,18 @@ The two session tools query the same corpus and never fetch native history.
 The established global-search refresh policy is preserved; only the new indexed
 session reads promise zero provider-history calls.
 
+## Workflow metadata search
+
+The workflow built-in `herder("search_sessions", ...)` gives an owner search one
+four-second admission/execution deadline. Native reads may block synchronously,
+so this path runs them behind two owner workflow search slots, held until the
+workers actually exit. Optional metadata/refresh work shares the same budget
+and leaves one second for the existing authorized index and final access
+checks. Available partial results keep their coverage and cursor. If nothing
+verified is ready by the deadline, the workflow receives `owner_read_timeout`,
+not an invented complete or empty result. Other workflow reads and ordinary
+MCP admission retain their existing limits.
+
 ## MCP tools
 
 `session_search` is retired: call `search_transcripts` with `session_ref` and the same arguments.
