@@ -224,25 +224,14 @@ fn scanner(cwd: &Path, mode: &[&str], paths: &[&str], deadline: Instant) -> Opti
     (output.len() as u64 <= MAX_OUTPUT).then(|| output.trim().to_owned())
 }
 
-fn advice(cwd: &Path, paths: &[&str], deadline: Instant) -> String {
-    paths
-        .iter()
-        .filter_map(|path| scanner(cwd, &["touch"], &[*path], deadline))
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub(super) fn hook(input: &Value, deadline: Instant) -> Value {
     let paths = edit_paths(input);
     let Some(cwd) = input["cwd"].as_str().map(Path::new) else {
         return json!({});
     };
-    let text = advice(cwd, &paths, deadline);
-    if text.is_empty() {
-        json!({})
-    } else {
-        json!({"hookSpecificOutput":{"additionalContext":text}})
+    match scanner(cwd, &["touch"], &paths, deadline).filter(|text| !text.is_empty()) {
+        Some(text) => json!({"hookSpecificOutput":{"additionalContext":text}}),
+        None => json!({}),
     }
 }
 

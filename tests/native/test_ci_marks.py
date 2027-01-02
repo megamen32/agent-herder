@@ -66,6 +66,17 @@ class PureTests(unittest.TestCase):
                     else:
                         self.assertEqual(result.stdout, "")
 
+            batch = subprocess.run(
+                [sys.executable, ci.__file__, "touch", "--",
+                 "old.py", "fresh.py", "nested/new.py", "./old.py"],
+                cwd=root, env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(batch.stderr, "")
+            self.assertEqual(batch.stdout.splitlines(), [
+                "CI mark old: old.py is marked frozen; new work goes to new.py.",
+                "CI mark legacy: nested/new.py is marked remove; new work goes to replacement.py.",
+            ])
+
             brief = subprocess.run(
                 [sys.executable, ci.__file__, "list", "--brief", "--",
                  "old.py", "other.py", "nested", "fresh.py", "../outside.py"],

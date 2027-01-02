@@ -598,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
     listing = commands.add_parser("list")
     listing.add_argument("--brief", action="store_true", help=argparse.SUPPRESS)
     listing.add_argument("paths", nargs="*")
-    commands.add_parser("touch").add_argument("path")
+    commands.add_parser("touch", help="show edit advice for the given paths").add_argument("paths", nargs="+", metavar="path")
     pr = commands.add_parser("pr")
     pr.add_argument("base", nargs="?", default="HEAD~1")
     pr.add_argument("--head", default="HEAD")
@@ -647,7 +647,8 @@ def main(argv: list[str] | None = None) -> int:
         return {path: cache[oid] if oid else None for path, oid in entries.items()}
 
     try:
-        head = revision(args.head if args.command == "pr" else "HEAD")
+        # Touch reads a single tree; ls-tree can resolve HEAD itself.
+        head = "HEAD" if args.command == "touch" else revision(args.head if args.command == "pr" else "HEAD")
         cache = {}
         if args.command == "pr":
             def show_findings(before: str, after: str, text: str, number: int | None = None) -> bool:
@@ -688,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "touch" or brief:
             root = Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve()
             selected = []
-            for candidate in args.paths if brief else (args.path,):
+            for candidate in args.paths:
                 try:
                     path = Path(candidate).resolve().relative_to(root).as_posix()
                 except (ValueError, OSError, RuntimeError):
@@ -701,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             snapshot = tree(head, cache, (MANIFEST, *selected), recursive=brief)
             marks, _ = collect_marks(snapshot)
             lines = (brief_lines(marks, selected, snapshot) if brief
-                     else touch_lines(marks, selected[0]))
+                     else [line for path in selected for line in touch_lines(marks, path)])
             for line in lines:
                 print(line)
             return 0
