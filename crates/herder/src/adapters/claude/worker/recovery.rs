@@ -4,6 +4,9 @@ use super::*;
 use super::super::owner_binding::OwnerLaunchBinding;
 use std::sync::{mpsc,Mutex};
 
+#[cfg(target_os = "linux")]
+mod survivor;
+
 #[derive(Debug, PartialEq)]
 enum Recovery {
     Wait,
@@ -74,9 +77,9 @@ fn recovery_resumes_a_moving_turn_and_fails_one_that_dies_at_once(){
 }
 
 pub(super) fn reconcile(
-    resume_error: super::ResumeError, dir:&Path,guard:&File,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
+    interruption_failure: Option<&'static str>, dir:&Path,guard:&File,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
 )->io::Result<Value>{
-    reconcile_with(resume_error,dir,guard,question_owner,registry,env::current_exe)
+    reconcile_with(interruption_failure,dir,guard,question_owner,registry,env::current_exe)
 }
 
 /// The usage trace is the record of the turn's frames: one line per assistant
@@ -86,8 +89,19 @@ fn frames(dir:&Path)->u64{
         text.bytes().filter(|byte|*byte==b'\n').count() as u64)
 }
 
+pub(in crate::adapters) fn recovery_attempts(row: &Value) -> u64 {
+    row["recoveryAttempts"].as_u64().unwrap_or_else(|| u64::from(row["resumed"] == true))
+}
+
+#[test]
+fn old_receipts_keep_their_attempt_count() {
+    assert_eq!(recovery_attempts(&json!({})), 0);
+    assert_eq!(recovery_attempts(&json!({"resumed":true})), 1);
+    assert_eq!(recovery_attempts(&json!({"recoveryAttempts":2,"resumed":true})), 2);
+}
+
 fn reconcile_with(
-    resume_error: super::ResumeError, dir:&Path,guard:&File,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
+    interruption_failure: Option<&'static str>, dir:&Path,guard:&File,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
     executable:impl FnOnce()->io::Result<PathBuf>,
 )->io::Result<Value>{
     let mut row = read(dir)?;
@@ -111,18 +125,17 @@ fn reconcile_with(
             at - resumed_at,
         ));
         let (decision, streak) = recovery(stopped, gone, dead_ms, attempts);
-        let status = match (decision, resume_error(&row)) {
-            (Recovery::Wait, _) => {
+        let status = match decision {
+            Recovery::Wait => {
                 if gone && row["deadSince"].is_null() {
                     row["deadSince"] = json!(at);
                     atomic(&dir.join("session"), &row)?;
                 }
                 return Ok(row);
             }
-            (Recovery::Stop, _) => "stopped",
-            (Recovery::Fail, _) => "failed",
-            (Recovery::Resume, Some(reason)) => { row["info"]["failure"] = json!(reason); "failed" }
-            (Recovery::Resume, None) => {
+            Recovery::Stop => "stopped",
+            Recovery::Fail => "failed",
+            Recovery::Resume => {
                 let id=row["info"]["id"].as_str().ok_or(io::ErrorKind::InvalidData)?;
                 let turn=row["turn"].as_str().ok_or(io::ErrorKind::InvalidData)?;
                 // Never downgrade an owned question turn to ordinary stdin.
@@ -145,6 +158,7 @@ fn reconcile_with(
                 };
                 // Keep the original prompt/receipt. Only a new authenticated
                 // process generation may produce new native question forms.
+                row["recoveryAttempts"] = json!(recovery_attempts(&row).saturating_add(1));
                 row["resumed"] = json!(true);
                 row["deadSince"] = Value::Null;
                 row["resumedAt"] = json!(at);
@@ -158,7 +172,12 @@ fn reconcile_with(
                         follow_dir(dir);
                         return Ok(row);
                     },
-                    Err(SpawnFailure::BeforeSpawn(_))=>"failed",
+                    Err(SpawnFailure::BeforeSpawn(_))=>{
+                        if let Some(reason) = interruption_failure {
+                            row["info"]["failure"] = json!(reason);
+                        }
+                        "failed"
+                    },
                 }
             }
         };
@@ -220,12 +239,17 @@ pub(super) fn follow_dir(dir:&Path){
 }
 
 pub(super) fn snapshot(
-    resume_error: super::ResumeError, dir:&Path,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
+    interruption_failure: Option<&'static str>, dir:&Path,question_owner:Option<&OwnerLaunchBinding>,registry:Option<&registry::Registry>,
 )->io::Result<Value>{
     let guard = lock(dir)?;
     match guard.try_lock() {
-        Ok(()) => reconcile(resume_error, dir, &guard, question_owner, registry),
-        Err(fs::TryLockError::WouldBlock) => Ok(while_owned(read(dir)?)),
+        Ok(()) => reconcile(interruption_failure, dir, &guard, question_owner, registry),
+        Err(fs::TryLockError::WouldBlock) => {
+            let row = read(dir)?;
+            #[cfg(target_os = "linux")]
+            survivor::cancel_if_orphaned(dir, &row);
+            Ok(while_owned(row))
+        }
         Err(fs::TryLockError::Error(error)) => Err(error),
     }
 }
@@ -297,6 +321,38 @@ mod tests{
     }
 
     #[test]
+    fn crash_loop_failure_is_not_an_unavailable_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = lock(root.path()).unwrap();
+        guard.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let row = json!({
+            "info":{"id":"fixture","status":"running",
+                "nativeLastTurn":{"turnId":"turn","status":"running"}},
+            "turn":"turn","process":null,"questionOwner":null,
+            "deadSince":now-SETTLE_MS-1000,"messages":[]
+        });
+        let reason = "FastAgent was interrupted and could not restart the worker";
+        // An unavailable helper launch is eligible for the restart diagnostic.
+        atomic(&root.path().join("session"), &row).unwrap();
+        let unavailable = reconcile_with(Some(reason), root.path(), &guard, None, None,
+            || Err(io::Error::from(io::ErrorKind::NotFound))).unwrap();
+        assert_eq!(unavailable["info"]["status"], "failed");
+        assert_eq!(unavailable["info"]["failure"], reason);
+        // An exhausted no-progress crash loop must keep the ordinary failure.
+        // No process may be launched, and the task must not be re-released.
+        let mut exhausted = row;
+        exhausted["resumedAt"] = json!(now-SETTLE_MS-2000);
+        exhausted["resumedFrames"] = json!(0);
+        exhausted["resumedDeaths"] = json!(AT_ONCE_LIMIT-1);
+        atomic(&root.path().join("session"), &exhausted).unwrap();
+        let failed = reconcile_with(Some(reason), root.path(), &guard, None, None,
+            || panic!("crash loop must not relaunch")).unwrap();
+        assert_eq!(failed["info"]["status"], "failed");
+        assert!(failed["info"]["failure"].is_null(), "{failed}");
+    }
+
+    #[test]
     fn owned_recovery_does_not_fallback_without_exact_fresh_authority(){
         let root=tempfile::tempdir().unwrap();
         let id=uuid().unwrap();let turn=uuid().unwrap();
@@ -309,18 +365,18 @@ mod tests{
         create_dir_with(&dir,|path|atomic(path,&original)).unwrap();
         let guard=lock(&dir).unwrap();guard.lock().unwrap();
         let impossible=||->io::Result<PathBuf>{panic!("recovery must not spawn without the exact fresh owner")};
-        assert_eq!(reconcile_with(|_|None,&dir,&guard,Some(&launch),None,impossible).unwrap(),original);
+        assert_eq!(reconcile_with(None,&dir,&guard,Some(&launch),None,impossible).unwrap(),original);
         let registry=registry::Registry::new(Arc::new(||{}));
         for candidate in [None,Some(&foreign)]{
             atomic(&dir.join("session"),&original).unwrap();
-            let row=reconcile_with(|_|None,&dir,&guard,candidate,Some(&registry),impossible).unwrap();
+            let row=reconcile_with(None,&dir,&guard,candidate,Some(&registry),impossible).unwrap();
             assert_eq!(row["info"]["status"],"unknown");
             assert_eq!(row["messages"][0]["unknown"],true);
             assert_eq!(row["turn"],turn);
         }
         let mut missing=original.clone();missing["process"]=Value::Null;
         atomic(&dir.join("session"),&missing).unwrap();
-        let row=reconcile_with(|_|None,&dir,&guard,Some(&launch),Some(&registry),impossible).unwrap();
+        let row=reconcile_with(None,&dir,&guard,Some(&launch),Some(&registry),impossible).unwrap();
         assert_eq!(row["info"]["status"],"unknown");
         assert_eq!(row["messages"][0]["unknown"],true);
     }
@@ -359,7 +415,7 @@ os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child",
         fs::set_permissions(&wrapper,fs::Permissions::from_mode(0o700)).unwrap();
         let registry=registry::Registry::new(Arc::new(||{}));
         let guard=lock(&dir).unwrap();guard.lock().unwrap();
-        let row=reconcile_with(|_|None,&dir,&guard,Some(&launch),Some(&registry),||Ok(wrapper)).unwrap();
+        let row=reconcile_with(None,&dir,&guard,Some(&launch),Some(&registry),||Ok(wrapper)).unwrap();
         assert_eq!(row["resumed"],true);
         assert_eq!(row["turn"],turn);
         assert_eq!(row["messages"],original["messages"]);
@@ -390,7 +446,7 @@ os.execv({},[{},"--exact","adapters::claude::worker::owned_spawn_fixture_child",
         // A retained old registry entry cannot be reused even if a stale row
         // happens to be observed again. No second process is spawned.
         atomic(&dir.join("session"),&original).unwrap();
-        let row=reconcile_with(|_|None,&dir,&guard,Some(&launch),Some(&registry),
+        let row=reconcile_with(None,&dir,&guard,Some(&launch),Some(&registry),
             ||->io::Result<PathBuf>{panic!("old registry must not replay")}).unwrap();
         assert_eq!(row["info"]["status"],"unknown");
     }

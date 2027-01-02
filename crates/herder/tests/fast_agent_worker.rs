@@ -55,7 +55,7 @@ fn durable_fast_agent() {
     let root = tmp.path();
     let cli = root.join("fast-agent");
     fs::write(&cli,r#"#!/usr/bin/python3
-import sys,json,pathlib,time,os,signal
+import sys,json,pathlib,time,os,signal,hashlib,socket,datetime
 args=sys.argv
 def arg(k): return args[args.index(k)+1]
 assert args[1]=='go' and '-x' in args and '--quiet' in args
@@ -63,15 +63,41 @@ home=pathlib.Path(arg('--home'))
 assert pathlib.Path(arg('--workspace'))==home
 p=pathlib.Path(arg('--prompt-file'))
 assert p.stat().st_mode & 0o077 == 0
-msg=json.loads(p.read_text())['messages'][0]['content']['text']
+raw=json.loads(p.read_text())['messages'][0]['content']['text']
+msg=raw.split('\n',1)[1] if raw.startswith('<!-- herder-fast-agent-turn:') else raw
 with open('calls','a') as f: print(msg[:8],file=f)
+def write_session(sid):
+ d=home/'sessions'/sid;d.mkdir(parents=True,exist_ok=True)
+ (d/'session.json').write_text(json.dumps(dict(session_id=sid,continuation=dict(cwd=str(home)),metadata=dict(last_user_prompt=raw))))
+if msg=='orphan':
+ for _ in range(500):
+  row=json.loads((p.parent/'session').read_text())
+  if (row.get('process') or {}).get('pid')==os.getpid(): break
+  time.sleep(.01)
+ else: sys.exit('missing process identity')
+ parent=os.getppid();assert parent>1
+ os.kill(parent,signal.SIGKILL)
+ (home/msg).touch()
+ deadline=time.monotonic()+30
+ while home.is_dir() and time.monotonic()<deadline: time.sleep(.02)
+ sys.exit('orphan CLI was not cancelled')
 if msg in ('firstcut','latercut'):
  assert ('--resume' in args)==(msg=='latercut')
  if msg=='latercut': assert arg('--resume')=='native-one'
+ if msg=='firstcut':
+  sid='native-cut'
+  d=home/'sessions'/sid;d.mkdir(parents=True)
+  locks=d.parent/'.locks';locks.mkdir(exist_ok=True)
+  key=sid+'-'+hashlib.sha256(sid.encode()).hexdigest()[:12]
+  owner=dict(pid=os.getpid(),host=socket.gethostname(),surface='harness',
+             started_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+  (locks/(key+'.owner.json')).write_text(json.dumps(owner))
+  (d/'session.json').write_text(json.dumps(dict(session_id=sid)))
  for _ in range(500):
-  if json.loads((p.parent/'session').read_text()).get('process'): break
+  row=json.loads((p.parent/'session').read_text())
+  if row.get('process') and (msg!='firstcut' or row.get('nativeId')=='native-cut'): break
   time.sleep(.01)
- else: sys.exit('missing process')
+ else: sys.exit('missing process or early native session')
  parent=os.getppid();assert parent>1
  os.kill(parent,signal.SIGKILL)
  (home/msg).touch()
@@ -80,19 +106,41 @@ if msg in ('firstcut','latercut'):
   time.sleep(.01)
  sys.exit(1)
 if msg.startswith('Your turn') and (home/'quota-gone').exists(): sys.exit('429 rate limit exceeded')
+if msg.startswith('Your turn') and '--resume' not in args:
+ assert 'precut' in msg and pathlib.Path.cwd()==home
+ sid='native-fresh'
+ write_session(sid)
+elif msg=='precut':
+ pathlib.Path('work-in-progress').write_text('preserved')
+ for _ in range(500):
+  if json.loads((p.parent/'session').read_text()).get('process'): break
+  time.sleep(.01)
+ os.kill(os.getppid(),signal.SIGKILL)
+ (home/msg).touch()
+ for _ in range(500):
+  if (home/(msg+'.exit')).exists(): break
+  time.sleep(.01)
+ sys.exit(1)
 if msg in ('termcut','cutlimit'):
  if msg=='cutlimit': (home/'quota-gone').touch()
  for _ in range(500):
   if json.loads((p.parent/'session').read_text()).get('process'): break
   time.sleep(.01)
  os.kill(os.getpid(),signal.SIGTERM)
+ if '--resume' not in args: sys.exit(1)
 if msg in ('one','two'):
  assert '--resume' not in args
  sid='native-'+msg
+ write_session(sid)
  while not (home/'release').exists(): time.sleep(.01)
+elif msg.startswith('Your turn') and '--resume' not in args:
+ assert pathlib.Path('work-in-progress').read_text()=='preserved'
 else:
  sid=arg('--resume')
- assert sid==('native-two' if msg=='second' else 'native-one')
+ assert sid in ('native-one','native-two','native-cut')
+if msg.startswith('Your turn') and sid=='native-cut' and not (home/'first-recovery').exists():
+ (home/'first-recovery').touch()
+ sys.exit('first recovery failed')
 if msg=='limit': sys.exit('429 rate limit exceeded')
 if msg=='crash': sys.exit('api_key=sk-private\nworker crashed')
 if msg=='empty': sys.exit(0)
@@ -111,7 +159,8 @@ print('ok')
     let a = rpc("createSession", create.clone())["id"].clone();
     let b = rpc("createSession", create.clone())["id"].clone();
     assert_eq!(rpc("getSession", json!({"id":a}))["harness"], "fast-agent");
-    let cut = rpc("createSession", create)["id"].clone();
+    let cut = rpc("createSession", create.clone())["id"].clone();
+    let pre_session_cut = rpc("createSession", create)["id"].clone();
     let send = |id: &Value, msg: &str| json!({"id":id,"options":{"inputId":&msg[..msg.len().min(8)],"message":msg}});
     let receipt = rpc("sendMessage", send(&a, "one"));
     assert_eq!(receipt["ok"], true);
@@ -125,9 +174,11 @@ print('ok')
     for (id, msg, status) in [
         (&a, "", "idle"),
         (&b, "", "idle"),
+        (&b, "missing", "failed"),
         (&b, "second", "idle"),
-        (&cut, "firstcut", "failed"),
+        (&cut, "firstcut", "idle"),
         (&a, "latercut", "idle"),
+        (&pre_session_cut, "precut", "idle"),
         (&a, "termcut", "idle"),
         (&a, long.as_str(), "idle"),
         (&a, "limit", "failed"),
@@ -136,21 +187,23 @@ print('ok')
         (&a, "empty", "failed"),
         (&a, "mismatch", "unknown"),
         (&a, "hold", "stopped"),
+        #[cfg(target_os = "linux")]
+        (&a, "orphan", "stopped"),
     ] {
         let key = json!({"id":id});
         let mut sent = Value::Null;
+        // A persisted native identity must not silently become a fresh
+        // session if its metadata cannot currently be verified.
+        let hidden = root.join("sessions/native-two/session.json");
+        let saved = hidden.with_extension("saved");
+        if msg == "missing" {
+            fs::rename(&hidden, &saved).unwrap();
+        }
         if !msg.is_empty() {
             sent = rpc("sendMessage", send(id, msg));
             assert_eq!(sent["ok"], true, "{sent}");
         }
-        if msg == "hold" {
-            // The stop herder itself sends: only the named input is cut.
-            let mut cancel = |input: &Value| rpc("cancelTurn", json!({"id":id,"inputMessageId":input}));
-            assert_eq!(cancel(&receipt["nativeInputMessageId"])["cancelled"], false);
-            let input = &sent["nativeInputMessageId"];
-            assert_eq!(cancel(input), json!({"sessionId":id,"inputMessageId":input,"cancelled":true}));
-        }
-        if matches!(msg, "firstcut" | "latercut") {
+        if matches!(msg, "firstcut" | "latercut" | "precut" | "orphan") {
             for _ in 0..500 {
                 if root.join(msg).exists() {
                     break;
@@ -158,11 +211,27 @@ print('ok')
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(root.join(msg).exists());
-            assert_eq!(rpc("getSession", key.clone())["status"], "running");
-            fs::write(root.join(format!("{msg}.exit")), "").unwrap();
+            drop(rpc);
+            rpc = runner(root);
+            let active = rpc("getSession", key.clone());
+            assert_eq!(active["status"], "running", "{active}");
+            assert_eq!(
+                active["nativeLastTurn"]["turnId"], sent["nativeInputMessageId"]
+            );
+            assert_eq!(rpc("sendMessage", send(id, msg)), sent);
+            if msg != "orphan" {
+                fs::write(root.join(format!("{msg}.exit")), "").unwrap();
+            }
+        }
+        if matches!(msg, "hold" | "orphan") {
+            // The stop herder itself sends: only the named input is cut.
+            let mut cancel = |input: &Value| rpc("cancelTurn", json!({"id":id,"inputMessageId":input}));
+            assert_eq!(cancel(&receipt["nativeInputMessageId"])["cancelled"], false);
+            let input = &sent["nativeInputMessageId"];
+            assert_eq!(cancel(input), json!({"sessionId":id,"inputMessageId":input,"cancelled":true}));
         }
         let mut row = Value::Null;
-        for _ in 0..500 {
+        for _ in 0..950 {
             row = rpc("getSession", key.clone());
             if row["status"] != "running" {
                 break;
@@ -170,8 +239,34 @@ print('ok')
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(row["status"], status, "{row}");
-        if msg == "firstcut" {
-            assert!(row["failure"].as_str().unwrap().contains("native session"));
+        if msg == "missing" {
+            assert_eq!(row["failure"], "FastAgent saved native session could not be verified; no prompt was sent", "{row}");
+            assert!(!fs::read_to_string(root.join("calls")).unwrap().lines().any(|line| line == "missing"));
+            let stored: Value = serde_json::from_slice(&fs::read(
+                root.join("herder-workers").join(id.as_str().unwrap()).join("session")
+            ).unwrap()).unwrap();
+            assert_eq!(stored["nativeId"], "native-two");
+            fs::rename(&saved, &hidden).unwrap();
+        }
+        if matches!(msg, "firstcut" | "orphan") {
+            let stored: Value = serde_json::from_slice(
+                &fs::read(
+                    root.join("herder-workers")
+                        .join(id.as_str().unwrap())
+                        .join("session"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            if msg == "firstcut" {
+                assert_eq!(stored["nativeId"], "native-cut");
+                assert_eq!(stored["recoveryAttempts"], 2);
+            } else {
+                assert_eq!(stored["recoveryAttempts"], 0);
+                assert_eq!(
+                    stored["info"]["nativeLastTurn"]["turnId"], sent["nativeInputMessageId"]
+                );
+            }
         }
         if msg == "mismatch" {
             assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);
@@ -193,7 +288,13 @@ print('ok')
         1
     );
     let calls = fs::read_to_string(root.join("calls")).unwrap();
-    for (prompt, count) in [("firstcut", 1), ("latercut", 1), ("termcut", 1), ("Your tur", 3)] {
+    for (prompt, count) in [
+        ("firstcut", 1),
+        ("latercut", 1),
+        ("termcut", 1),
+        ("precut", 1),
+        ("Your tur", 6),
+    ] {
         assert_eq!(
             calls.lines().filter(|line| *line == prompt).count(),
             count,

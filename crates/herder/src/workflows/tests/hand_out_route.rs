@@ -417,3 +417,61 @@ async fn the_recorded_opencode_switch_keeps_the_answer_and_offers_the_next_place
     assert_eq!(created, [requested, "next-place"]);
     assert_eq!(events.iter().filter(|event| event["op"] == "deliver").count(), 2);
 }
+
+/// Replay the durable hand-out transcript across the adapter failure boundary.
+/// A dead FastAgent and a lost/unconfirmed send are not interchangeable.
+#[test]
+fn restart_interruption_releases_the_item_without_spending_a_try() {
+    use crate::application::coordination::{
+        channel::{GoalState, Task},
+        hand_out::{self, Answer},
+    };
+    let source = compile_workflow(include_str!("../../../workflows/hand-out.ts")).unwrap();
+    let start = json!({"id":"one","topic":"plan","me":"herder-hands-job","folder":"/",
+        "prompt":"do it","route":[{"instance":"fast-agent-local","model":"gpt"}]});
+    for (error, reopens) in [
+        ("Interrupted before FastAgent confirmed a native session; task was not replayed", true),
+        ("FastAgent was interrupted and could not restart the worker", true),
+        ("delivery outcome unknown", false),
+    ] {
+        let mut journal = Journal::new();
+        let mut report = None;
+        for _ in 0..40 {
+            let calls = match run_step(&source, &journal, &json!({})) {
+                StepResult::Suspended(calls) => calls,
+                StepResult::Completed(_) => break,
+                other => panic!("{other:?}"),
+            };
+            for call in calls {
+                let args = &call.args["args"];
+                let entry = if call.kind == "agent.ask" {
+                    JournalValue::Err { ok: false, issued_rev: 0, rev: 0, error: format!(
+                        "workflow_ask:{}", json!({"action":"fail","error":error,"unsent":false,"busy":false})
+                    ) }
+                } else {
+                    if args["answer"].is_object() {
+                        report = Some(args["answer"].clone());
+                    }
+                    let value = match call.args["tool"].as_str() {
+                        Some("goal_list") => json!({"start":[start],"held":[]}),
+                        _ => json!({}),
+                    };
+                    JournalValue::Ok { ok: true, issued_rev: 0, rev: 0, value }
+                };
+                journal.insert(call.key, entry);
+            }
+        }
+        let answer: Answer = serde_json::from_value(report.expect("hand-out reports its answer")).unwrap();
+        let task = Task { tries: 2, ..Task::default() };
+        let change = hand_out::change(&task, &answer, 0);
+        if reopens {
+            assert_eq!(change.state, GoalState::Open, "{change:?}");
+            assert_eq!(change.assignee.as_deref(), Some(""));
+            assert_eq!(change.tries, None);
+            assert_eq!(change.due.as_deref(), Some(""));
+        } else {
+            assert_eq!(change.state, GoalState::Blocked, "{change:?}");
+            assert_eq!(change.tries, Some(3));
+        }
+    }
+}
