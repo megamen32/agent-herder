@@ -191,6 +191,13 @@ mod tests {
         );
     }
     #[test]
+    fn delivery_skip_summary_contains_only_counts() {
+        assert_eq!(delivery_skip_summary(0, 0), None);
+        let line = delivery_skip_summary(2, 3).unwrap();
+        assert_eq!(line, "telegram notice delivery skipped: not_open=2 already_claimed=3");
+    }
+
+    #[test]
     fn failed_concurrent_answer_does_not_edit_telegram() {
         assert_eq!(callback_delivery(false), CallbackDelivery::AlreadyAnswered);
         assert_eq!(callback_delivery(true), CallbackDelivery::Edit);
@@ -222,6 +229,12 @@ fn store_path(settings: &Settings) -> Option<PathBuf> {
     settings.notice_store.clone().filter(|_| settings.notices)
 }
 
+fn delivery_skip_summary(not_open: usize, already_claimed: usize) -> Option<String> {
+    (not_open + already_claimed > 0).then(|| format!(
+        "telegram notice delivery skipped: not_open={not_open} already_claimed={already_claimed}"
+    ))
+}
+
 pub(super) async fn worker(bot: &Bot, settings: &Settings) -> io::Result<()> {
     let Some(path) = store_path(settings) else {
         return std::future::pending().await;
@@ -229,8 +242,10 @@ pub(super) async fn worker(bot: &Bot, settings: &Settings) -> io::Result<()> {
     loop {
         let mut store = NoticeStore::open(&path)?;
         let notices: Vec<_> = store.notices().cloned().collect();
+        let (mut not_open, mut already_claimed) = (0usize, 0usize);
         for notice in notices {
             let Some(rendered) = render_notice(&notice) else {
+                not_open += 1;
                 continue;
             };
             if !store.claim_delivery(
@@ -238,6 +253,7 @@ pub(super) async fn worker(bot: &Bot, settings: &Settings) -> io::Result<()> {
                 "telegram",
                 &bot.token.split(':').next().unwrap_or("bot"),
             )? {
+                already_claimed += 1;
                 continue;
             }
             let keyboard: Vec<Vec<Value>> = rendered
@@ -258,6 +274,9 @@ pub(super) async fn worker(bot: &Bot, settings: &Settings) -> io::Result<()> {
                     &bot.token.split(':').next().unwrap_or("bot"),
                 )?;
             }
+        }
+        if let Some(line) = delivery_skip_summary(not_open, already_claimed) {
+            herder::application::log_queue::line(line);
         }
         sleep(Duration::from_secs(settings.poll_seconds.max(1))).await;
     }

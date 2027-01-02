@@ -151,6 +151,16 @@ impl Runner {
         if !self.ready {
             return Err(RpcError::Protocol);
         }
+        let confirmation = if method == "getSessionMessages" {
+            params.get("confirmMessageId").map(|value| {
+                value.as_str().filter(|id| {
+                    !id.trim().is_empty() && id.trim() == *id && id.len() <= 4096
+                        && !id.chars().any(char::is_control)
+                }).ok_or(RpcError::Invalid)
+            }).transpose()?
+        } else {
+            None
+        };
         if method == "getMessageAdmission" {
             return super::admission::lookup(config, params).await;
         }
@@ -336,16 +346,28 @@ impl Runner {
                     return message_response(messages, include_observation);
                 }
                 let id = session_id(params)?;
-                if let Some(rows) = params.get("confirmMessageId").and_then(Value::as_str).and_then(|message| sessions.confirmed_row(config, id, message)) {
+                if let Some(message) = confirmation
+                    && let Some(rows) = sessions.confirmed_row(config, id, message)
+                {
                     return message_response(rows, include_observation);
                 }
-                let messages = match sessions.messages(config, id, size).await {
+                let mut messages = match sessions.messages(config, id, size).await {
                     // The reads of a running turn are kept off its tab: a turn whose end was lost must not hide the chat.
                     Err(RpcError::Unavailable) if super::stuck_turn::over_after_look(config, params, sessions).await => {
                         sessions.messages(config, id, size).await?
                     }
                     read => read?,
                 };
+                if let Some(message) = confirmation {
+                    // A missing local receipt is not a negative result. Confirm
+                    // only the requested user message in the selected history.
+                    let rows = messages.as_array_mut().ok_or(RpcError::Unavailable)?;
+                    rows.retain(|row| row["id"] == message && row["nativeMessageId"] == message
+                        && row["sessionId"] == id && row["role"] == "user");
+                    if rows.len() != 1 {
+                        return Err(RpcError::Invalid);
+                    }
+                }
                 message_response(messages, include_observation)
             }
             "getRecoveryBoundary" => {

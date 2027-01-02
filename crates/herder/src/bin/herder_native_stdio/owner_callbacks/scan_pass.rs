@@ -88,8 +88,37 @@ pub(super) struct ScanPlan {
     pub(super) registered: usize,
     pub(super) pending: usize,
     work: Vec<Work>,
+    skips: ScanSkips,
+}
+#[derive(Default)]
+struct ScanSkips {
+    cyclic: usize,
+    outside_pass: usize,
+    recorded: usize,
+    unchanged: usize,
+    backoff: usize,
+}
+impl ScanSkips {
+    fn record_ineligible(&mut self, f: schedule::Facts) {
+        if f.explicit && f.recorded && !f.controlled {
+            self.recorded += 1;
+        } else if !(f.included || f.queued) {
+            self.outside_pass += 1;
+        } else if !f.changed {
+            self.unchanged += 1;
+        } else {
+            self.backoff += 1;
+        }
+    }
 }
 impl ScanPlan {
+    pub(super) fn skip_summary(&self) -> Option<String> {
+        let s = &self.skips;
+        (s.cyclic + s.outside_pass + s.recorded + s.unchanged + s.backoff > 0).then(|| format!(
+            "parent callback scan skipped: cyclic={} outside_pass={} recorded={} unchanged={} backoff={}",
+            s.cyclic, s.outside_pass, s.recorded, s.unchanged, s.backoff
+        ))
+    }
     pub(super) fn scheduled_reads(&self) -> usize {
         self.work.iter().filter(|work| work.native).count()
     }
@@ -205,13 +234,17 @@ fn plan_observed(
     }
     let mut rows=Vec::new();
     let mut work=HashMap::new();
+    let mut skips=ScanSkips::default();
     for owner in groups {
         let explicit=std::sync::Arc::new(owner.children.iter().filter_map(|row| {
             row.child.completion.as_ref().map(|callback|(row.child.reference.clone(),callback.turn_id.clone()))
         }).collect::<HashSet<_>>());
         for row in owner.children {
             let ObservedChild{key,child,stamp,recorded,readiness,sent,backoff}=row;
-            if cyclic(&child.target,&edges[&key.principal]) { continue; }
+            if cyclic(&child.target,&edges[&key.principal]) {
+                skips.cyclic += 1;
+                continue;
+            }
             let stamp=stamp.filter(|_|owner.controlled);
             let included=scan_includes(kind,&owner.instance,owner.event_feed,owner.callback_inputs,&child.target.native_session_id);
             if included && matches!(kind,ScanKind::Reactive(_)) {
@@ -237,6 +270,7 @@ fn plan_observed(
                 readiness,new_send:read_backoff::sent_after(backoff,sent)||event,
             };
             let Some(choice)=schedule::choose(facts) else {
+                skips.record_ineligible(facts);
                 continue;
             };
             let event=event&&choice.native;
@@ -257,7 +291,7 @@ fn plan_observed(
         state.busy.insert(job.owner);
         Some(job)
     }).collect();
-    ScanPlan{registered,pending,work}
+    ScanPlan{registered,pending,work,skips}
 }
 
 #[derive(Default)]

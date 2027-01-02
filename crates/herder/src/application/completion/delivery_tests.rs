@@ -66,10 +66,12 @@ fn unsettled_cloud_rows_use_no_writer_sections_in_a_delivery_pass() {
     let mut pass = || {
         now.set(now.get() + 100_000);
         store.writer_sections.set(0);
+        let mut notes = Vec::new();
         deliver_due(&store, || now.get(), |item: &OutboxItem| {
             sent.borrow_mut().push(item.event_id.clone());
             Err(ParentSinkError::unknown("delivery_unconfirmed"))
-        }, |_| {});
+        }, |line| notes.push(line));
+        assert!(notes.iter().any(|line| line.contains("cloud_unsettled=1")));
         store.writer_sections.get()
     };
     assert_eq!(pass(), 1, "the overdue row gets its notice");
@@ -113,10 +115,13 @@ fn denied_admission_preserves_outbox_then_delivers_once() {
         sends.set(sends.get() + 1);
         Ok(Some(json!({"native_receipt_id": "fixture-receipt"})))
     };
+    let mut notes = Vec::new();
     assert_eq!(
-        deliver_due_if(&store, || now.get(), |_, _| false, &mut send, |_| {}),
+        deliver_due_if(&store, || now.get(), |_, _| false, &mut send, |line| notes.push(line)),
         0
     );
+    assert!(notes.iter().any(|line| line.contains("claim skipped")));
+    assert!(!notes.iter().any(|line| line.contains("fixture")));
     assert_eq!(sends.get(), 0);
     assert_eq!(snapshot(), before);
     assert_eq!(
@@ -425,6 +430,7 @@ fn busy_parent_is_probed_once_without_failure_notices_or_lost_rows() {
     let mut notes = Vec::new();
     assert_eq!(deliver_due(&store, || now.get(), &mut send, |line| notes.push(line)), 1);
     assert_eq!(calls.get(), 2, "one probe per parent in a pass");
+    assert!(notes.iter().any(|line| line.contains("parent_busy=2")));
     let status = |event: &ChildCompletion| {
         outbox_status(open().writer.connection(), &key(event)).unwrap()
     };
