@@ -39,10 +39,12 @@ const CHECKS = "github/checks";
 function callbackItems(rows, externalRows, now) {
   const nodes = new Map(), valid = s => typeof s === "string" && s.length > 0 && s.length <= 4096 && !/[\x00-\x1f\x7f]/.test(s);
   const count = n => Number.isSafeInteger(n) && n >= 0;
-  const labelValue = (s, max) => valid(s) && s.length <= max ? s : "";
+  // The backend bounds title and purpose with Rust chars(), not UTF-16 units.
+  const titleValue = s => valid(s) && [...s].length <= 120 ? s : "";
+  const projectValue = s => valid(s) && s.length <= 160 ? s : "";
   const node = (ref, label) => {
     if (!nodes.has(ref)) nodes.set(ref, { key: "callback-session/" + encodeURIComponent(ref), id: ref, topic: "", title: "Сессия без названия", note: "", who: "", kind: "open", said: "callback", still: "", question: "", until: "", after: [], heard: [] });
-    const item = nodes.get(ref), title = labelValue(label?.title,120), purpose = labelValue(label?.purpose, 120), project = labelValue(label?.project, 160);
+    const item = nodes.get(ref), title = titleValue(label?.title), purpose = titleValue(label?.purpose), project = projectValue(label?.project);
     const human = s => s && s !== ref && !(!/\s/.test(s) && (/^(?:session:|[\da-f-]{16,}$)/i.test(s) || s.includes("::")));
     if (human(title)) {
       item.title = title; item.observedTitle = true;
