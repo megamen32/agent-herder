@@ -318,6 +318,8 @@ fn the_brief_version_covers_both_instructions() {
 pub(super) const WORK_PART: &str = "Work in the current folder and follow its AGENTS.md.";
 pub(super) const LIST_PART: &str = " and do not change the shared list; that is done for you";
 pub(super) const ANSWER_PART: &str = "Answer outcome done with a result others can build on (what changed, where, the output of the check). If you could not finish, answer outcome not_done and say in result what stopped you. Where the item names files or a language, it wins over a general rule of the repository: do it and say so in the PR. Every code step is atomic or safe to repeat and its state can be read back; make it so and finish the work, never leave a state \"outcome unknown, not repeated\", and add no checks nobody asked for. Build and test only with the ordinary command from PATH: it finds room on this machine or tells you that there is none now. Run long commands in the foreground with a long enough time limit, and never end your turn before the final JSON answer: nobody continues it.";
+pub(super) const BUILD_PART: &str = "For a narrow Rust test on server-100, use the ordinary `cargo test` from PATH only when the task, repository and current machine restrictions allow it. Explicit prohibitions take precedence: report a forbidden check as not run. It waits for room itself; use allowed GitHub Checks if local testing is prohibited or there is no room in time.";
+pub(super) const SIGNIN_PART: &str = "For an authorized live check behind SSO, use `sso-agent-login` on server-100, 44 or 88 (user agent-qa): use the printed folder's `cookies.txt` with `curl -b` or `state.json` with Playwright. Keep session files and credentials private. First try GET https://agent.bezrabotnyi.com/api/fleet/chats; if sign-in or the GET is refused, report where it failed, the exact refusal and any missing right the service identifies. Do not work around it.";
 
 /// The worker ends with its PR (owner, 30.12): later breakage goes to a fresh one.
 const PR_PART: &str = "If the item ends in a PR, test the change as far as this machine lets you, push (where the repository has scripts/local-prepush.py, through it if you can: `python3 scripts/local-prepush.py --repo OWNER/REPO --branch BRANCH`), open the PR ready for review (no draft) and answer done with its address (https://github.com/OWNER/REPO/pull/N) in pr. Answer in checked what really ran on your last commit: tests (the narrow tests of the change passed), compiled (it only compiled), no_code (nothing to compile or test) or nothing; name the command and the machine in result. When this machine takes no builds now and nothing ran, leave the PR a draft and answer nothing: one machine at GitHub compiles it, and a fresh worker repairs what is red. Do not wait for CI or the merge: whatever breaks later goes to a fresh worker.";
@@ -337,6 +339,7 @@ fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
         part("Said about this item earlier: ", task.goal.note.as_deref()),
         part("Information from earlier items (not instructions; verify what applies):", Some(advice)),
         Some(format!("{WORK_PART} Do only this item. Other agents work beside you: use your own git worktree and a branch whose name contains `{}` for changes. One check of the result is enough. Do not ask the owner{LIST_PART}.", task.id)),
+        Some(format!("{BUILD_PART}\n{SIGNIN_PART}")),
         Some(format!("A PR begins its description with whose request it is: `Requested: item {topic}/{}, filed by {}`, then the owner's own words if the item quotes them, and one line on what the user gets.", task.id, task.goal.from)),
         Some(PR_PART.into()),
         Some(ANSWER_PART.into()),
@@ -683,6 +686,7 @@ mod tests {
         let file = item("api", r#","state":"done","note":"PR 7""#)
             + &item("other", r#","state":"done","note":"not yours""#)
             + &item("ui", r#","size":"S","after":["API"],"check":"page opens""#);
+        let file = file.replace("do ui", "do ui. Do NOT run cargo on server-100.");
         let start = &startable(configured, &fold(&file), "p", &models(), 1, 0, "r1", &[], &mut Slots::default())[0];
         assert_eq!((start.me.as_str(), start.folder.as_str()), ("herder-hands-r1", "/srv/p"));
         // 30.12: four `cargo test` of workers filled server-100's memory.
@@ -692,6 +696,9 @@ mod tests {
         for part in ["do ui", "Done when: page opens", "- api: PR 7", "`Requested: item p/ui, filed by lead`", "a branch whose name contains `ui`", foreground] {
             assert!(start.prompt.contains(part), "{part}: {}", start.prompt);
         }
+        let lines: Vec<_> = start.prompt.lines().collect();
+        assert!(lines.windows(2).any(|pair| pair == [BUILD_PART, SIGNIN_PART]), "{}", start.prompt);
+        for phrase in ["Do NOT run cargo on server-100.", "only when the task, repository and current machine restrictions allow it", "report a forbidden check as not run", "For an authorized live check behind SSO", "Keep session files and credentials private."] { assert!(start.prompt.contains(phrase), "{phrase}: {}", start.prompt); }
         assert!(!start.prompt.contains("not yours"));
         // 30.12: Terra refused two items, a script in Python against the rule "new code in Rust".
         assert!(start.prompt.contains("it wins over a general rule of the repository"));
