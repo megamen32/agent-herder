@@ -70,6 +70,31 @@ def pulls(n):
     return [[i, f"head-{i}"] for i in range(1, n + 1)]
 
 
+class EligibilityDecisionTest(unittest.TestCase):
+    def test_pure_batch_admission_cases(self):
+        member = (7, "a" * 40)
+        base = {"state": "open", "draft": False, "title": "Ready", "labels": [],
+                "body": "", "base": {"ref": "main"},
+                "head": {"sha": member[1], "repo": {"full_name": "acme/demo"}}}
+        cases = (
+            ("eligible", {}, True),
+            ("closed", {"state": "closed"}, False),
+            ("draft", {"draft": True}, False),
+            ("changed head", {"head": {"sha": "b" * 40,
+                                      "repo": {"full_name": "acme/demo"}}}, False),
+            ("foreign repository", {"head": {"sha": member[1],
+                                               "repo": {"full_name": "other/repo"}}}, False),
+            ("wrong base", {"base": {"ref": "release"}}, False),
+            ("hold label", {"labels": [{"name": "hold"}]}, False),
+            ("do not merge body", {"body": "Do not merge yet"}, False),
+        )
+        for name, changes, expected in cases:
+            with self.subTest(name=name):
+                pr = {**base, **changes}
+                self.assertEqual(queue.eligible([member], [pr], "acme/demo"), expected)
+        self.assertFalse(queue.eligible([member], [], "acme/demo"))
+
+
 class StandingIntegrationTest(unittest.TestCase):
     def tick(self, gh, members, urgent=(), mode="merge"):
         admitted = [p for p in members if gh.statuses.get(tuple(p), ("",))[0] != "failure"]
