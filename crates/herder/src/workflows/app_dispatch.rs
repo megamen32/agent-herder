@@ -1,4 +1,4 @@
-use super::*;
+use super::{app_ask_fail::StartFailureEvidence, *};
 
 impl WorkflowApplication {
     pub(super) async fn dispatch_agent(
@@ -64,7 +64,7 @@ impl WorkflowApplication {
         let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
         let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
-        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, true);
+        let unsent = |error: &str| self.finish_ask_failure(&id, &source, &journal, &call, error, true, None, StartFailureEvidence::NoEffect);
         let previous_key = args["continue_key"].as_str();
         let previous = previous_key
             .map(|key| &dispatch[key])
@@ -327,17 +327,19 @@ impl WorkflowApplication {
                 let error = create_error_text(&content)
                     .unwrap_or_else(|| "create session returned no session_ref".into());
                 // A missing create receipt is ambiguous. A new journal key would authorize another create.
-                if create_effect_is_none(&content) {
-                    if current["create_check_at"].is_null()
-                        && current["dispatched"] != true
-                        && current["attempts"].as_u64() == Some(1)
-                        && !super::ask_accepted::reconcile::armed(current)
-                        && workflows_core::provider_error::declared_sign_in_refusal(&content)
-                    {
-                        unsent(workflows_core::provider_error::SIGN_IN_REFUSAL);
-                    } else { unsent(&error); }
-                } else {
+                let evidence = StartFailureEvidence::from_create(&content);
+                if evidence == StartFailureEvidence::Unknown {
                     reconcile_create(&error);
+                } else if evidence == StartFailureEvidence::NoEffect
+                    && current["create_check_at"].is_null()
+                    && current["dispatched"] != true
+                    && current["attempts"].as_u64() == Some(1)
+                    && !super::ask_accepted::reconcile::armed(current)
+                    && workflows_core::provider_error::declared_sign_in_refusal(&content)
+                {
+                    unsent(workflows_core::provider_error::SIGN_IN_REFUSAL);
+                } else {
+                    self.finish_ask_failure(&id, &source, &journal, &call, &error, true, None, evidence);
                 }
                 return;
             };
