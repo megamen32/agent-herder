@@ -2,6 +2,11 @@ use super::*;
 
 const METHODS: &[&str] =
     &["init", "getSession", "getSessionMessages", "listActiveSessions", "getNativeWorkspaceDirectory"];
+enum ControllerError {
+    Unavailable,
+    Invalid,
+}
+
 struct Port {
     root: PathBuf,
     manifest: Option<PathBuf>,
@@ -48,26 +53,43 @@ impl Port {
         serde_json::from_value(m["port"].clone()).ok()
     }
     fn get(&self, port: u16, id: &str, suffix: &str, limit: Option<usize>) -> Read {
-        let mut url = endpoint(port, id, suffix)?;
+        self.fetch(port, id, suffix, limit).map_err(|_| FAILED)
+    }
+    fn fetch(
+        &self,
+        port: u16,
+        id: &str,
+        suffix: &str,
+        limit: Option<usize>,
+    ) -> Result<Value, ControllerError> {
+        use ControllerError::{Invalid, Unavailable};
+
+        let mut url = endpoint(port, id, suffix).map_err(|_| Invalid)?;
         if let Some(n) = limit {
             url.set_query(Some(&format!("limit={n}")));
         }
         self.rt.block_on(async {
-            let mut r = self.client.get(url).send().await.map_err(|_| FAILED)?;
+            let mut r = self.client.get(url).send().await.map_err(|err| {
+                if err.is_connect() || err.is_timeout() {
+                    Unavailable
+                } else {
+                    Invalid
+                }
+            })?;
             if r.status() == 404 && suffix.is_empty() {
                 return Ok(Value::Null);
             }
             if !r.status().is_success() {
-                return Err(FAILED);
+                return Err(Invalid);
             }
             let mut bytes = Vec::new();
-            while let Some(chunk) = r.chunk().await.map_err(|_| FAILED)? {
+            while let Some(chunk) = r.chunk().await.map_err(|_| Invalid)? {
                 if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
-                    return Err(FAILED);
+                    return Err(Invalid);
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object).ok_or(FAILED)
+            serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object).ok_or(Invalid)
         })
     }
     fn project(&self, db: Option<&Connection>, mut row: Value, state: Option<u64>, at: i64) -> Value {
@@ -152,8 +174,26 @@ impl Port {
             "getNativeWorkspaceDirectory" => Ok(self.db().and_then(|db| self.cwd(&db, id)).unwrap_or_default()),
             "listActiveSessions" => self.active(&self.db().ok_or(FAILED)?, self.controller()),
             "getSession" | "getSessionMessages" => {
-                let port = self.controller().ok_or(FAILED)?;
-                let body = self.get(port, id, "", None)?;
+                let archived_messages = || {
+                    let limit = c.params.limit.unwrap_or(100).clamp(1, 200) as usize;
+                    crate::adapters::minimax_code::archive::messages(
+                        &self.root.join("v2/sessions"), id, limit,
+                    ).map_err(|()| FAILED)
+                };
+                // Archive history is useful even without the desktop controller,
+                // but cannot establish liveness or authority for a write.
+                let Some(port) = self.controller() else {
+                    return if c.method() == "getSessionMessages" { archived_messages() } else { Err(FAILED) };
+                };
+                let body = match self.fetch(port, id, "", None) {
+                    Ok(Value::Null) | Err(ControllerError::Unavailable)
+                        if c.method() == "getSessionMessages" =>
+                    {
+                        return archived_messages();
+                    }
+                    Ok(body) => body,
+                    Err(_) => return Err(FAILED),
+                };
                 if body.is_null() {
                     return Ok(Value::Null);
                 }
@@ -161,7 +201,11 @@ impl Port {
                 identity(id, row)?;
                 if c.method() == "getSessionMessages" {
                     let n = c.params.limit.unwrap_or(100).clamp(1, 5000) as usize;
-                    return messages(id, &self.get(port, id, "message", Some(n))?["messages"], n);
+                    return match self.fetch(port, id, "message", Some(n)) {
+                        Ok(body) => messages(id, &body["messages"], n),
+                        Err(ControllerError::Unavailable) => archived_messages(),
+                        Err(ControllerError::Invalid) => Err(FAILED),
+                    };
                 }
                 let state = continuation(&self.get(port, id, "turn-continuation", None)?)?;
                 Ok(self.project(self.db().as_ref(), row.clone(), Some(state), now()))
@@ -237,7 +281,11 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
         database: None,
         host: "test".into(),
         rt: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
-        client: reqwest::Client::new(),
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap(),
     };
     let profile = Profile::new("minimax-code", METHODS).unwrap().with_launcher_caps(&["quickNoList", "quickDirectFirst", "quickDirectOnly", "noSessionConvert"]);
     let input =
@@ -256,6 +304,14 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
     assert_eq!(replies[3]["result"]["cwd"], json!(root.canonicalize().unwrap()));
     assert_eq!(replies[4]["error"]["code"], -32601);
 
+    let archived = root.join("v2/sessions/1234-session_live");
+    fs::create_dir_all(&archived).unwrap();
+    fs::write(archived.join("manifest.json"), br#"{"sessionId":"live"}"#).unwrap();
+    fs::write(
+        archived.join("messages.jsonl"),
+        br#"{"message":{"role":"user","content":"archive only"}}"#,
+    )
+    .unwrap();
     use std::io::{BufRead, Write};
     let listener = crate::test_ports::loopback_listener();
     fs::create_dir(root.join("run")).unwrap();
@@ -273,6 +329,8 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
                 "live/message?limit=3",
                 json!({"messages":[{"msg_id":"m","turn_id":"t","role":"assistant","msg_content":"answer"}]}),
             ),
+            ("live", json!({"session":{"session_id":"live"}})),
+            ("live/message?limit=3", json!(["malformed reply"])),
         ] {
             let (mut socket, _) = listener.accept().unwrap();
             let mut lines = io::BufReader::new(&socket).lines();
@@ -287,9 +345,11 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
         }
     });
     let mut frames = input.split_inclusive(|b| *b == b'\n').take(2).flatten().copied().collect::<Vec<_>>();
+    let handshake_len = frames.len();
     frames.extend_from_slice(
         br#"{"jsonrpc":"2.0","id":3,"method":"getSession","params":{"id":"live"}}
 {"jsonrpc":"2.0","id":4,"method":"getSessionMessages","params":{"id":"live","limit":3}}
+{"jsonrpc":"2.0","id":5,"method":"getSessionMessages","params":{"id":"live","limit":3}}
 "#,
     );
     out.clear();
@@ -297,5 +357,19 @@ fn ahap_reads_only_live_leases_and_canonical_workspace() {
     let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter().collect::<Result<_, _>>().unwrap();
     assert_eq!(replies[2]["result"]["status"], "running");
     assert_eq!(replies[3]["result"][0]["turnId"], "t");
+    assert_eq!(replies[4]["error"]["code"], -32000);
     controller.join().unwrap();
+
+    // The controller is gone but the manifest still points at its old port.
+    frames.truncate(handshake_len);
+    frames.extend_from_slice(
+        br#"{"jsonrpc":"2.0","id":3,"method":"getSessionMessages","params":{"id":"live","limit":3}}
+{"jsonrpc":"2.0","id":4,"method":"getSession","params":{"id":"live"}}
+"#,
+    );
+    out.clear();
+    stdio::serve(&profile, &frames[..], &mut out, |c| port.invoke(c)).unwrap();
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter().collect::<Result<_, _>>().unwrap();
+    assert_eq!(replies[2]["result"][0]["text"], "archive only");
+    assert_eq!(replies[3]["error"]["code"], -32000);
 }

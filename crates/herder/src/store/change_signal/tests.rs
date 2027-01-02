@@ -28,23 +28,25 @@ fn filesystem_hints_ignore_reads_but_accept_the_commit_marker_on_linux() {
     use notify::event::{AccessKind, AccessMode, ModifyKind};
     let db = Path::new("/authority/state.db");
     let open = EventKind::Access(AccessKind::Open(AccessMode::Read));
-    assert!(!touches(Topic::Callbacks, db, open, db));
+    assert!(!touches(Some(Topic::Callbacks), db, open, db));
     assert!(touches(
-        Topic::Callbacks,
+        Some(Topic::Callbacks),
         db,
         EventKind::Modify(ModifyKind::Any),
         &db.with_file_name("state.db-wal")
     ));
+    assert!(touches(None, db, EventKind::Modify(ModifyKind::Any), db));
+    assert!(!touches(None, db, open, db));
     #[cfg(target_os = "linux")]
     {
         assert!(touches(
-            Topic::Callbacks,
+            Some(Topic::Callbacks),
             db,
             open,
             &pulse::marker(db, Topic::Callbacks)
         ));
         assert!(!touches(
-            Topic::CodexCloud,
+            Some(Topic::CodexCloud),
             db,
             open,
             &pulse::marker(db, Topic::Callbacks)
@@ -97,4 +99,19 @@ fn a_committed_outbox_write_notifies_an_independent_reader() {
         [], |row| row.get(0),
     ).unwrap();
     assert_eq!(value, "{}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_watchdog_wait_does_not_consume_the_store_hint() {
+    let signal = Signal::journal_only();
+    signal.roster_changed();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), signal.wait_for_change())
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(1), signal.wait_for_change())
+        .await
+        .expect("the next wait must still see the hint");
+    assert_eq!(signal.take_changes(), Some(Wake::Roster));
 }
