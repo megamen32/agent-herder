@@ -395,6 +395,11 @@ jobs:
       - name: TypeScript for the workflow compiler tests
         if: steps.affected.outputs.crates != ''
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+      - name: Profile-only AHAP adapter on owner pages
+        if: matrix.part != 'herder' && contains(format(' {0} ', steps.affected.outputs.crates), ' herder-http ')
+        run: |
+          umask 077
+          cargo test --locked --manifest-path crates/herder-http/Cargo.toml --test adapter_refresh profile_only_ahap_adapter_creates_sends_answers_and_stops_on_owner_pages
       - name: Local cabinet without a harness and with each single harness
         if: matrix.part != 'herder' && contains(format(' {0} ', steps.affected.outputs.crates), ' herder-http ')
         env:

@@ -57,6 +57,48 @@ but the protocol is general: any language can implement it.
 5. Reply to `shutdown({})` with null, release listeners and exit. Also handle
    EOF/termination: clients may close without a graceful shutdown RPC.
 
+### Connecting a harness in the owner profile
+
+Point the protected `--trusted-owner-profile` (or `--owner-profile-list`
+entry) at an AHAP program. No built-in harness name, Codex installation or
+registry entry is needed. Example `owner` section of an already provisioned
+profile (keep its database, gate and generation):
+
+```json
+{
+  "kind": "my-worker",
+  "principal": "owner",
+  "node": "my-host",
+  "instance": "worker-local",
+  "executable": "/opt/adapters/my-worker",
+  "ahap_args": [],
+  "code_home": "/home/owner/.my-worker",
+  "cwd": "/home/owner/project",
+  "restrict_cwd": true
+}
+```
+
+`ahap_args` is literal argv (no shell expansion); even an empty array
+explicitly selects a direct AHAP executable. The existing `ahap_script`
+option also works for a trusted executable plus one trusted script instead.
+Do not specify both. `kind` is the exact ID returned by `initialize`, not a
+display name or `AHAP_HARNESS` environment override. It accepts ASCII
+letters, digits, dot, underscore and dash. The configured child gets its
+profile's `HOME`, `AHAP_HOST_ID`, and `AHAP_INSTANCE_ID`; pass adapter-private
+settings in `ahap_env` as `AHAP_ADAPTER_*` or load them in the trusted
+executable. Keep credentials out of argv and repository files.
+
+The site uses the same negotiated methods: `createSession` adds the harness
+to the new-chat picker, and sending uses the advertised delivery modes.
+For a guarded native stop, advertise `cancelTurn` and `cancelByInput:true`
+and return the exact input-message acknowledgement described below.
+For answering native permissions on the page, advertise both readback
+and detail capabilities below. Without these guarantees a hold or the
+native UI is used; Herder never claims an unverified mutation succeeded.
+
+See [the runner migration table](runbooks/rust-adapter-registration.md#scoped-owner-profiles)
+for the former standalone readers.
+
 ### Replacing a runner
 
 A runner process can be replaced without restarting herder. The new process

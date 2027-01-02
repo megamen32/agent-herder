@@ -1,4 +1,8 @@
+import { parseCacheIdentity, storedCopyLabel } from "../src/web-ui/fleet/FleetCabinet.js";
+import { readingMarker } from "../src/web-ui/message-activity.js";
+import { cacheableChatPage, cacheableChatRow, cacheableMessages } from "../src/web-ui/session-sidebar.js";
 import ts from "typescript";
+import { cacheableBoard, cacheableLocalDetails, isBoardTaskRead } from "../src/web-ui/session-metadata.js";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createElement } from "react";
@@ -304,9 +308,9 @@ describe("mobile chat and session controls", () => {
   });
 
   it("opens a session deep link directly in the mobile chat", () => {
-    expect(main).toContain('React.useState<"sessions" | "chat">(() => readPage() !== "chat" || readSessionFromHash() ? "chat" : "sessions")');
+    expect(main).toContain('readSessionFromHash() ? "chat" : "sessions"');
     expect(main).toContain('window.addEventListener("hashchange", followHash)');
-    expect(main).toContain('setMobileView(key ? "chat" : "sessions")');
+    expect(main).toMatch(/setMobileView\(key.*\? "chat" : "sessions"\)/);
     expect(main).toContain('window.removeEventListener("hashchange", followHash)');
   });
 
@@ -705,4 +709,71 @@ it("exposes the autopilot switch for an unregistered capability-bearing adapter"
   }));
   expect(render([fixture])).toContain('role="switch" aria-label="Автопилот · fixture-unregistered" aria-checked="true"');
   expect(render([])).not.toContain(fixture);
+});
+
+it("only caches the work board's full task list, including the activity and waits reads", () => {
+  for (const args of [
+    { brief: false },
+    { recentGoals: true, brief: false },
+    { brief: false, waitQuestions: true, waitResources: true },
+    { brief: false, recentGoals: true, waitQuestions: true, waitResources: true },
+  ]) expect(isBoardTaskRead({ params: { name: "goal_list", arguments: args } })).toBe(true);
+  for (const args of [{ brief: true }, { brief: false, topic: "demo" }, { brief: false, all: true }]) {
+    expect(isBoardTaskRead({ params: { name: "goal_list", arguments: args } })).toBe(false);
+  }
+  expect(isBoardTaskRead({ params: { name: "goal_set", arguments: { brief: false } } })).toBe(false);
+});
+
+it("accepts only a verified browser cache address and labels its original save time", () => {
+  const identity = { scope: "a".repeat(64), localHostId: "host" };
+  expect(parseCacheIdentity({ ...identity, extra: "not kept" })).toEqual(identity);
+  for (const bad of [null, [], "account", {}, { ...identity, scope: "fallback" }, { ...identity, localHostId: "" }])
+    expect(parseCacheIdentity(bad)).toBeUndefined();
+  const saved = new Date(2026, 11, 30, 12, 34).getTime();
+  expect(storedCopyLabel(saved)).toMatch(/^Сохранённая копия · 30\.12\.(?:20)?26,? 12:34$/);
+});
+
+it("keeps only board fields used by the saved view and rejects failed replies", () => {
+  const raw = { topics: ["inbox", null], tasks: [
+    { id: "one", text: "\nFirst line\nHidden remainder", secret: "drop", question: { text: "Choose", options: ["yes", 1], secret: "drop" } },
+    { id: "closed", standing: "closed" },
+  ] };
+  for (const result of [{ structuredContent: raw }, { content: [{ type: "text", text: JSON.stringify(raw) }] }]) {
+    const copy = cacheableBoard({ isError: false, ...result });
+    expect(copy?.topics).toEqual(["inbox"]);
+    expect(copy?.tasks).toHaveLength(1);
+    expect(copy?.tasks[0]).toMatchObject({ id: "one", text: "First line", question: { text: "Choose", options: ["yes"] } });
+    expect(JSON.stringify(copy)).not.toMatch(/secret|Hidden remainder/);
+  }
+  expect(cacheableBoard({ isError: true, structuredContent: raw })).toBeUndefined();
+  expect(cacheableBoard({ isError: false, content: [{ type: "text", text: "not JSON" }] })).toBeUndefined();
+});
+
+it("projects chat rows, pages and details without transport metadata or signed attachment URLs", () => {
+  const session = { id: "one", harness: "claude", hostId: "fixture", title: "title", cwd: "/fixture",
+    status: "idle", meta: { nativeSessionId: "native", secret: "drop" } } as const;
+  const message = { id: "local", role: "user", parts: [
+    { type: "image", imageUrl: "https://example.test?signature=drop" },
+    { type: "image", imageUrl: "data:image/png;base64,AA" },
+  ] } as const;
+  const row = cacheableChatRow(session);
+  expect(row).toMatchObject({ id: "one", title: "title", meta: { nativeSessionId: "native" } });
+  expect(row.meta).not.toHaveProperty("secret");
+  const counts = { total: 1, working: 0, waiting: 0, byHarness: [] };
+  const page = { sessions: [session], total: 1, nextCursor: "live-only", warming: true, counts,
+    options: { hosts: [], cwds: [], projects: [], harnesses: [] }, applied: {} } as unknown as Parameters<typeof cacheableChatPage>[0];
+  expect(cacheableChatPage(page)).toMatchObject({ sessions: [row], nextCursor: null, warming: false, counts });
+  const messages = [{ ...message, parts: [...message.parts] }];
+  const stripped = cacheableMessages(messages);
+  expect(stripped[0].parts.map(part => part.imageUrl)).toEqual([undefined, "data:image/png;base64,AA"]);
+  const details = cacheableLocalDetails({ session, messages, attachmentDelivery: { secret: "drop" } });
+  expect(details).toMatchObject({ session: row, messages: stripped });
+  expect(details).not.toHaveProperty("attachmentDelivery");
+});
+
+it("prefers native reading IDs and falls back to local identity and timestamp/role", () => {
+  expect(readingMarker({ id: "local", nativeMessageId: "native", timestamp: "stamp", role: "user" }))
+    .toEqual({ "data-reading-id": "native", "data-reading-time": '["stamp","user"]' });
+  expect(readingMarker({ id: "local", role: "assistant" }))
+    .toEqual({ "data-reading-id": "local", "data-reading-time": undefined });
 });

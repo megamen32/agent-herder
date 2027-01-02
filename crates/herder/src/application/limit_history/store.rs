@@ -155,6 +155,18 @@ pub(super) fn cursors(db: &Connection) -> rusqlite::Result<Cursors> {
     rows.collect()
 }
 
+/// Event batches only need the cursors for paths that woke the reader.
+pub(super) fn cursors_for(db: &Connection, sources: impl IntoIterator<Item = String>) -> rusqlite::Result<Cursors> {
+    let mut query = db.prepare_cached("SELECT byte_offset, state FROM cursor WHERE source=?1")?;
+    let mut out = BTreeMap::new();
+    for source in sources {
+        if let Some(cursor) = query.query_row([&source], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?))).optional()? {
+            out.insert(source, cursor);
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn seen(db: &Connection, ids: &[String]) -> rusqlite::Result<std::collections::BTreeSet<String>> {
     let mut query = db.prepare_cached("SELECT 1 FROM opencode_seen WHERE id=?1")?;
     let mut out = std::collections::BTreeSet::new();
@@ -205,12 +217,12 @@ pub(super) struct Batch {
     pub cursors: Vec<(String, u64, String)>,
     pub seen: Vec<(String, i64)>,
     pub seen_before: Option<i64>,
-    pub hourly_before: i64,
+    /// (hourly rollup cutoff, request retention cutoff) on regular passes only.
+    pub retention: Option<(i64, i64)>,
     pub requests: Vec<Request>,
     pub proxied: Vec<Proxied>,
     pub sessions: BTreeMap<String, Session>,
     pub names: Vec<Name>,
-    pub requests_before: i64,
 }
 
 pub(super) fn commit(db: &mut Connection, batch: Batch) -> rusqlite::Result<()> {
@@ -271,21 +283,23 @@ pub(super) fn commit(db: &mut Connection, batch: Batch) -> rusqlite::Result<()> 
             name.execute(params![n.name, n.label, n.reset_at])?;
         }
     }
-    for table in ["request", "proxied"] {
-        tx.execute(&format!("DELETE FROM {table} WHERE at_ms < ?1"), [batch.requests_before])?;
-    }
     if let Some(edge) = batch.seen_before {
         tx.execute("DELETE FROM opencode_seen WHERE created_ms < ?1", [edge])?;
     }
-    tx.execute(
-        "INSERT INTO spent(account, model, effort, minute_ms, bucket_s, input, output, cache_read, cache_write)
+    if let Some((hourly_before, requests_before)) = batch.retention {
+        for table in ["request", "proxied"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE at_ms < ?1"), [requests_before])?;
+        }
+        tx.execute(
+            "INSERT INTO spent(account, model, effort, minute_ms, bucket_s, input, output, cache_read, cache_write)
          SELECT account, model, effort, minute_ms - minute_ms % 3600000, 3600, sum(input), sum(output), sum(cache_read), sum(cache_write)
          FROM spent WHERE bucket_s=60 AND minute_ms < ?1 GROUP BY 1, 2, 3, 4
          ON CONFLICT DO UPDATE SET input=input+excluded.input, output=output+excluded.output,
          cache_read=cache_read+excluded.cache_read, cache_write=cache_write+excluded.cache_write",
-        [batch.hourly_before],
-    )?;
-    tx.execute("DELETE FROM spent WHERE bucket_s=60 AND minute_ms < ?1", [batch.hourly_before])?;
+            [hourly_before],
+        )?;
+        tx.execute("DELETE FROM spent WHERE bucket_s=60 AND minute_ms < ?1", [hourly_before])?;
+    }
     tx.commit()
 }
 

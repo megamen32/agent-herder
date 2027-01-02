@@ -106,12 +106,7 @@ pub(in super::super) fn native_reference(
     } else {
         decode_reference(supplied)?
     };
-    let (harness, id) = match value.split_once(':') {
-        Some((harness, id)) if profiles::profile(harness).reference => {
-            (Some(harness), id.strip_prefix(':').unwrap_or(id))
-        }
-        _ => (None, value.as_str()),
-    };
+    let (harness, id) = split_native_reference(&value, &policy.harness);
     if harness
         .or(required_harness)
         .is_some_and(|h| h != policy.harness)
@@ -123,6 +118,30 @@ pub(in super::super) fn native_reference(
         return None;
     }
     Some(id.to_owned())
+}
+
+fn split_native_reference<'a>(value: &'a str, owner: &str) -> (Option<&'a str>, &'a str) {
+    use herder::adapters::profiles::{profile, valid_harness_id};
+    match value.split_once("::") {
+        Some((harness, id)) if valid_harness_id(harness) => (Some(harness), id),
+        _ => match value.split_once(':') {
+            Some((harness, id)) if (harness == owner && !id.contains(':')) || profile(harness).reference => (Some(harness), id),
+            _ => (None, value),
+        },
+    }
+}
+
+#[test]
+fn native_references_accept_new_harnesses_without_losing_the_prefix() {
+    for (given, expected) in [
+        ("raw-id", (None, "raw-id")),
+        ("new-worker:raw-id", (Some("new-worker"), "raw-id")),
+        ("new-worker::raw-id", (Some("new-worker"), "raw-id")),
+        ("another-worker::raw-id", (Some("another-worker"), "raw-id")),
+        ("acp:profile:native", (None, "acp:profile:native")),
+    ] {
+        assert_eq!(split_native_reference(given, "new-worker"), expected, "{given}");
+    }
 }
 
 /// Resolve either the durable Herder reference or the exact native session ID
@@ -141,6 +160,8 @@ pub(in super::super) fn authorize_reference(
         Ok(address) => return Ok((direct, address, false)),
         Err(error) => error,
     };
+    // Prefer the exact stored ID over its decoded alias. An opaque ID like
+    // `tenant::thread` can match only a binding within this owner scope.
     if supplied.is_empty() || supplied.len() > 4096 || supplied.chars().any(char::is_control) {
         return Err(direct_error);
     }

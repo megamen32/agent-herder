@@ -6,9 +6,7 @@ use super::*;
 /// Legacy AHAP adapters can declare the method without the explicit `create` flag.
 pub(super) fn creation_options(metadata: &Value) -> Option<Value> {
     let caps = &metadata["capabilities"];
-    let enabled = caps["create"].as_bool().unwrap_or_else(|| {
-        caps["methods"].as_array().is_some_and(|methods| methods.iter().any(|m| m == "createSession"))
-    });
+    let enabled = caps["create"] != false && advertises_create(metadata);
     enabled.then(|| json!({
         "reasoningEffort": caps["createOptions"]["reasoningEffort"] == true,
         "serviceTier": caps["createOptions"]["serviceTier"] == true,
@@ -42,7 +40,7 @@ pub(super) async fn create(
     let harness = field(&request, "harness")?;
     let _ = field(&request, "name")?;
     let cwd = field(&request, "cwd")?;
-    if !std::path::Path::new(cwd).is_absolute() {
+    if !std::path::Path::new(cwd).is_absolute() || !herder::adapters::profiles::valid_harness_id(harness) {
         return Err(invalid("invalid_create_request"));
     }
     let reject = |reason| {
@@ -69,42 +67,69 @@ pub(super) async fn create(
         break;
     }
     let Some(peer) = peer else {
-        return Ok(reject(if unsupported_options { "native_create_options_unsupported" } else { "native_create_unavailable" }));
+        return Ok(reject(if unsupported_options {
+            "native_create_options_unsupported"
+        } else {
+            "native_create_unavailable"
+        }));
     };
     let args = named_create_args(&peer.instance, &request["name"], cwd, &request);
-    let result = peer.call("session_create_named",args).await.map(|row| {
+    let result = peer.call("session_create_named", args).await;
+    let (status, reply) = create_reply(
+        result.as_ref().ok(),
+        id,
+        &peer.host,
+        &peer.instance,
+        &peer.harness,
+    );
+    Ok((status, Json(reply)))
+}
+
+/// Named create is correlated by the owner call, not by the page's input ID.
+/// Verify the returned address before adding that ID to the browser receipt.
+fn create_reply(
+    row: Option<&Value>,
+    id: &str,
+    host: &str,
+    instance: &str,
+    harness: &str,
+) -> (StatusCode, Value) {
+    if let Some(row) = row {
         if row["effect"] == "none" {
-            json!({"inputId":id,"state":"not_attempted","reason":row["code"],"retryable":false})
-        } else {
-            json!({"inputId":id,"state":row["state"],"address":{"hostId":host,"harness":harness,"nativeSessionId":row["address"]["native_session_id"]},"launchCwd":row["launchCwd"],"retryable":false})
+            return (
+                StatusCode::CONFLICT,
+                json!({"inputId":id,"state":"not_attempted","reason":row["code"],"retryable":false}),
+            );
         }
-    });
-    if let Ok(receipt) = result
-        && receipt["inputId"] == id
-    {
-        if receipt["state"] == "not_attempted" {
-            return Ok((StatusCode::CONFLICT, Json(receipt)));
-        }
-        if receipt["state"] == "created"
-            && receipt.pointer("/address/hostId") == Some(&json!(host))
-            && receipt.pointer("/address/harness") == Some(&json!(harness))
-            && receipt
-                .pointer("/address/nativeSessionId")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty())
-            && receipt["launchCwd"]
+        let address = &row["address"];
+        if row["state"] == "created"
+            && address.pointer("/instance/node").and_then(Value::as_str) == Some(host)
+            && address.pointer("/instance/instance_id").and_then(Value::as_str) == Some(instance)
+            && let Some(native_id) = address["native_session_id"].as_str().filter(|v| !v.is_empty())
+            && let Some(cwd) = row["launchCwd"]
                 .as_str()
-                .is_some_and(|v| std::path::Path::new(v).is_absolute())
+                .filter(|v| std::path::Path::new(v).is_absolute())
         {
-            return Ok((StatusCode::CREATED, Json(receipt)));
+            return (
+                StatusCode::CREATED,
+                json!({"inputId":id,"state":"created","launchCwd":cwd,"retryable":false,
+                    "address":{"hostId":host,"harness":harness,"nativeSessionId":native_id}}),
+            );
         }
     }
-    Ok((
+    (
         StatusCode::ACCEPTED,
-        Json(
-            json!({"inputId":id,"state":"unknown","retryable":false,"reason":"native_creation_receipt_unverified"}),
-        ),
-    ))
+        json!({"inputId":id,"state":"unknown","retryable":false,"reason":"native_creation_receipt_unverified"}),
+    )
+}
+
+// When a peer still exposes the full handshake the AHAP methods are
+// authoritative. Compact discovery and native peers expose the create flag.
+pub(super) fn advertises_create(meta: &Value) -> bool {
+    match meta.pointer("/capabilities/methods") {
+        Some(methods) => methods.as_array().is_some_and(|m| m.iter().any(|v| v == "createSession")),
+        None => meta.pointer("/capabilities/create") == Some(&Value::Bool(true)),
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +152,52 @@ mod tests {
         assert!(accepts_options(&options, &json!({"serviceTier":"fast"})));
         assert!(accepts_options(&options, &json!({"model":"m"})));
         assert!(!accepts_options(&options, &json!({"reasoningEffort":"high"})));
+    }
+
+    #[test]
+    fn only_advertised_creation_is_available() {
+        for (caps, expected) in [
+            (json!({"methods":["createSession"]}), true),
+            (json!({"methods":["getSession"],"create":true}), false),
+            (json!({"methods":null,"create":true}), false),
+            (json!({"create":true}), true),
+            (json!({}), false),
+        ] {
+            assert_eq!(advertises_create(&json!({"capabilities":caps})), expected);
+        }
+    }
+
+    #[test]
+    fn create_reply_requires_an_exact_owner_receipt() {
+        let row = json!({"state":"created","launchCwd":"/tmp/work","address":{
+            "instance":{"node":"host","instance_id":"owner"},"native_session_id":"native"
+        }});
+        let reply = |row: Option<&Value>| create_reply(row, "input", "host", "owner", "new-harness");
+        assert_eq!(
+            reply(Some(&row)),
+            (
+                StatusCode::CREATED,
+                json!({"inputId":"input","state":"created","launchCwd":"/tmp/work","retryable":false,
+                    "address":{"hostId":"host","harness":"new-harness","nativeSessionId":"native"}}),
+            ),
+        );
+        let refused = json!({"effect":"none","code":"invalid_named_target"});
+        assert_eq!(reply(Some(&refused)).0, StatusCode::CONFLICT);
+        assert_eq!(reply(None).0, StatusCode::ACCEPTED);
+        for (path, value) in [
+            ("/state", json!("unknown")),
+            ("/launchCwd", json!("relative")),
+            ("/address/instance/node", json!("other")),
+            ("/address/instance/instance_id", json!("other")),
+            ("/address/native_session_id", json!("")),
+        ] {
+            let mut unverified = row.clone();
+            *unverified.pointer_mut(path).unwrap() = value;
+            let (status, body) = reply(Some(&unverified));
+            assert_eq!(status, StatusCode::ACCEPTED, "{path}");
+            assert_eq!(body["state"], "unknown");
+            assert_eq!(body["retryable"], false);
+        }
     }
 
     #[test]

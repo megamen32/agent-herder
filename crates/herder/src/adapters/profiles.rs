@@ -1,4 +1,4 @@
-//! Trusted local adapter bindings, available before initialize and for offline readers.
+//! Trusted local bindings and legacy compatibility, not the AHAP method catalog.
 pub const THREAD_OWNER: &str = "codex";
 pub const BUILTIN_PROVIDERS: &[&str] = &["openai", THREAD_OWNER];
 pub const HTTP_OWNER: &str = "opencode";
@@ -40,6 +40,22 @@ pub enum Reader {
     External,
 }
 
+/// Harness names are opaque AHAP identifiers, not a closed enum.
+pub fn valid_harness_id(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[test]
+fn harness_identifier_table() {
+    for (name, valid) in [
+        ("unseen-worker.v2", true), ("qoder", true), ("a_b", true),
+        ("", false), ("two names", false), ("a::b", false), ("a/b", false),
+    ] {
+        assert_eq!(valid_harness_id(name), valid, "{name:?}");
+    }
+}
+
 /// Names a Rust runner needs to write under the owner's lease. The owner claims the
 /// generation and passes it in these variables; the runner takes no part in the claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +81,7 @@ pub enum ArchiveRead {
 #[derive(Default)]
 pub struct AdapterProfile {
     pub session_keys: bool,
-    pub extra_registration: bool,
+    /// This built-in predates harness-tagged fresh-create receipts.
     pub registration: bool,
     pub browser_backend: bool,
     pub delivery_audit: bool,
@@ -102,7 +118,6 @@ pub struct AdapterProfile {
     /// `createSession` takes the model the caller asks for, one of `listModels`.
     pub model_at_create: bool,
     pub reference: bool,
-    pub reader: Reader,
     pub label: Option<&'static str>,
     pub sqlite: Option<(&'static str, &'static str)>,
 }
@@ -198,8 +213,6 @@ pub fn profile(name: &str) -> AdapterProfile {
         },
         "qoder" => P {
             session_keys: true,
-            extra_registration: true,
-            reader: Reader::Archive,
             reference: true,
             ..P::default()
         },
@@ -215,32 +228,16 @@ pub fn profile(name: &str) -> AdapterProfile {
         },
         "fast-agent-archive" => P {
             session_keys: true,
-            extra_registration: true,
-            reader: Reader::Yaml,
             reference: true,
             ..P::default()
         },
         "minimax" | "minimax-code" => P {
-            extra_registration: true,
-            reader: Reader::Store,
             reference: name == "minimax-code",
             ..P::default()
         },
         "hermes" => P {
             session_keys: true,
-            extra_registration: true,
-            reader: Reader::Mcp,
             reference: true,
-            ..P::default()
-        },
-        "acp" => P {
-            extra_registration: true,
-            reader: Reader::Acp,
-            ..P::default()
-        },
-        "external" | "external-ahap" => P {
-            extra_registration: true,
-            reader: Reader::External,
             ..P::default()
         },
         _ => P::default(),
@@ -256,25 +253,24 @@ pub(crate) fn tool_instance(instance: &str) -> bool {
 
 #[test]
 fn offline_capabilities() {
-    for (name, keys, extra, registration, backend, audit, tools) in [
-        ("unknown", false, false, false, false, false, false),
-        ("opencode", true, false, true, false, true, false),
-        ("chatgpt", true, false, true, true, false, false),
-        ("hermes", true, true, false, false, false, false),
-        ("minimax-code", false, true, false, false, false, false),
-        ("deepseek", false, false, true, false, false, true),
+    for (name, keys, registration, backend, audit, tools) in [
+        ("unknown", false, false, false, false, false),
+        ("opencode", true, true, false, true, false),
+        ("chatgpt", true, true, true, false, false),
+        ("hermes", true, false, false, false, false),
+        ("minimax-code", false, false, false, false, false),
+        ("deepseek", false, true, false, false, true),
     ] {
         let p = profile(name);
         assert_eq!(
             (
                 p.session_keys,
-                p.extra_registration,
                 p.registration,
                 p.browser_backend,
                 p.delivery_audit,
                 p.tool_loop
             ),
-            (keys, extra, registration, backend, audit, tools)
+            (keys, registration, backend, audit, tools)
         );
         assert_eq!(tool_instance(&format!("local-{name}")), tools);
     }
@@ -312,22 +308,7 @@ fn admission_is_negotiated_for_the_bound_transport() {
 }
 
 #[test]
-fn offline_sources_and_reader_aliases() {
-    for (name, reader) in [
-        ("qoder", Reader::Archive),
-        ("fast-agent-archive", Reader::Yaml),
-        ("minimax", Reader::Store),
-        ("minimax-code", Reader::Store),
-        ("hermes", Reader::Mcp),
-        ("acp", Reader::Acp),
-        ("external", Reader::External),
-        ("external-ahap", Reader::External),
-        ("unknown", Reader::None),
-    ] {
-        let p = profile(name);
-        assert_eq!(p.reader, reader);
-        assert!(!p.indexed_search && !p.rollout && p.sqlite.is_none());
-    }
+fn offline_sources() {
     for (name, indexed, refresh) in [
         ("codex", true, true),
         ("opencode", true, true),

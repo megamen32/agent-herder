@@ -352,7 +352,10 @@ fn an_item_put_off_gets_its_time_in_the_real_sandbox() {
                     ("now", _) => json!(1_798_761_599_000u64),
                     (_, Some("goal_list")) => json!({"start": [start], "held": []}),
                     (_, Some("goal_set")) => {
-                        if args["due"].is_string() { put_off = args["due"].as_str().map(str::to_owned); }
+                        if args["due"].is_string() {
+                            assert_eq!(args["dueForHandOut"], true, "{args}");
+                            put_off = args["due"].as_str().map(str::to_owned);
+                        }
                         json!({})
                     }
                     _ => json!({}),
