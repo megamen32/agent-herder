@@ -91,3 +91,51 @@ async fn opted_in_goal_list_reads_only_authorized_resource_status_and_projects_w
     assert_eq!(refused["waitResourcesComplete"],false);
     assert!(!refused.to_string().contains("must not leak"));
 }
+
+#[tokio::test]
+async fn a_new_shared_item_without_a_readable_russian_title_is_saved_with_advice() {
+    let root = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(root.path());
+    let alice = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal { id: PrincipalId("alice".into()) }),
+        None,
+    );
+
+    for (id, title, warn) in [
+        ("missing", None, true),
+        ("english", Some("Fix the gateway"), true),
+        ("path", Some("src/coordination/goals.rs"), true),
+        ("cyrillic-path", Some("/tmp/задачи.txt"), true),
+        ("russian", Some("Исправить DNS шлюза"), false),
+    ] {
+        let mut args = json!({"topic":"t", "me":"alice", "id":id, "text":"Keep this full description.", "state":"open"});
+        if let Some(title) = title {
+            args["title"] = json!(title);
+        }
+        let response = coordinator.mailbox(&alice, "goal_set", args).await.unwrap();
+        assert_ne!(response.is_error, Some(true), "advice must not refuse {id}: {response:?}");
+        let result = response.structured_content.unwrap();
+        assert_eq!(result["changed"], true, "{id}: {result}");
+        assert_eq!(result["task"]["id"], id);
+        assert_eq!(result["task"]["text"], "Keep this full description.");
+        assert_eq!(result["task"]["title"], json!(title));
+        assert_eq!(result["hint"].as_str().unwrap_or_default().contains("Russian title"), warn, "{id}: {result}");
+
+        let updated = coordinator.mailbox(&alice, "goal_set", json!({
+            "topic":"t", "me":"alice", "id":id, "note":"Progress."
+        })).await.unwrap();
+        let updated = updated.structured_content.unwrap();
+        assert!(!updated["hint"].as_str().unwrap_or_default().contains("Russian title"), "{updated}");
+    }
+    let new = coordinator.mailbox(&alice, "goal_set", json!({
+        "topic":"t", "me":"alice", "text":"Another full description.", "state":"open", "until":"later"
+    })).await.unwrap().structured_content.unwrap();
+    assert_eq!(new["changed"], true);
+    assert!(new["hint"].as_str().unwrap_or_default().contains("Russian title"), "{new}");
+    assert!(new["hint"].as_str().unwrap_or_default().contains("review date"), "{new}");
+    let list = coordinator.mailbox(&alice, "goal_list", json!({"topic":"t"}))
+        .await.unwrap().structured_content.unwrap();
+    let rows = list["tasks"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().any(|row| row["id"] == "missing" && row["text"] == "Keep this full description."));
+}

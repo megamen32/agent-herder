@@ -531,13 +531,14 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let waits = follows || args.question.is_some();
                 // The caller knows its session better than the connection does.
                 let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
-                let (task, plan, decided) = store
+                let (task, plan, new_item, decided) = store
                     .transact(&path, |channel| {
                         match item_decision(store, channel, &topic, &args, &ctx) {
                             Ok(decision) => {
                                 let now = super::goal_tree::after(channel, &decision.task);
                                 let hint = super::goal_tree::with_hint(&now, &decision.task, plan_hint(channel, &decision.task));
-                                Outcome { line: decision.line.clone(), result: Ok((task_json(&now, &topic, &decision.task, ctx.now_ms), hint, decision)) }
+                                let new_item = decision.line.is_some() && !channel.tasks.contains_key(&super::channel::task_key(&decision.task.id));
+                                Outcome { line: decision.line.clone(), result: Ok((task_json(&now, &topic, &decision.task, ctx.now_ms), hint, new_item, decision)) }
                             }
                             Err(code) => Outcome {
                                 line: None,
@@ -569,6 +570,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     }
                     None => hint,
                 };
+                let hint = super::goal_brief::with_title_advice(new_item, decided.task.title.as_deref(), hint);
                 let wake = follows.then(|| store.read(&path).ok()).flatten().map(|channel| wake_json(&channel, &topic, &me));
                 return Ok(json!({
                     "task": task,

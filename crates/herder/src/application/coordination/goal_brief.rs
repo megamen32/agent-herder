@@ -29,6 +29,31 @@ fn cyrillic(line: &str) -> bool {
     line.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c))
 }
 
+/// Advisory only: ask for an explicit readable title when an item is first filed.
+pub(super) fn with_title_advice(
+    new_item: bool,
+    title: Option<&str>,
+    hint: Option<String>,
+) -> Option<String> {
+    let readable = title.map(str::trim).is_some_and(|title| {
+        let path_only = title.starts_with('/')
+            || title.starts_with('\\')
+            || title.starts_with("./")
+            || title.starts_with("../")
+            || (title.as_bytes().get(1) == Some(&b':') && title.contains(['/', '\\']))
+            || (title.split_whitespace().count() == 1 && title.contains(['/', '\\']));
+        cyrillic(title) && !path_only
+    });
+    if !new_item || readable {
+        return hint;
+    }
+    let advice = "Please add a short Russian title with goal_set: pass the item id and title (one line, up to 80 characters).";
+    Some(match hint {
+        Some(hint) => format!("{hint}\n{advice}"),
+        None => advice.into(),
+    })
+}
+
 /// The title written for the owner; without one a short Russian line of the
 /// text if it has one, else its first line.
 pub fn title(task: &Task) -> String {

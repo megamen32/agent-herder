@@ -176,3 +176,25 @@ fn open_branch_with_a_completed_parent_is_shown_as_a_root() {
     let brief = all(&[("p".into(), Some(fold(&file)))], NOW, BUDGET);
     assert_eq!(shown(&brief), vec![("p".into(), "open".into())]);
 }
+
+#[test]
+fn filing_advice_keeps_other_hints_and_ignores_updates() {
+    for (new_item, title, warns) in [
+        (true, None, true),
+        (true, Some(""), true),
+        (true, Some("Fix the gateway"), true),
+        (true, Some("src/a.rs"), true),
+        (true, Some("/tmp/мои файлы"), true),
+        (true, Some(r"C:\Мои документы\a.txt"), true),
+        (true, Some("src/задачи.rs"), true),
+        (true, Some("Исправить DNS шлюза"), false),
+        (true, Some("Исправить src/a.rs"), false),
+        (false, None, false),
+    ] {
+        let hint = with_title_advice(new_item, title, Some("Other advice".into())).unwrap();
+        assert!(hint.starts_with("Other advice"));
+        assert_eq!(hint.contains("Russian title"), warns, "{title:?}: {hint}");
+    }
+    assert!(with_title_advice(true, None, None).unwrap().contains("Russian title"));
+    assert_eq!(with_title_advice(true, Some("Проверить шлюз"), None), None);
+}
