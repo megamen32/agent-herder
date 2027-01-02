@@ -184,7 +184,8 @@ fn application_with(directory: &std::path::Path, owner: &Arc<Owner>, mut record:
 }
 
 pub(super) fn account() -> Account {
-    let parsed = settings::parse(&json!({"enabled": true, "accounts": [{"profile": "maha", "account": "acct", "worker": "w",
+    // These recorded cases predate the app default; the dedicated correction test exercises omission.
+    let parsed = settings::parse(&json!({"enabled": true, "accounts": [{"profile": "maha", "account": "acct", "worker": "w", "mention": null,
         "summarizer": "session:658205bab6d4f8df9448eb1a0a302521", "leader": "session:3ad8faa4d779dcaaec0f19e9c892814d"}]}));
     parsed.accounts.into_iter().next().expect("a browser account")
 }

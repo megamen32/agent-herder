@@ -119,10 +119,12 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
     Ok((account, warnings))
 }
 
-/// Pure: the app name a correction names, without its `@`. A name that is not one line of text is ignored with a
-/// warning: the corrections then go out without it and the account stays.
-fn mention(value: Option<&Value>, label: &str) -> (Option<String>, Option<String>) {
-    let value = value.unwrap_or(&Value::Null);
+/// Pure: an omitted app name defaults to GPT Admin for browser accounts only. An explicit null opts out.
+/// Invalid names warn without discarding the account.
+fn mention(value: Option<&Value>, browser_account: bool, label: &str) -> (Option<String>, Option<String>) {
+    let Some(value) = value else {
+        return (browser_account.then(|| "GPT Admin".to_owned()), None);
+    };
     let name = value.as_str().map(|name| name.trim().trim_start_matches('@').trim());
     match name {
         Some(name) if !name.is_empty() && !name.contains(char::is_control) => (Some(name.to_owned()), None),
