@@ -30,6 +30,8 @@ pub fn commit_decision(saved: bool, attempt: usize) -> Commit {
 pub enum Settled {
     /// The discovery flag is off: nothing is read or written.
     Disabled,
+    /// The interrupted workflow has not yet been reopened by its scheduler.
+    Deferred,
     /// Every CAS attempt lost a race; the next cron tick starts again from the stored record.
     Conflict,
     /// Saved, or nothing to save; one result per executed Step, in order.
@@ -93,7 +95,10 @@ where
     for attempt in 0..ATTEMPTS {
         let (record, token): (ChatRecord, CasToken) = store.load(profile, chat)?;
         let stored = token.existed.then(|| record.clone());
-        let record = work_tabs::first_seen(record, token.existed, now_ms);
+        let mut record = work_tabs::first_seen(record, token.existed, now_ms);
+        if !store.prepare_tick(&mut record, now_ms)? {
+            return Ok(Settled::Deferred);
+        }
         let observation = observe(&record);
         let (next, steps) = live::plan_with(record, observation, now_ms, redeliver, voice);
         if !must_save(stored.as_ref(), &next, &steps) {
