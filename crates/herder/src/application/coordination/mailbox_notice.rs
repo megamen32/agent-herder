@@ -44,13 +44,18 @@ fn fitting(letters: &[Post]) -> Vec<u64> {
     let mut order: Vec<&Post> = letters.iter().collect();
     order.sort_by_key(|post| (!hands_item(post), weight(post), post.seq));
     let (mut left, mut news) = (FULL_CHARS, NEWS_CHARS);
+    let mut carried_item = false;
     let mut given: Vec<u64> = order
         .into_iter()
         .filter(|post| {
             // As the notice shows it: ChatGPT takes 24,000 characters.
             let size = quoted(&post.text).chars().count().saturating_sub(QUOTE);
             let folds = post.tag.is_some_and(Tag::folds);
-            let fits = hands_item(post) || (size <= left && (!folds || size <= news));
+            // The first task gets the whole notice if necessary. Additional tasks
+            // still come first, but share the remaining budget with other letters.
+            let item = hands_item(post);
+            let fits = (item && !carried_item) || (size <= left && (item || !folds || size <= news));
+            carried_item |= item && fits;
             left = left.saturating_sub(if fits { size } else { 0 });
             news = news.saturating_sub(if fits && folds { size } else { 0 });
             fits
