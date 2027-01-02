@@ -1,6 +1,7 @@
 //! Workflow observation over the existing AHAP session and message methods.
 use crate::{
     adapters::ahap::AhapClient,
+    error::{FAST_AGENT_LEGACY_INTERRUPTION, FAST_AGENT_RESTART_UNAVAILABLE},
     workflows::{
         remote_poll::{receipt_message_id, remote_observed_answer},
         AskObservation, WorkflowCompletion, WorkflowCompletionReader, WorkflowReadError,
@@ -80,7 +81,7 @@ impl WorkflowCompletionReader for AhapWorkflowReader {
             },
             TurnState::Failed => AskObservation {
                 terminal_turn: true,
-                outcome: Err("AHAP child turn failed or stopped".into()),
+                outcome: Err(terminal_diagnostic(self.harness(), &session).into()),
                 ..AskObservation::default()
             },
             TurnState::Completed => {
@@ -93,6 +94,19 @@ impl WorkflowCompletionReader for AhapWorkflowReader {
                 completed_observation(messages, &prompt, last_message)
             }
         }
+    }
+}
+
+// Only called after turn_state has matched the harness, session and receipt.
+fn terminal_diagnostic(harness: &str, session: &Value) -> &'static str {
+    match (harness, session["status"].as_str(), session["failure"].as_str()) {
+        ("fast-agent", Some("failed"), Some(FAST_AGENT_RESTART_UNAVAILABLE)) => {
+            FAST_AGENT_RESTART_UNAVAILABLE
+        }
+        ("fast-agent", Some("failed"), Some(FAST_AGENT_LEGACY_INTERRUPTION)) => {
+            FAST_AGENT_LEGACY_INTERRUPTION
+        }
+        _ => "AHAP child turn failed or stopped",
     }
 }
 
@@ -160,6 +174,21 @@ fn completed_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failed_fast_agent_restart_keeps_its_diagnostic() {
+        let generic = "AHAP child turn failed or stopped";
+        for (harness, status, failure, expected) in [
+            ("fast-agent", "failed", FAST_AGENT_RESTART_UNAVAILABLE, FAST_AGENT_RESTART_UNAVAILABLE),
+            ("fast-agent", "failed", FAST_AGENT_LEGACY_INTERRUPTION, FAST_AGENT_LEGACY_INTERRUPTION),
+            ("fast-agent", "failed", "provider failed", generic),
+            ("fast-agent", "stopped", FAST_AGENT_RESTART_UNAVAILABLE, generic),
+            ("other", "failed", FAST_AGENT_RESTART_UNAVAILABLE, generic),
+        ] {
+            let session = json!({"status": status, "failure": failure});
+            assert_eq!(terminal_diagnostic(harness, &session), expected);
+        }
+    }
 
     #[test]
     fn only_a_runner_with_exact_status_and_cancel_can_host() {

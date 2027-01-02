@@ -47,6 +47,9 @@ pub struct Diagnostic {
 /// A recovered FastAgent generation could not start a replacement process.
 pub(crate) const FAST_AGENT_RESTART_UNAVAILABLE: &str =
     "FastAgent was interrupted and could not restart the worker";
+/// A terminal diagnostic still present in rows written by older runners.
+pub(crate) const FAST_AGENT_LEGACY_INTERRUPTION: &str =
+    "Interrupted before FastAgent confirmed a native session; task was not replayed";
 
 /// Explicit admission and terminal turn failure; this is never a before-send refusal.
 pub(crate) fn admitted_turn_failure(body: &Value) -> bool {

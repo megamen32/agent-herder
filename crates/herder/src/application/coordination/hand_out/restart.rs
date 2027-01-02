@@ -1,5 +1,5 @@
 use super::{Answer, Ended};
-use crate::error::FAST_AGENT_RESTART_UNAVAILABLE;
+use crate::error::{FAST_AGENT_LEGACY_INTERRUPTION, FAST_AGENT_RESTART_UNAVAILABLE};
 
 /// The first line is the host's terminal error, not the route's diagnostic history.
 pub(in crate::application::coordination) fn restart_interruption(answer: &Answer) -> bool {
@@ -10,10 +10,7 @@ pub(in crate::application::coordination) fn restart_interruption(answer: &Answer
                 .lines()
                 .next()
                 .map(|line| line.strip_prefix("Error: ").unwrap_or(line)),
-            Some(
-                "Interrupted before FastAgent confirmed a native session; task was not replayed"
-                    | FAST_AGENT_RESTART_UNAVAILABLE
-            )
+            Some(FAST_AGENT_LEGACY_INTERRUPTION | FAST_AGENT_RESTART_UNAVAILABLE)
         )
 }
 

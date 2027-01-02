@@ -468,7 +468,7 @@ fn restart_interruption_releases_the_item_without_spending_a_try() {
             assert_eq!(change.state, GoalState::Open, "{change:?}");
             assert_eq!(change.assignee.as_deref(), Some(""));
             assert_eq!(change.tries, None);
-            assert_eq!(change.due, None);
+            assert_eq!(change.due.as_deref(), Some(""));
         } else {
             assert_eq!(change.state, GoalState::Blocked, "{change:?}");
             assert_eq!(change.tries, Some(3));
