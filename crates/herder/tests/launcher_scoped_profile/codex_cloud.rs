@@ -354,7 +354,7 @@ fn codex_cloud_owner_fixture() -> Fixture {
         "database":fixture.db, "gate":fixture.gate, "generation":"generation",
         "owner":{
             "kind":"hermes", "principal":"cloud-fixture", "node":"local", "instance":"cloud-fixture",
-            "executable":fs::canonicalize("/usr/bin/true").unwrap(),
+            "executable":fs::canonicalize("/usr/bin/true").unwrap(), "ahap_args":[],
             "code_home":fixture.root, "cwd":fixture.root
         }
     }).to_string()).unwrap();
