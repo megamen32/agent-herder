@@ -5,6 +5,11 @@ use super::Writer;
 mod usage;
 #[path = "authority_wal.rs"]
 mod wal;
+#[path = "authority_wal_files.rs"]
+pub(super) mod wal_files;
+#[cfg(test)]
+#[path = "authority_wal_files_test.rs"]
+mod wal_files_test;
 use rusqlite::{Connection, Error, OpenFlags, Result};
 use std::{
     collections::{HashMap, VecDeque},
@@ -75,6 +80,7 @@ impl Role {
 
 #[derive(Default)]
 struct State {
+    files: Option<wal_files::Files>,
     readers: Lane,
     writer: Lane,
     stats: Stats,
@@ -105,26 +111,44 @@ fn identity(_: &Path) -> Option<Identity> {
 
 struct Pool {
     file: Identity,
+    path: PathBuf,
     state: Mutex<State>,
+    disk: wal_files::Disk,
+    gate: Option<(PathBuf, Identity)>,
     ready: Condvar,
+}
+
+pub(crate) fn check_named_files(path: &Path) -> Result<()> {
+    let pool = POOLS.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned();
+    if let Some(pool) = pool {
+        let state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !pool.named(&state) {
+            return Err(Error::InvalidPath(path.into()));
+        }
+    }
+    Ok(())
 }
 static POOLS: LazyLock<Mutex<HashMap<PathBuf, Arc<Pool>>>> = LazyLock::new(Default::default);
 
-pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
+pub(crate) fn register(path: &Path, file: Identity, gate: Option<(&Path, Identity)>) -> Result<()> {
     if identity(path) != Some(file) {
         return Err(Error::InvalidPath(path.into()));
     }
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if pools.get(path).is_none_or(|p| p.file != file) {
-        pools.insert(
-            path.into(),
-            Arc::new(Pool {
-                file,
-                state: Default::default(),
-                ready: Condvar::new(),
-            }),
-        );
+    if let Some(pool) = pools.get(path) {
+        return if pool.file == file { Ok(()) } else { Err(Error::InvalidPath(path.into())) };
     }
+    let (disk, files) = wal_files::Disk::open(path, file)?;
+    pools.insert(path.into(), Arc::new(Pool {
+        file,
+        path: path.into(),
+        state: Mutex::new(State { files: Some(files), ..State::default() }),
+        disk,
+        gate: gate.map(|(path, identity)| (path.into(), identity)),
+        ready: Condvar::new(),
+    }));
+    drop(pools);
+    wal::monitor();
     Ok(())
 }
 
@@ -249,6 +273,13 @@ impl Sqlite {
         let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut ticket = None;
         loop {
+            if let Err(error) = pool.recover_if_needed(&mut state) {
+                if let Some(ticket) = ticket {
+                    state.lane(role).queue.retain(|queued| *queued != ticket);
+                    pool.ready.notify_all();
+                }
+                return Err(error);
+            }
             let lane = state.lane(role);
             match admission(
                 wait,
@@ -361,10 +392,10 @@ impl Reservation {
         remaining()?;
         let read = self.role == Role::Reader;
         let cached = if let Some(pool) = &self.pool {
-            if identity(path) != Some(pool.file) {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            if path != pool.path || !pool.named(&state) {
                 return Err(Error::InvalidPath(path.into()));
             }
-            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
             let db = state.lane(self.role).idle.pop();
             if db.is_some() {
                 state.stats.reuses += 1;
@@ -395,9 +426,12 @@ impl Reservation {
                         OpenFlags::SQLITE_OPEN_READ_WRITE
                     },
                 )?;
-                if self.pool.is_some() && !read {
-                    observe_transactions(&db);
-                    wal::defer(&db);
+                if !read {
+                    wal_files::no_close_checkpoint(&db)?;
+                    if let Some(pool) = &self.pool {
+                        observe_transactions(&db, Arc::downgrade(pool));
+                        wal::defer(&db);
+                    }
                 }
                 db
             }
@@ -417,12 +451,8 @@ impl Reservation {
         remaining()?;
         let db = Writer::configure(db, version)?;
         db.busy_timeout(remaining()?)?;
-        if self
-            .pool
-            .as_ref()
-            .is_some_and(|p| identity(path) != Some(p.file))
-        {
-            return Err(Error::InvalidPath(path.into()));
+        if self.pool.is_some() {
+            check_named_files(path)?;
         }
         Ok(Writer {
             connection: Lease {
@@ -549,7 +579,7 @@ fn slow(operation: &str, role: Role, start: Instant, site: Option<&std::panic::L
 }
 
 // Measure the dirty interval separately from the gate/lease (which may span native IO).
-fn observe_transactions(db: &Connection) {
+fn observe_transactions(db: &Connection, pool: std::sync::Weak<Pool>) {
     let start = Arc::new(Mutex::new(None::<Instant>));
     let first = start.clone();
     db.update_hook(Some(
@@ -566,7 +596,12 @@ fn observe_transactions(db: &Connection) {
         if let Some(t) = commit.lock().unwrap_or_else(|e| e.into_inner()).take() {
             slow("transaction_commit", Role::Writer, t, None);
         }
-        false
+        // A lease can span a native effect. Never acknowledge a new SQLite
+        // commit on a generation known to have lost its named files.
+        pool.upgrade().is_some_and(|pool| {
+            let state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            !pool.named(&state)
+        })
     })).ok();
     db.rollback_hook(Some(move || {
         if let Some(t) = start.lock().unwrap_or_else(|e| e.into_inner()).take() {

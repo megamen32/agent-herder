@@ -89,7 +89,7 @@ pub(crate) fn owner_store(path: &Path) {
     let mode: String = Connection::open(path).unwrap().query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).unwrap();
     assert_eq!(mode, "wal");
     let file = std::fs::symlink_metadata(path).unwrap();
-    authority::register(path, (file.dev(), file.ino())).unwrap();
+    authority::register(path, (file.dev(), file.ino()), None).unwrap();
 }
 
 fn held(path: &Path, write: impl FnOnce(&mut Writer)) -> Duration {

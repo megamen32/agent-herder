@@ -17,10 +17,11 @@ use herder::{
     store::Writer,
 };
 use serde::Deserialize;
+#[cfg(target_os = "linux")]
+use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 use std::{
-    fs::OpenOptions,
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -380,12 +381,19 @@ fn open_profile(
     }
     let gm = std::fs::symlink_metadata(&p.gate)?;
     let _guard = acquire_pinned_soon(&p.gate, gm.dev(), gm.ino())?;
-    // O_NOFOLLOW | O_NONBLOCK prevents symlink and special-file blocking.
+    // Closing a normal descriptor here drops *all* this process's POSIX
+    // locks for the inode, including those held by its live SQLite pool.
+    // Linux O_PATH pins the inode without participating in record locking.
+    #[cfg(target_os = "linux")]
     let database = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
         .open(&p.database)?;
-    let dm = database.metadata()?;
+    #[cfg(target_os = "linux")]
+    let metadata = || database.metadata();
+    #[cfg(not(target_os = "linux"))]
+    let metadata = || std::fs::symlink_metadata(&p.database);
+    let dm = metadata()?;
     let database_parent = p.database.parent().ok_or_else(invalid)?.canonicalize()?;
     if !launch_decide::database_metadata_valid(
         &canonical_parent,
@@ -399,14 +407,17 @@ fn open_profile(
         return Err(invalid().into());
     }
     // Protected ancestors prevent other UIDs from swapping the pathname while
-    // SQLite opens it. Pin the file descriptor and compare device/inode again
-    // before and after the single read transaction; no same-UID claim is made.
+    // SQLite opens it. Compare device/inode again before and after the single
+    // read transaction; no same-UID replacement protection is claimed here.
+    // Even a read-only SQLite opener can create WAL/SHM in a writable
+    // directory. Keep it away from a detached generation pending rescue.
+    herder::store::authority::check_named_files(&p.database)?;
     let db = rusqlite::Connection::open_with_flags(
         &p.database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     let same = || -> io::Result<bool> {
-        let pinned = database.metadata()?;
+        let pinned = metadata()?;
         let named = std::fs::symlink_metadata(&p.database)?;
         Ok(launch_decide::database_identity_valid(
             pinned.is_file(),
