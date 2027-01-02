@@ -56,7 +56,7 @@ async fn string_workflow_arguments_keep_the_original_request_key_digest() {
     assert_eq!(
         job.request_key,
         format!(
-            "workflow-name:default:{}",
+            "workflow-name:revision:0:default:{}",
             digest(Value::String(raw.into()).to_string().as_bytes())
         )
     );
