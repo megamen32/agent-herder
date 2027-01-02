@@ -104,7 +104,9 @@ impl ScopedAuthority {
         options: &CodexCreateOptions,
     ) -> Result<crate::application::target::CreateResult, GateError> {
         use crate::{
-            application::target::CreateResult,
+            application::{
+                coordination::worker_models::allowed::CreateAdmission, target::CreateResult,
+            },
             store::{intents::PrepareResult, lineage::NewCreateLineageIntent},
         };
         let instance = control.instance();
@@ -123,58 +125,77 @@ impl ScopedAuthority {
         if request.request_key.is_empty() || specification.is_empty() {
             return Err(GateError::Invalid);
         }
-        let (gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
-        let held: bool = writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL) OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",[],|r|r.get(0)).map_err(|_|GateError::Store)?;
-        if held {
-            return Err(GateError::Invalid);
-        }
         let payload = options.payload_hash(instance, specification);
-        if create_recovery::queued_create_payload(
-            writer.connection(),
-            &principal.id,
-            instance,
-            request.request_key,
-        )?
-        .is_some_and(|bound| bound != payload)
-        {
-            return Err(GateError::IdempotencyConflict);
-        }
-        // Recovery of an existing exact request is observational. Quarantine
-        // must prevent a fresh intent and native creation, never replay one.
-        let existing: Option<String> = writer.connection().query_row(
-            "SELECT payload_hash FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3",
-            params![principal.id.0, target, request.request_key], |r| r.get(0),
-        ).optional().map_err(|_| GateError::Store)?;
-        if let Some(existing) = existing {
-            return if existing == payload {
-                Ok(CreateResult::Existing)
-            } else {
-                Err(GateError::IdempotencyConflict)
-            };
-        }
-        if migration_quarantine::check_locked(
-            writer.connection(),
-            &self.generation,
-            self.migration_epoch.as_deref(),
-            instance,
-            None,
-            Some(request.request_key),
-        )?
-        .blocked
-        {
-            return Err(GateError::Invalid);
-        }
-        let parent = if let Some(reference) = &options.parent {
-            let session = SessionRef(reference.clone());
-            let (address, _) = self.resolve_session(identity, grants, &session, instance)?;
-            if !control.supports_child_create() || self.human_stop_held(identity, grants, &session, instance)? {
-                return Ok(CreateResult::DefinitelyNotSent {reason:"Parent unavailable or stopped".into()});
+        let mut catalog = None;
+        let (gate, mut writer, parent, account_model) = loop {
+            let (gate, writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
+            let held: bool = writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL) OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",[],|r|r.get(0)).map_err(|_|GateError::Store)?;
+            if held {
+                return Err(GateError::Invalid);
             }
-            Some(address)
-        } else { None };
-        let account_model = match self.create_account_model(control, options, parent.as_ref()) {
-            Ok(model) => model,
-            Err(reason) => return Ok(CreateResult::DefinitelyNotSent { reason }),
+            if create_recovery::queued_create_payload(
+                writer.connection(),
+                &principal.id,
+                instance,
+                request.request_key,
+            )?
+            .is_some_and(|bound| bound != payload)
+            {
+                return Err(GateError::IdempotencyConflict);
+            }
+            // Recovery of an existing exact request is observational. Quarantine
+            // must prevent a fresh intent and native creation, never replay one.
+            let existing: Option<String> = writer.connection().query_row(
+                "SELECT payload_hash FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3",
+                params![principal.id.0, target, request.request_key], |r| r.get(0),
+            ).optional().map_err(|_| GateError::Store)?;
+            if let Some(existing) = existing {
+                return if existing == payload {
+                    Ok(CreateResult::Existing)
+                } else {
+                    Err(GateError::IdempotencyConflict)
+                };
+            }
+            if migration_quarantine::check_locked(
+                writer.connection(),
+                &self.generation,
+                self.migration_epoch.as_deref(),
+                instance,
+                None,
+                Some(request.request_key),
+            )?
+            .blocked
+            {
+                return Err(GateError::Invalid);
+            }
+            let parent = if let Some(reference) = &options.parent {
+                let session = SessionRef(reference.clone());
+                let (address, _) = self.resolve_session(identity, grants, &session, instance)?;
+                if !control.supports_child_create() || self.human_stop_held(identity, grants, &session, instance)? {
+                    return Ok(CreateResult::DefinitelyNotSent {reason:"Parent unavailable or stopped".into()});
+                }
+                Some(address)
+            } else { None };
+            match self.create_account_admission(
+                control,
+                options,
+                parent.as_ref(),
+                catalog.as_deref(),
+            ) {
+                CreateAdmission::Proceed(model) => {
+                    break (gate, writer, parent, model.map(str::to_owned));
+                }
+                CreateAdmission::Refuse(refusal) => {
+                    return Ok(CreateResult::DefinitelyNotSent { reason: refusal.text() });
+                }
+                CreateAdmission::ReadCatalog => {
+                    // This adapter call may block. No intent has been claimed;
+                    // repeat the guards and read fresh account rules after it.
+                    drop(writer);
+                    drop(gate);
+                    catalog = Some(control.account_create_models());
+                }
+            }
         };
         let intent = NewCreateLineageIntent {
             intent_id: request.intent_id,
