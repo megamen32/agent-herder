@@ -169,7 +169,18 @@ pub fn plan_change(caps: &ExtensionCaps, change: &ExtensionChange) -> Result<(),
     {
         return Err("project_must_be_an_absolute_directory");
     }
-    if !valid_name(change.kind, change.change, &change.name) {
+    // Only an adapter that resolves a saved MCP by display name may accept this form.
+    let display_name = support.enable_by_display_name
+        && change.kind == ExtensionKind::Mcp
+        && change.change == ExtensionAction::Enable;
+    let valid = if display_name {
+        change.name.len() <= 256
+            && !change.name.trim().is_empty()
+            && !change.name.chars().any(char::is_control)
+    } else {
+        valid_name(change.kind, change.change, &change.name)
+    };
+    if !valid {
         return Err("invalid_name");
     }
     let wanted = match (change.change, change.kind) {

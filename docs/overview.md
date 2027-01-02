@@ -36,7 +36,7 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 
 | Группа | Инструменты |
 | --- | --- |
-| Что есть вокруг | `discover_instances` (с kind: nodes — узлы, projects — проекты), `discover_models`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` (подключить или отключить их; OpenCode, ChatGPT, Codex и ZCode — у Codex и ZCode правятся их собственные файлы пользователя и проекта), `account_list` |
+| Что есть вокруг | `discover_instances` (с kind: nodes — узлы, projects — проекты), `discover_models`, `discover_model_quotas`, `extension_list` (подключённые MCP и скиллы), `extension_set` ([выбрать MCP для следующих чатов](mcp-saved-connections.md); OpenCode, ChatGPT, Codex и ZCode), `account_list` |
 | Найти и прочитать сессию | `session_list`, `session_inventory`, `session_status`, `session_messages` (с last_assistant: true — только последний ответ), `session_attachment`, `session_context`, `session_resolve`, `session_export`, `search_sessions` (по названию), `search_transcripts` (по тексту; с `session_ref` внутри одной сессии; с `from`/`to` — кто и что делал в эти часы) |
 | Создать и вести сессию | `session_create`, `session_create_cloud`, `session_register`, `session_set_settings`, `session_set_workspace`, `session_stop`, `session_resume`, `session_archive` (с archived: false — вернуть из архива) |
 | Написать | `deliver_message`, `deliver_receipt` |
@@ -67,8 +67,9 @@ Herder (BezHarness, репозиторий `agent-herder`) видит сесси
 
 1. Новый инструмент добавляем, только если его не покрывает существующий. Число видимых инструментов ограничено тестом (`MAX_ADVERTISED_TOOLS`, сейчас 63, и список уже на пределе).
 2. Лишний инструмент переносим в `crates/herder/src/mcp/catalog/flat_rows_retired.rs`. Он сразу пропадает из списка, но старые клиенты могут звать его по имени до даты `remove_after` (обычно 90 дней); если ответ структурный, в нём есть поле `deprecated` с заменой и датой.
-3. Любой другой устаревший код помечаем комментарием `REMOVE_AFTER(ГГГГ-ММ-ДД): что удалить и чем заменено`.
-4. `scripts/check_remove_after.py` проверяет даты на каждом PR: за 14 дней предупреждает, со следующего дня после даты PR красный, пока старое не удалят. Срочное исправление проходит с меткой `expired-ok`. На выпуск и на `main` проверка не влияет.
+3. Остальной устаревший код помечаем `CI-MARK remove <id> size=S to=<замена> by=ГГГГ-ММ-ДД -- что удалить`. Для кода без комментариев и групп путей — `ci-marks.toml`.
+4. `scripts/ci_marks.py scan --json` показывает сроки и остаток работы. Просрочка не блокирует чужой PR: проверяется только его дифф. Для срочного ремонта укажите в описании PR `CI-Mark-Exempt: <id> <причина>`. Если срок отодвигается, поднимите `moved` и запишите причину в тексте метки.
+5. В другом репозитории после checkout с `fetch-depth: 0` достаточно шага `uses: megamen32/agent-herder/.github/actions/ci-marks@main` (Python 3.11+). По ошибке самого сканера шаг предупреждает, но не блокирует PR. Проверка перед выпуском — отдельный этап. Подробнее: [спецификация CI-меток](ci-marks.md).
 
 Вызовы собственных частей herder (панель, хуки, другие машины) лежат в `flat_rows_internal.rs`: они работают по имени, в списке их нет.
 

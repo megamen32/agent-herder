@@ -158,6 +158,8 @@ mod tests {
         let row = |id: &str, role: &str, parent: &str, running_tool| OpenCodeMessage {
             id: id.into(),
             parent_id: Some(parent.into()),
+            input_message_ids: None,
+            execution_turn_id: None,
             model: None,
             role: role.into(),
             text: String::new(),

@@ -111,7 +111,7 @@ async fn fixture(can_click: bool) -> Fixture {
 }
 
 impl Fixture {
-    /// One owner tick. No stall targets are configured, so only the handoff watcher acts.
+    /// Simulate one watchdog wake. No stall targets are configured, so only the handoff watcher acts.
     async fn tick(&self) {
         let app: Arc<WaitAutomationApplication> = Arc::new(
             WaitAutomationApplication::new(
@@ -127,7 +127,7 @@ impl Fixture {
             )
             .with_stall_watchdog(self.browser.clone(), Some("[]")),
         );
-        AutomationTick::tick(app.as_ref(), &identity()).await;
+        AutomationTick::tick_on_wake(app.as_ref(), &identity()).await;
     }
     fn show(&self, page: Page) {
         *self.browser.page.lock().unwrap() = page;

@@ -23,7 +23,8 @@ if [ "$action" = deploy ]; then
   release=$root/releases/$sha
   if [ ! -d "$release" ]; then
     install -m 755 "$here/build_lease.py" "$stage/build_lease.py"
-    install -m 644 "$here/machines.json" "$here/install.sh" "$stage/"
+    install -m 644 "$here/build_lease_disk.py" "$stage/build_lease_disk.py"
+    install -m 644 "$here/machines.json" "$here/install.sh" "$here/build_lease_cargo.py" "$stage/"
     mv -T -- "$stage" "$release"
     stage=$(mktemp -d "$root/.stage.XXXXXX")
   fi

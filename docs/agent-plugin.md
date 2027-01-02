@@ -37,6 +37,11 @@ OpenCode 2 has a plugin of its own, one file without anything around it: copy
 questions and hides keys in failed calls and in scripts of code mode too. The path of the
 file under `plugins` in `opencode.json` is not enough: a configured path must be a directory. OpenCode 1 is not covered.
 
+The same OpenCode 2 plugin delegates check-watcher admission for Herder hand-out
+chats to the running Herder binary. The binary and the installed copy of this plugin
+must both contain the change; the Herder binary rollout alone does not update the
+OpenCode plugin. See the [CI watch acceptance note](hand-out-background-wake-baseline.md).
+
 Checked 28.12.2026 on Codex 0.170 and 0.180, Claude Code 2.1.358 and OpenCode 2.6.7 with a made-up model behind them.
 What the harnesses do not allow:
 
@@ -101,10 +106,12 @@ of a machine can spare its users the confirmation with managed hooks in Codex's 
 
 Встроенная часть `memory-brief` («Память проекта в новом чате») срабатывает на
 существующем `SessionStart`. В Codex она добавляет сводку проекта и `common/` из общей
-памяти. Для Claude Code она сначала связывает папки памяти текущего профиля. Если
-Claude может загрузить проектный `MEMORY.md` по этим ссылкам, часть добавляет только
-`common/`. Локальная непустая папка, файл или чужая ссылка сохраняются: в этом случае
-сводка включает проект. При сбое или по истечении двух секунд чат продолжится без сводки.
+памяти. Для Claude Code она сначала связывает папки памяти текущего профиля.
+Claude читает проектный `MEMORY.md` до `SessionStart`, поэтому в чате, где хук
+создал ссылку, сводка ещё включает проект. Если нужные ссылки уже существовали,
+часть добавляет только `common/`. Локальная непустая папка, файл или чужая ссылка
+сохраняются, и сводка включает проект. При сбое или по истечении двух секунд чат
+продолжится без сводки.
 
 Часть ограничена 8 000 символов, а объединённый контекст `SessionStart` для
 Claude Code — 9 999. В разделе частей хуков можно выключить `memory-brief`, не

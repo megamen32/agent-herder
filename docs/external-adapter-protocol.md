@@ -57,6 +57,48 @@ but the protocol is general: any language can implement it.
 5. Reply to `shutdown({})` with null, release listeners and exit. Also handle
    EOF/termination: clients may close without a graceful shutdown RPC.
 
+### Connecting a harness in the owner profile
+
+Point the protected `--trusted-owner-profile` (or `--owner-profile-list`
+entry) at an AHAP program. No built-in harness name, Codex installation or
+registry entry is needed. Example `owner` section of an already provisioned
+profile (keep its database, gate and generation):
+
+```json
+{
+  "kind": "my-worker",
+  "principal": "owner",
+  "node": "my-host",
+  "instance": "worker-local",
+  "executable": "/opt/adapters/my-worker",
+  "ahap_args": [],
+  "code_home": "/home/owner/.my-worker",
+  "cwd": "/home/owner/project",
+  "restrict_cwd": true
+}
+```
+
+`ahap_args` is literal argv (no shell expansion); even an empty array
+explicitly selects a direct AHAP executable. The existing `ahap_script`
+option also works for a trusted executable plus one trusted script instead.
+Do not specify both. `kind` is the exact ID returned by `initialize`, not a
+display name or `AHAP_HARNESS` environment override. It accepts ASCII
+letters, digits, dot, underscore and dash. The configured child gets its
+profile's `HOME`, `AHAP_HOST_ID`, and `AHAP_INSTANCE_ID`; pass adapter-private
+settings in `ahap_env` as `AHAP_ADAPTER_*` or load them in the trusted
+executable. Keep credentials out of argv and repository files.
+
+The site uses the same negotiated methods: `createSession` adds the harness
+to the new-chat picker, and sending uses the advertised delivery modes.
+For a guarded native stop, advertise `cancelTurn` and `cancelByInput:true`
+and return the exact input-message acknowledgement described below.
+For answering native permissions on the page, advertise both readback
+and detail capabilities below. Without these guarantees a hold or the
+native UI is used; Herder never claims an unverified mutation succeeded.
+
+See [the runner migration table](runbooks/rust-adapter-registration.md#scoped-owner-profiles)
+for the former standalone readers.
+
 ### Replacing a runner
 
 A runner process can be replaced without restarting herder. The new process
@@ -152,7 +194,7 @@ Other capability fields are optional:
 - `genUiHandoff: true` declares that a finished turn can end in a GenUI handoff button which the owner may click through `sessionHandoff` / `clickHandoff`. Omission means false.
 - `registryArchive: true` declares that `session_archive` (with `archived: false` it brings a session back) is served by the owner as a reversible hide of the registry row with a stored reason. The adapter is not called and the remote chat stays as it is. Omission means false.
 
-- `extensions: {"mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add"]},"skill":{…}}` declares which MCP servers and skills the adapter can attach to its harness. `scopes` and `actions` list only what works: `list` means `listExtensions` is served; `add`, `remove`, `enable` and `disable` mean `applyExtension` accepts that change; `project` means a project directory is accepted. An omitted kind is unsupported, and `extension_list` answers `supported:false` for it. A row never carries headers, environment, command arguments or a full URL.
+- `extensions: {"mcp":{"scopes":["global","project"],"transports":["stdio","http"],"actions":["list","add"]},"skill":{…}}` declares which MCP servers and skills the adapter can attach to its harness. `scopes` and `actions` list only what works: `list` means `listExtensions` is served; `add`, `remove`, `enable` and `disable` mean `applyExtension` accepts that change; `project` means a project directory is accepted. An omitted kind is unsupported, and `extension_list` answers `supported:false` for it. On `mcp`, `enableByDisplayName: true` means `enable` can look up an already saved server by its exact display name. It does not change validation for `add`, `remove`, `disable` or skills. An absent flag means the ordinary server ID is required. A row never carries headers, environment, command arguments or a full URL.
 - `applyExtension` puts one change into effect and answers with what the harness itself shows afterwards: `working`, `needs_login`, `not_connected`, `disabled`, `removed` or `not_confirmed`. It is repeatable: the same change twice answers `changed:false`. With `needs_login` the adapter may name the tab that waits for the login: `login: {url, browserId, tabId}`, where `url` has no query. The adapter never asks for a password and never types one; the caller logs in there and repeats the same call to confirm. A refusal that proves nothing was changed carries `error.data` `{"outcome":"not_submitted","notSubmitted":true,"admitted":false,"reason":"<code>"}`; herder shows the code to the caller. Never put header or environment values into an answer or an error.
 
 - `deliveryModes`: subset of `queue`, `sync`, `steer`, `start`.
