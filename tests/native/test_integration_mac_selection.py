@@ -35,15 +35,20 @@ class IntegrationMacSelection(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value, encoding="utf-8")
 
-    def batch(self, name, text, *, marker=True, base=None, malformed=False):
+    def batch(self, name, text, *, marker=True, base=None, malformed=False, incomplete=False):
         self.git("checkout", "-q", "--detach", self.base)
         self.write(name, text)
         self.git("add", ".")
         self.git("commit", "-qm", "member")
         if malformed:
             body = MARKER + "{invalid"
+        elif incomplete:
+            body = MARKER + json.dumps({"base": self.base})
         elif marker:
-            body = MARKER + json.dumps({"base": base or self.base, "group": [[1, self.git("rev-parse", "HEAD")]]})
+            body = MARKER + json.dumps({
+                "base": base or self.base, "group": [[1, self.git("rev-parse", "HEAD")]],
+                "rest": [], "probe": None, "urgent": False, "failure_url": None, "unchecked": [],
+            })
         else:
             body = "not an integration manifest"
         self.git("commit", "-q", "--allow-empty", "-m", body)
@@ -80,6 +85,8 @@ class IntegrationMacSelection(unittest.TestCase):
                 self.assertEqual(self.select(head), ("true", "true", "true", "false", [ARM, INTEL]))
         malformed = self.batch("docs/guide.md", "changed\n", malformed=True)
         self.assertEqual(self.select(malformed), ("true", "true", "true", "false", [ARM, INTEL]))
+        incomplete = self.batch("docs/guide.md", "changed\n", incomplete=True)
+        self.assertEqual(self.select(incomplete), ("true", "true", "true", "false", [ARM, INTEL]))
         # A valid commit ID that is not part of this candidate or main is not a base.
         unrelated = self.batch("docs/other.md", "unrelated\n")
         unrelated_base = self.batch("docs/guide.md", "changed\n", base=unrelated)
