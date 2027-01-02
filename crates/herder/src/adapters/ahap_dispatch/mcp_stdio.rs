@@ -122,6 +122,45 @@ fn bounded(mut frame: Value, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Decide the next MCP step from the input and in-memory connection state.
+fn transition(
+    profile: &Profile<'_>,
+    connection: &mut Connection,
+    input: Input,
+) -> io::Result<Step> {
+    let line = match input {
+        event @ Input::Event(_) => {
+            // In MCP poll mode, the existing bounded queue owns all events.
+            let _ = connection.step(profile, event);
+            return Ok(Step::Ignore);
+        }
+        Input::Request(line) => line,
+    };
+    if line.len() > stdio::MAX as usize || !line.ends_with(b"\n") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(match parse(&line) {
+        Request::Ignore => Step::Ignore,
+        Request::Reply(frame) => Step::Emit(frame),
+        Request::Tool(id, name, _) if name.is_empty() => {
+            let tools = std::iter::once(binding::describe_tool())
+                .chain(profile.methods.iter().map(|spec| binding::tool(spec)))
+                .collect::<Vec<_>>();
+            Step::Emit(reply(id, Ok(json!({"resultType":"complete","tools":tools}))))
+        }
+        Request::Tool(id, name, args) if name == binding::DESCRIBE => {
+            Step::Emit(reply(id, describe(profile, &args).map(binding::complete)))
+        }
+        Request::Tool(id, name, args) => match profile.methods.iter().find(|spec| spec.tool == name) {
+            None => Step::Emit(reply(id, Err(PARAMS))),
+            Some(spec) => match connection.request(profile, id, spec.name, args) {
+                Step::Emit(frame) => Step::Emit(tool_response(frame)),
+                step => step,
+            },
+        },
+    })
+}
+
 pub fn serve(
     profile: &Profile<'_>,
     inputs: impl IntoIterator<Item = io::Result<Input>>,
@@ -130,44 +169,13 @@ pub fn serve(
 ) -> io::Result<()> {
     let mut connection = Connection::mcp(profile);
     for input in inputs {
-        let frame = match input? {
-            event @ Input::Event(_) => {
-                // In MCP poll mode, the existing bounded queue owns all events.
-                let _ = connection.step(profile, event);
-                continue;
+        let frame = match transition(profile, &mut connection, input?)? {
+            Step::Ignore => continue,
+            Step::Emit(frame) => frame,
+            Step::Invoke(id, call) => {
+                let observation = invoke(&call);
+                tool_response(connection.complete(profile, id, call, observation))
             }
-            Input::Request(line) if line.len() > stdio::MAX as usize || !line.ends_with(b"\n") => {
-                return Err(io::ErrorKind::InvalidData.into())
-            }
-            Input::Request(line) => match parse(&line) {
-                Request::Ignore => continue,
-                Request::Reply(frame) => frame,
-                Request::Tool(id, name, _) if name.is_empty() => {
-                    let tools = std::iter::once(binding::describe_tool())
-                        .chain(profile.methods.iter().map(|spec| binding::tool(spec)))
-                        .collect::<Vec<_>>();
-                    reply(id, Ok(json!({"resultType":"complete","tools":tools})))
-                }
-                Request::Tool(id, name, args) if name == binding::DESCRIBE => {
-                    reply(id, describe(profile, &args).map(binding::complete))
-                }
-                Request::Tool(id, name, args) => {
-                    match profile.methods.iter().find(|spec| spec.tool == name) {
-                        None => reply(id, Err(PARAMS)),
-                        Some(spec) => {
-                            let frame = match connection.request(profile, id, spec.name, args) {
-                                Step::Emit(frame) => frame,
-                                Step::Invoke(id, call) => {
-                                    let observation = invoke(&call);
-                                    connection.complete(profile, id, call, observation)
-                                }
-                                Step::Ignore => continue,
-                            };
-                            tool_response(frame)
-                        }
-                    }
-                }
-            },
         };
         output.write_all(&bounded(frame, stdio::MAX)?)?;
         output.flush()?;
