@@ -33,6 +33,8 @@ mod owner_list;
 mod preflight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod production;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod public_address;
 use herder_http::fleet_api;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::mcp::catalog_watch::Closing;
@@ -523,7 +525,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         .merge(preflight::routes(fleet.clone(), readers, production))
         .merge(fleet_api::cabinet(fleet.clone()))
         .merge(operator::routes(
-            home,
+            home.clone(),
             node.clone(),
             server.clone(),
             harness,
@@ -664,7 +666,7 @@ async fn serve_http<S: ServerHandler + 'static>(
                 .transpose()?
                 .map(Arc::new),
         }))
-        .layer(Extension(Closing(closing)))
+        .layer(Extension(Closing(closing.clone())))
         .layer(middleware::from_fn(auth_trace::request_id));
     let shutdown = production::shutdown(ownership.enabled())?;
     ownership.activate()?;
@@ -689,8 +691,17 @@ async fn serve_http<S: ServerHandler + 'static>(
         herder_http::telegram_mirror::spawn(wake_owners.clone());
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
+    let (app, publication) =
+        match public_address::start(&origin, address, auth_mode == "oauth", &home, closing) {
+            Some((status, task)) => (app.layer(Extension(status)), Some(task)),
+            None => (app, None),
+        };
     herder::qlog!("herder-http: listening on {address}");
     let result = drain.serve(listener, app, shutdown, production::dismiss_runners).await;
+    close.send_replace(true);
+    if let Some(task) = publication {
+        let _ = task.await;
+    }
     ownership.drain = drain;
     result?;
     Ok(())

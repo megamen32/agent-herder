@@ -2,14 +2,14 @@
 mod probe;
 use super::document::Document;
 use axum::{
-    Json, Router,
     body::Bytes,
     extract::State,
     http::StatusCode,
     routing::{get, post},
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{path::PathBuf, time::SystemTime};
 
 pub(super) const RECORD: &str = ".local/state/agent-herder/settings/connections.json";
@@ -157,14 +157,20 @@ async fn check(State(ctx): State<Context>) -> Result<Json<Value>> {
     let check = probe::check(&record, token.as_deref(), project.trim()).await?;
     Ok(Json(json!({"ok":true,"connection":record,"check":check})))
 }
-async fn edge() -> (StatusCode, [(&'static str, &'static str); 2], Json<Value>) {
+async fn edge(
+    publication: Option<Extension<crate::public_address::Status>>,
+) -> (StatusCode, [(&'static str, &'static str); 2], Json<Value>) {
+    let mut body = json!({"available":false,"error":"mcp_oauth_managed_at_edge"});
+    if let Some(Extension(status)) = publication {
+        body["publication"] = status.snapshot();
+    }
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [
             ("cache-control", "no-store, private"),
             ("pragma", "no-cache"),
         ],
-        Json(json!({"available":false,"error":"mcp_oauth_managed_at_edge"})),
+        Json(body),
     )
 }
 pub(super) fn routes(home: PathBuf, host: String) -> Router {
@@ -185,7 +191,7 @@ mod tests {
     /// section reads (`tests/mcp-connection-section.test.ts`).
     #[tokio::test]
     async fn edge_fixture_matches_the_route() {
-        let (status, _, axum::Json(body)) = super::edge().await;
+        let (status, _, axum::Json(body)) = super::edge(None).await;
         let text = serde_json::to_string_pretty(
             &serde_json::json!({"status": status.as_u16(), "body": body}),
         )

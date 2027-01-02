@@ -54,6 +54,8 @@ Discovery loads the configured issuer's OpenID configuration and its advertised 
 
 The public RFC 9728 document is available at `/.well-known/oauth-protected-resource` and its resource-path form, normally `/.well-known/oauth-protected-resource/mcp`. A missing or invalid token gets HTTP 401 with a Bearer challenge pointing to that document. A valid token for a different owner or missing owner scope gets 403. All application routes and static assets use the selected access mode.
 
+Для собственного адреса за NAT см. [публикацию MCP через BezHook](public-mcp-address.md).
+
 ## nginx
 
 Terminate TLS on nginx. Set `--public-origin https://herder.example.org` and preserve that host on the upstream. BezHarness checks the configured Host and any browser Origin. Keep access tokens and cookies out of access logs. Serve static files only from a dedicated trusted build output directory.
