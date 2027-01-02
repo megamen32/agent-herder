@@ -69,6 +69,18 @@ with open('calls','a') as f: print(msg[:8],file=f)
 def write_session(sid):
  d=home/'sessions'/sid;d.mkdir(parents=True,exist_ok=True)
  (d/'session.json').write_text(json.dumps(dict(session_id=sid,continuation=dict(cwd=str(home)),metadata=dict(last_user_prompt=raw))))
+if msg=='orphan':
+ for _ in range(500):
+  row=json.loads((p.parent/'session').read_text())
+  if (row.get('process') or {}).get('pid')==os.getpid(): break
+  time.sleep(.01)
+ else: sys.exit('missing process identity')
+ parent=os.getppid();assert parent>1
+ os.kill(parent,signal.SIGKILL)
+ (home/msg).touch()
+ deadline=time.monotonic()+30
+ while home.is_dir() and time.monotonic()<deadline: time.sleep(.02)
+ sys.exit('orphan CLI was not cancelled')
 if msg in ('firstcut','latercut'):
  assert ('--resume' in args)==(msg=='latercut')
  if msg=='latercut': assert arg('--resume')=='native-one'
@@ -174,6 +186,8 @@ print('ok')
         (&a, "empty", "failed"),
         (&a, "mismatch", "unknown"),
         (&a, "hold", "stopped"),
+        #[cfg(target_os = "linux")]
+        (&a, "orphan", "stopped"),
     ] {
         let key = json!({"id":id});
         let mut sent = Value::Null;
@@ -181,14 +195,7 @@ print('ok')
             sent = rpc("sendMessage", send(id, msg));
             assert_eq!(sent["ok"], true, "{sent}");
         }
-        if msg == "hold" {
-            // The stop herder itself sends: only the named input is cut.
-            let mut cancel = |input: &Value| rpc("cancelTurn", json!({"id":id,"inputMessageId":input}));
-            assert_eq!(cancel(&receipt["nativeInputMessageId"])["cancelled"], false);
-            let input = &sent["nativeInputMessageId"];
-            assert_eq!(cancel(input), json!({"sessionId":id,"inputMessageId":input,"cancelled":true}));
-        }
-        if matches!(msg, "firstcut" | "latercut" | "precut") {
+        if matches!(msg, "firstcut" | "latercut" | "precut" | "orphan") {
             for _ in 0..500 {
                 if root.join(msg).exists() {
                     break;
@@ -198,9 +205,20 @@ print('ok')
             assert!(root.join(msg).exists());
             drop(rpc);
             rpc = runner(root);
-            assert_eq!(rpc("getSession", key.clone())["status"], "running");
+            let active = rpc("getSession", key.clone());
+            assert_eq!(active["status"], "running", "{active}");
+            assert_eq!(active["nativeLastTurn"]["turnId"], sent["nativeInputMessageId"]);
             assert_eq!(rpc("sendMessage", send(id, msg)), sent);
-            fs::write(root.join(format!("{msg}.exit")), "").unwrap();
+            if msg != "orphan" {
+                fs::write(root.join(format!("{msg}.exit")), "").unwrap();
+            }
+        }
+        if matches!(msg, "hold" | "orphan") {
+            // The stop herder itself sends: only the named input is cut.
+            let mut cancel = |input: &Value| rpc("cancelTurn", json!({"id":id,"inputMessageId":input}));
+            assert_eq!(cancel(&receipt["nativeInputMessageId"])["cancelled"], false);
+            let input = &sent["nativeInputMessageId"];
+            assert_eq!(cancel(input), json!({"sessionId":id,"inputMessageId":input,"cancelled":true}));
         }
         let mut row = Value::Null;
         for _ in 0..950 {
@@ -211,7 +229,7 @@ print('ok')
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(row["status"], status, "{row}");
-        if msg == "firstcut" {
+        if matches!(msg, "firstcut" | "orphan") {
             let stored: Value = serde_json::from_slice(
                 &fs::read(
                     root.join("herder-workers")
@@ -221,8 +239,13 @@ print('ok')
                 .unwrap(),
             )
             .unwrap();
-            assert_eq!(stored["nativeId"], "native-cut");
-            assert_eq!(stored["recoveryAttempts"], 2);
+            if msg == "firstcut" {
+                assert_eq!(stored["nativeId"], "native-cut");
+                assert_eq!(stored["recoveryAttempts"], 2);
+            } else {
+                assert_eq!(stored["recoveryAttempts"], 0);
+                assert_eq!(stored["info"]["nativeLastTurn"]["turnId"], sent["nativeInputMessageId"]);
+            }
         }
         if msg == "mismatch" {
             assert_ne!(rpc("sendMessage", send(id, msg))["admitted"], true);
