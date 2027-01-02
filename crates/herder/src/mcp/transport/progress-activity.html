@@ -2,6 +2,16 @@
 .people li{overflow-wrap:anywhere}.people .what{white-space:pre-wrap;color:var(--ink);font-size:15px}
 .people .chat{display:inline-flex;align-items:center;min-height:44px}.people progress{width:7em;accent-color:var(--ok);vertical-align:middle}
 .people .status-active{color:var(--ok)}.people .status-blocked,.people .status-quiet{color:var(--wait)}
+.people .crew>li{padding:12px 14px}.people .who{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline}.people .who b{font-size:18px}
+.people .branches{list-style:none;margin:4px 0 0 7px;padding:0;border:0;border-radius:0;background:none}
+.people .branches>li{position:relative;border:0;padding:0 0 0 18px}
+.people .branches>li::before{content:"";position:absolute;left:0;top:0;bottom:0;border-left:2px solid var(--line)}
+.people .branches>li:last-child::before{bottom:auto;height:22px}
+.people .branches>li::after{content:"";position:absolute;left:0;top:22px;width:13px;border-top:2px solid var(--line)}
+.people .branches details{margin:0}.people .branches summary{display:flex;gap:8px;align-items:flex-start;font-size:15px;font-weight:400;min-height:44px;padding:11px 0;list-style:none}
+.people .branches summary::-webkit-details-marker{display:none}.people .branches summary .mark{margin-top:2px}
+.people .branches .more-rows>summary{color:var(--dim)}
+.people .full{margin:0 0 10px 24px}
 </style>
 <script>
 /* pure:start — personal goals and matching shared items */
@@ -54,6 +64,55 @@ function activity(goals, tasks, now) {
   done.sort((a, b) => time(b.at) - time(a.at));
   return { live, done, mirrored };
 }
+/* title:start — Название одной строкой: адреса GitHub — «проект #номер», машинные заголовки пастуха по-русски, не длиннее 90 знаков. */
+function plainTitle(raw) {
+  const url = /https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/(pull|issues|actions\/runs)\/(\d+)\S*/g;
+  let text = String(raw || "").trim()
+    .replace(/^This pull request is finished but cannot be merged:\s*(\S+).*$/i, "PR не сливается: $1")
+    .replace(/^The check "([^"]+)" of [\w.-]+\/([\w.-]+) fails on the branch ([\w./-]+?):?(\s.*)?$/i, "$2: проверка «$1» падает на $3")
+    .replace(url, (all, repo, kind, n) => kind === "actions/runs" ? repo + ": проверка" : repo + " #" + n);
+  if (text.length <= 90) return text;
+  const first = /^(.{12,}?[.!?;])\s/.exec(text)?.[1].replace(/[.;]$/, "");
+  if (first && first.length <= 90) return first;
+  const cut = text.slice(0, 90), at = cut.lastIndexOf(" ");
+  return (at > 40 ? cut.slice(0, at) : cut) + "…";
+}
+/* title:end */
+/* Треды и спутники дота (имя-dot-…, имя-dot/…) стоят под ним; разовые исполнители (…-job-<хэш>) одним узлом. */
+const executorOf = from => {
+  const full = String(from || "");
+  const dot = /^[^/~]*?-dot(?=$|[-/~])/.exec(full)?.[0];
+  if (dot) return dot;
+  const name = full.replace(/[/~].*$/, "").replace(/-[0-9a-f]{16,}$/, "");
+  return /-job$/.test(name) ? "Разовые исполнители" : name || "Без имени";
+};
+/* Одна короткая строка: русское название дела, иначе первое предложение цели. */
+function shortLine(row, title) {
+  const russian = text => /[а-яё]/i.test(text);
+  const line = text => String(text || "").split("\n").find(x => x.trim())?.replace(/^\s*(Goal|Цель):\s*/i, "").trim() || "";
+  /* «Слова владельца 31.12 про X: «…»» начинается с самого дела, не с того, кто и когда просил. */
+  const plain = text => { const cut = text.replace(/^(Слова владельца|Владелец|Owner).{0,140}?:\s+[«"]?/i, ""); return cut === text ? text : cut.replace(/[»"]\.?$/, ""); };
+  const named = line(title), said = plain(line(row.text));
+  const useTitle = named && (russian(named) || !russian(said) || !said.includes(" "));
+  const text = (useTitle ? named : said) || row.item || row.topic || "";
+  const first = /^(.{12,}?[.!?;])\s/.exec(text)?.[1].replace(/[.;]$/, "");
+  return plainTitle(first || text);
+}
+/* Дерево: исполнитель → что он делает. Сколько исполнителей, столько узлов. */
+function crew(live, tasks) {
+  const titles = new Map(arr(tasks).map(t => [activityKey(t.topic, t.id), t.title]));
+  const nodes = new Map();
+  for (const row of arr(live)) {
+    const name = executorOf(row.from);
+    if (!nodes.has(name)) nodes.set(name, { name, rows: [], counts: { active: 0, blocked: 0, quiet: 0 } });
+    const node = nodes.get(name);
+    node.counts[row.status]++;
+    node.rows.push({ ...row, brief: shortLine(row, titles.get(activityKey(row.topic, row.item || row.id))) });
+  }
+  const place = node => node.name === "Разовые исполнители" ? 2 : node.name.endsWith("-dot") ? 0 : 1;
+  return [...nodes.values()].sort((a, b) => place(a) - place(b) || b.counts.active - a.counts.active ||
+    b.rows.length - a.rows.length || a.name.localeCompare(b.name));
+}
 /* pure:end */
 const statusWords = { active: "в работе", blocked: "ждёт", quiet: "давно молчит", done: "готово" };
 const when = at => at && Number.isFinite(Date.parse(at))
@@ -78,23 +137,62 @@ function person(r, el, openChat) {
   }
   return li;
 }
-function whoDoesWhat(box, { live, done }, work, { el, track, link, folded, openChat }) {
+/* Что раскрыто, переживает перерисовку раз в минуту. */
+const unfolded = new Set();
+const CREW_ROWS = 5;
+function fold(el, key, cls, head, body) {
+  const d = el("details", cls), s = el("summary");
+  d.open = unfolded.has(key);
+  d.addEventListener("toggle", () => { if (d.open) unfolded.add(key); else unfolded.delete(key); });
+  head.forEach(part => s.append(part));
+  d.append(s, body);
+  return d;
+}
+const marks = { active: "k-active", blocked: "k-stuck", quiet: "k-later" };
+function branch(row, el, openChat, extra) {
+  const li = el("li"), mark = el("span", "mark " + (marks[row.status] || "k-done"));
+  mark.setAttribute("role", "img"); mark.setAttribute("aria-label", statusWords[row.status]); mark.title = statusWords[row.status];
+  const full = person(row, el, openChat);
+  extra(row, full);
+  const body = el("ul", "full"); body.append(full);
+  const head = [mark, el("span", "", row.brief)];
+  li.append(fold(el, activityKey(row.topic, row.item || row.from + row.thread + row.text), "", head, body));
+  return li;
+}
+function executor(node, el, openChat, extra) {
+  const li = el("li"), who = el("div", "who"), ul = el("ul", "branches");
+  who.append(el("b", "", node.name));
+  for (const state of ["active", "blocked", "quiet"]) {
+    if (node.counts[state]) who.append(el("span", "chip status-" + state, node.counts[state] + " " + statusWords[state]));
+  }
+  node.rows.slice(0, CREW_ROWS).forEach(row => ul.append(branch(row, el, openChat, extra)));
+  const rest = node.rows.slice(CREW_ROWS);
+  if (rest.length) {
+    const more = el("ul", "branches"), item = el("li");
+    rest.forEach(row => more.append(branch(row, el, openChat, extra)));
+    item.append(fold(el, "more " + node.name, "more-rows", [el("span", "", "Ещё " + rest.length)], more));
+    ul.append(item);
+  }
+  li.append(who, ul);
+  return li;
+}
+function whoDoesWhat(box, { live, done }, tasks, work, { el, track, link, folded, openChat }) {
   const part = el("section", "people");
   part.append(el("h2", "", "Кто чем занят"));
-  const ul = el("ul"), steps = new Map(work.map(r => [activityKey(r.topic, r.id), r]));
-  live.forEach(row => {
-    const li = person(row, el, openChat), step = steps.get(activityKey(row.topic, row.item));
+  const ul = el("ul", "crew"), steps = new Map(work.map(r => [activityKey(r.topic, r.id), r]));
+  const extra = (row, li) => {
+    const step = steps.get(activityKey(row.topic, row.item));
     if (step?.step != null && row.status === "active") li.append(track(step));
     if (step?.said) li.append(el("p", step.warn ? "warn" : "dim", step.said));
     if (step?.pr) li.append(link(step.pr));
-    ul.append(li);
-  });
+  };
+  crew(live, tasks).forEach(node => ul.append(executor(node, el, openChat, extra)));
   part.append(live.length ? ul : el("p", "dim", "Нет открытых целей и назначенных дел."));
   folded(part, "Готово за последние 24 часа", done, row => person(row, el, openChat));
   box.append(part);
 }
-function showWorking(box, work, noRuns, { section, line, el, track, link }) {
-  section(box, "Сейчас в работе", work, r => {
+function showWorking(box, work, noRuns, { folded, line, el, track, link }) {
+  folded(box, "Сейчас в работе", work, r => {
     const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
     if (!noRuns && r.step !== null) {
       li.append(track(r));
