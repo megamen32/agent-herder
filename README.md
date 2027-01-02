@@ -16,6 +16,8 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/insta
 
 Open the local address it prints. No harness is needed to open the console; any one supported harness is enough to start working with agents.
 
+If the cabinet starts without a harness, install Codex later, stop the cabinet, and run the command again with `codex` on `PATH` or `AGENT_HERDER_CODEX_EXECUTABLE` set. Herder creates a separate Codex profile on the existing authority and keeps the core profile and state. An existing Codex profile remains in use and unchanged; trying to start an already-running cabinet does not restart it.
+
 Keep local mode on a single-user machine; never expose its port.
 
 With notifications configured, questions and completion notices can reach your phone or computer.
