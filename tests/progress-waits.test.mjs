@@ -65,6 +65,19 @@ test("stuck, lost, silent and dead waits are marked", () => {
   assert.deepEqual(seen, { blocked: ["stuck", "без новостей 25 ч"], lost: ["stuck", "работа оборвалась"], dead: ["stuck", "ждёт дела, которого нет"], "put-off": ["later", "отложено до 14.01.2027"], yours: ["ask", ""] });
 });
 
+test("waiting for a branch names it without marking the wait stuck; missing ids remain stuck", () => {
+  const rows = items([
+    task("waiter", { standing: "after", after: ["branch-id"] }),
+    task("branch-id", { standing: "branch", title: "Переход без имён" }),
+    task("missing", { standing: "after", after: ["not-here"] }),
+  ]);
+  const byId = Object.fromEntries(rows.map(item => [item.id, item]));
+  assert.equal(byId.waiter.said, "ждёт ветку «Переход без имён»");
+  assert.equal(byId.waiter.kind, "open");
+  assert.equal(byId.missing.said, "ждёт дела, которого нет");
+  assert.equal(byId.missing.kind, "stuck");
+});
+
 test("a project shows its clusters, questions and stuck items", () => {
   const all = items([task("a"), task("b", { after: ["a"] }), task("c", { topic: "u" }), task("d", { topic: "u", after: ["c"] }), task("q", { needsOwner: true }), task("s", { topic: "u", state: "blocked" })]);
   const only = page.waitMap(all, "u");
@@ -358,6 +371,15 @@ test("map filters keep visible chains and neighbours of hidden cards", () => {
   assert.deepEqual(map.loose.map(i => i.id), ["later"]);
   assert.deepEqual(shape(map.chains), [[["working", 0, 1], ["another-later", 1, 0]]]);
   assert.equal(map.chains[0].holder.items[0].id, "working");
+});
+
+test("a branch-only wait stays visible in the filtered wait map", () => {
+  const fixtures = items([task("waiter", { standing: "after", after: ["branch-id"] }),
+    task("branch-id", { standing: "branch", title: "Переход без имён" })]);
+  const map = page.filteredWaitMap(fixtures, "t", new Set(["open", "done"]));
+  assert.deepEqual(map.loose.map(i => i.id), ["waiter"]);
+  assert.equal(map.loose[0].said, "ждёт ветку «Переход без имён»");
+  assert.equal(map.waiting, 0);
 });
 
 test("question text accepts the server's 160 Unicode scalar limit", () => {

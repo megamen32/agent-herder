@@ -153,12 +153,13 @@ function resourceItems(callbacks, rows) {
 function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], resources = [], externalRows = []) {
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
-  const keys = new Set(live.map(t => keyOf(t.topic, t.id)));
-  /* Ветка плана не дело на карте, но она есть: ждущий её не ждёт пропавшего. */
+  const known = new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
   const branches = new Set(arr(tasks).filter(t => ["branch", "decide"].includes(t.standing)).map(t => keyOf(t.topic, t.id)));
+  const keys = new Set([...live.map(t => keyOf(t.topic, t.id)), ...branches]);
   const items = live.map(t => {
     const key = keyOf(t.topic, t.id), named = arr(t.after).map(id => full(t, id)), broken = lost.has(key);
-    const dead = t.standing === "after" && !named.some(k => keys.has(k) || branches.has(k));
+    const dead = t.standing === "after" && !named.some(k => keys.has(k));
+    const branchWait = t.standing === "after" ? named.map(k => known.get(k)).find(o => o && ["branch", "decide"].includes(o.standing)) : null;
     const stuck = !t.needsOwner && (t.state === "blocked" || broken || dead);
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
@@ -167,7 +168,7 @@ function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], r
       filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
       who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
-      said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
+      said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : branchWait ? "ждёт ветку «" + (branchWait.title || titleOf(branchWait) || branchWait.id) + "»" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
       still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
       question: t.question?.text || "", until: t.until && t.standing === "later" ? t.until : "", after: named, heard };
   });
@@ -249,9 +250,9 @@ function filteredWaitMap(items, project, hidden) {
     .map(i => [i.key, i])).values()];
   const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
   const original = waitMap(canonical, project), all = members(original), visible = all.filter(i => !hidden.has(i.kind));
-  if (visible.length === all.length) return { ...original, loose: [] };
+  if (visible.length === all.length && !items.some(i => i.said?.startsWith("ждёт ветку «") && !hidden.has(i.filterKind || i.kind))) return { ...original, loose: [] };
   const map = waitMap(visible, project), drawn = new Set(members(map).map(i => i.key));
-  return { ...map, loose: visible.filter(i => !drawn.has(i.key) && i.key !== CHECKS) };
+  return { ...map, loose: [...visible.filter(i => !drawn.has(i.key) && i.key !== CHECKS), ...items.filter(i => i.said?.startsWith("ждёт ветку «") && !hidden.has(i.filterKind || i.kind) && !drawn.has(i.key))] };
 }
 /* За выбранным делом идём только по стрелкам, перед ним — только против. */
 function waitWay(boxes, id) {
