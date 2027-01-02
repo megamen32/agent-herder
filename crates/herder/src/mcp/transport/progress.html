@@ -139,8 +139,8 @@ function itemLabel(t) {
   const full = String(t.text || "").trim();
   const line = String(t.title || "").trim() || (full.replace(/^\s*(Goal|Цель):\s*/i, "").split("\n").find(x => x.trim()) || "").trim();
   const split = /^(.*[а-яё].*?[.!?])\s+(?=[A-Z][a-z]+\b)/i.exec(line);
-  const title = split?.[1] || line;
-  const detail = [split && t.title ? line : "", full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
+  const raw = split?.[1] || line, title = plainTitle(raw);
+  const detail = [split && t.title ? line : title !== raw && !full.includes(raw) ? raw : "", full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
   return { ...(t.title ? { title, what: "" } : { what: title }), detail };
 }
 const unverifiedScope = t => t.state === "blocked" && t.deliveryReview?.status === "unavailable";

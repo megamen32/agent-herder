@@ -5,7 +5,11 @@ import test from "node:test";
 
 const html = ["progress.html", "progress_draw.html"]
   .map(name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8")).join("");
-const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
+/* Названия дел (plainTitle) живут в продолжении страницы: строки её зовут. */
+const titleFn = "/*" + readFileSync(new URL("../crates/herder/src/mcp/transport/progress-activity.html", import.meta.url), "utf8")
+  .split("/* title:start")[1].split("/* title:end */")[0];
+const progressPure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
+const pure = titleFn + progressPure;
 const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,about,trouble}`)();
 
 const now = Date.parse("2026-12-28T18:00:00Z");
@@ -265,7 +269,7 @@ test("the plan is shown as soon as the list is read, before the slow runs", asyn
 
 const activityHtml = readFileSync(new URL("../crates/herder/src/mcp/transport/progress-activity.html", import.meta.url), "utf8");
 const activityPure = activityHtml.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const people = new Function(`${pure}${activityPure};return{activity,chatOf}`)();
+const people = new Function(`${progressPure}${activityPure};return{activity,chatOf,crew,shortLine,plainTitle}`)();
 test("the across-project activity board separates Dot threads and folds recent proof", () => {
   const personal = (thread, more) => ({ topic: "t", from: "pro100-dot", thread,
     text: "Implement the API\nKeep this exact text", at, since: at, state: "active", ...more });
@@ -488,4 +492,53 @@ test("every persisted delivery filter has an actual toggle", () => {
     source + ";return filtersOf")( () => bar, {}, button, () => "", {}, drawn.readHidden('["pull"]'));
   filters({ pull: 1 });
   assert(buttons.some(b => b.dataset.state === "pull"));
+});
+
+test("executors form one node each, however many there are, one-off workers together and last", () => {
+  const row = (from, status, text = "Чиню поиск") => ({ topic: "t", from, status, text });
+  const nodes = people.crew([
+    row("herder-hands-job-0123456789abcdef0123", "active"), row("herder-hands-job-fedcba9876543210fedc", "active"),
+    row("herder-hands-job-00000000000000000000", "active"), row("maha-dot~44523ee0", "blocked"),
+    row("pro100-dot", "active"), row("pro100-dot", "active"),
+  ], []);
+  assert.deepEqual(nodes.map(n => [n.name, n.rows.length]), [["pro100-dot", 2], ["maha-dot", 1], ["Разовые исполнители", 3]]);
+  assert.deepEqual(nodes[1].counts, { active: 0, blocked: 1, quiet: 0 });
+  assert.deepEqual(people.crew([], []), []);
+});
+
+test("a branch line is short: the Russian title, else the first sentence of the goal", () => {
+  const goal = { topic: "t", item: "x", text: "Переношу Notice Place в K3s. Потом проверю вход и звонки." };
+  assert.equal(people.shortLine(goal, "Перенести Notice Place"), "Перенести Notice Place");
+  assert.equal(people.shortLine(goal, "Move the service"), "Переношу Notice Place в K3s");
+  assert.equal(people.shortLine(goal), "Переношу Notice Place в K3s");
+  const long = people.shortLine({ text: "слово ".repeat(60) });
+  assert.ok(long.length <= 91 && long.endsWith("…"));
+  assert.equal(people.shortLine({ text: "", item: "bez-cases" }), "bez-cases");
+});
+
+test("threads of a Dot stand under it, Dots come first, owner-quote preambles are dropped", () => {
+  const row = (from, status = "active") => ({ topic: "t", from, status, text: "Чиню" });
+  const nodes = people.crew([row("claude-x"), row("claude-x"), row("maha-dot/hidden_chats"), row("maha-dot-vk"), row("maha-dot~1f/review")], []);
+  assert.deepEqual(nodes.map(n => [n.name, n.rows.length]), [["maha-dot", 3], ["claude-x", 2]]);
+  assert.equal(people.shortLine({ text: "Слова владельца 31.12 16:01 МСК про relay: «Чтобы он нигде не был прямым»" }), "Чтобы он нигде не был прямым");
+  assert.equal(people.shortLine({ text: "gptadmin-oauth-503" }, "Repair OAuth 503"), "Repair OAuth 503");
+});
+
+const { plainTitle } = people;
+
+test("a long or machine title becomes one short line, the full text stays in details", () => {
+  assert.equal(plainTitle("This pull request is finished but cannot be merged: https://github.com/o/agent-herder/pull/2098"), "PR не сливается: agent-herder #2098");
+  assert.equal(plainTitle('The check "Publish image" of o/addons fails on the branch main: https://github.com/o/addons/actions/runs/52492711875'), "addons: проверка «Publish image» падает на main");
+  assert.equal(plainTitle("Короткое дело."), "Короткое дело.");
+  const long = "Вход в GPT Admin временами отвечает 503 или не отвечает. Владелец поймал это 25.12 в 04:49 МСК, потом прошло само.";
+  assert.equal(plainTitle(long), "Вход в GPT Admin временами отвечает 503 или не отвечает");
+  const [row] = page.view([task("long", { size: "S", title: long, text: "worker text" })], [], [], [], now, "t").queue;
+  assert.equal(row.title, "Вход в GPT Admin временами отвечает 503 или не отвечает");
+  assert.ok(row.detail.includes(long) && row.detail.includes("worker text"));
+});
+
+test("a shared item without a personal goal is named by its title", () => {
+  const [node] = people.crew([{ topic: "t", id: "board", from: "pro100-dot", status: "active", title: "Починить доску", text: "Fix board and verify it" }],
+    [{ topic: "t", id: "board", title: "Починить доску" }]);
+  assert.equal(node.rows[0].brief, "Починить доску");
 });

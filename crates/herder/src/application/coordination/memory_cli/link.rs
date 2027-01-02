@@ -79,15 +79,16 @@ fn existing(path: &Path) -> io::Result<Existing> {
 
 // Explicitly never recurse into memory. rmdir checks emptiness atomically,
 // and symlink refuses to overwrite a path created after that check.
-fn apply(path: &Path, target: &Path) -> io::Result<(bool, &'static str)> {
+// The flag reports whether the link was seen before any attempt to create it.
+fn ensure_link(path: &Path, target: &Path) -> io::Result<(bool, &'static str)> {
     let dir = path.parent().expect("memory has a project directory");
     fs::create_dir_all(dir)?;
     let link = || match symlink(target, path) {
-        Ok(()) => Ok((true, "linked")),
+        Ok(()) => Ok((false, "linked")),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let action = decide(existing(path)?, target);
             if action == Action::AlreadyLinked {
-                Ok((true, "already linked"))
+                Ok((false, "already linked"))
             } else {
                 Ok((false, "kept: a different entry appeared"))
             }
@@ -147,8 +148,9 @@ impl LinkPlan {
         }
         let _dir = Dir::project(root, &checkout.project, true)?;
         // Claude may key auto-memory by the main checkout or the opened worktree.
-        // Only omit the project brief when neither key can miss the shared index.
-        let mut linked = true;
+        // Claude reads native memory before SessionStart. If either link needed
+        // repair, supply the project brief now and defer to native memory next time.
+        let mut prelinked = true;
         let mut failure = None;
         for key in &self.keys {
             if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -158,9 +160,9 @@ impl LinkPlan {
                 ));
             }
             let path = profile.join("projects").join(key).join("memory");
-            match apply(&path, &self.target) {
-                Ok((shared, status)) => {
-                    linked &= shared;
+            match ensure_link(&path, &self.target) {
+                Ok((already_linked, status)) => {
+                    prelinked &= already_linked;
                     writeln!(
                         out,
                         "{} -> {}: {status}",
@@ -174,7 +176,7 @@ impl LinkPlan {
                 }
             }
         }
-        failure.map_or(Ok(linked), Err)
+        failure.map_or(Ok(prelinked), Err)
     }
 }
 

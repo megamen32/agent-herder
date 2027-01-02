@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 
 const root = new URL("../../crates/herder/src/mcp/transport/", import.meta.url);
-const [page, draw, waits] = await Promise.all(["progress.html","progress_draw.html","waits.html"].map(name => readFile(new URL(name,root),"utf8")));
+const [page, activity, draw, waits] = await Promise.all(["progress.html","progress-activity.html","progress_draw.html","waits.html"].map(name => readFile(new URL(name,root),"utf8")));
 const progress = page + draw;
 const styleOf = html => html.match(/<style>([\s\S]*?)<\/style>/)[1];
 const pureOf = html => html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/,"");
@@ -53,6 +53,7 @@ try {
   };
   await evaluate(`(() => {
     ${pureOf(progress)}
+    ${pureOf(activity)}
     ${pureOf(waits)}
     ${drawWaits}
     ${picking("const $ = ")}
