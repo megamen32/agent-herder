@@ -7,7 +7,7 @@ use crate::application::coordination::{
         GoalState, Size, Standing, Task,
     },
     goal_brief,
-    hand_out::{self, selected, Folders, RouteContext, Slots},
+    hand_out::{self, Slots},
     worker_models::{Place, WorkerModels},
 };
 use std::collections::BTreeMap;
@@ -44,34 +44,13 @@ fn candidate(
     let Some(size) = task.size else {
         return stopped(Kind::NoSize);
     };
-    let pinned = task.worker_model.is_some();
-    let steps = if pinned {
-        vec![]
-    } else {
-        hand_out::steps(models, topic, task)
-    };
+    let steps = hand_out::steps(models, topic, task);
     let names = hand_out::every_name(models, &steps, hand_out::names(models, topic, task, size));
-    let route = selected::route(models, topic, task, Some(folder), pinned, &names);
+    let route = hand_out::in_folder(models, hand_out::route_for(models, topic, task, &names), folder);
     if route.is_empty() {
         return stopped(Kind::NoModel);
     }
-    let ready = if pinned {
-        slots.fitting(route.clone(), models, task.urgent)
-    } else {
-        let plan = slots.plan(
-            models,
-            topic,
-            size,
-            &names,
-            RouteContext {
-                planner: task.native_only,
-                urgent: task.urgent,
-                folder: Some(folder),
-            },
-        );
-        slots.select(plan.route, || route.clone())
-    };
-    if let Some(ready) = ready
+    if let Some(ready) = slots.fitting(route.clone(), task.urgent)
         && (ready.iter().any(|place| place.members.is_empty()) || slots.by_member(&ready))
     {
         return Candidate {
@@ -80,7 +59,7 @@ fn candidate(
             route: Some(ready),
         };
     }
-    let delay = slots.route_delay(models, &route, task.urgent, pinned);
+    let delay = slots.route_delay(&route, task.urgent);
     Candidate {
         kind: delay.kind,
         at: delay.at,
@@ -331,7 +310,7 @@ fn annotate_queue(
         // Account capacity/pacing may be consumed by an item earlier in the
         // queue. Do not promise the next minute after that happens.
         if simulated
-            .fitting(route.clone(), models, task.urgent)
+            .fitting(route.clone(), task.urgent)
             .is_some()
         {
             let start = if by_member {

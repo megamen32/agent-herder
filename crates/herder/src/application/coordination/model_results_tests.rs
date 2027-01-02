@@ -364,4 +364,3 @@ fn duration_uses_the_median_of_successes_at_the_same_size() {
     ];
     assert_eq!(typical_duration(&rows), std::collections::BTreeMap::from([(Size::S, 8 * 60_000)]));
 }
-

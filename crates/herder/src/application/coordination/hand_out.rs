@@ -3,16 +3,18 @@
 //! answer means for the item. The workflow `example.hand-out` only carries
 //! them to the models and back.
 
-use super::channel::{Channel, GoalState, Size, Standing, Task, chains, gains, standing};
+use super::channel::{Channel, GoalState, Size, Standing, Task, standing};
 use super::lessons::{self, Lesson, Try};
 use super::worker_models::{self, allowed, Place, WorkerModels};
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
 
 mod accounts;
 mod ladder;
 mod pace;
 mod route;
+mod queue;
+pub(super) use queue::{occupied, queue_order};
+use queue::ranked_queue;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
@@ -226,21 +228,18 @@ pub(super) fn startable(resolve: impl Fn(&WorkerModels, &str, &Task) -> Option<S
     let members: Vec<&String> = models.places.values().flat_map(|place| &place.members).collect();
     let ours = |task: &&Task| task.assignee.as_deref().is_some_and(|who| is_hands(who) || members.iter().any(|m| *m == who));
     // Members have their own room, so what they hold takes none of the project's number.
-    let is_busy = |task: &&Task| task.assignee.as_deref().is_some_and(is_hands);
     let mut planning = false;
-    let mut busy = 0;
+    let busy = channel.tasks.values().filter(|task| occupied(channel, topic, models, slots, task, now_ms)).count();
     let mut free = Vec::new();
     for (key, task) in &channel.tasks {
         match standing(channel, task, now_ms) {
-            Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; busy += 1; }
-            Standing::Held | Standing::Asked if is_busy(&task) && !slots.only_waits(topic, task) => busy += 1,
+            Standing::Branch if task.goal.state == GoalState::Active && ours(&task) => { planning = true; }
             Standing::Free => free.push((key, task, false)),
             Standing::Decide if enabled && planner::ready(channel, topic, task, now_ms) => free.push((key, task, true)),
             _ => (),
         }
     }
-    let (chains, gains) = (chains(channel), gains(channel));
-    free.sort_by_cached_key(|(key, task, _)| (!task.urgent, gains.get(*key).copied(), Reverse(chains.get(*key).copied())));
+    let free = ranked_queue(channel, free);
     let members_free = slots.members_free();
     let mut start = |(_, task, planner): (&String, &Task, bool), full: bool| {
         if planner && planning { return None; }

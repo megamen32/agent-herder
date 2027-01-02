@@ -343,4 +343,3 @@ fn goal_list_brief_keeps_the_same_wait_reason_in_each_topic() {
         assert_eq!(&entry["tree"][0]["why"], expected);
     }
 }
-

@@ -169,7 +169,11 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         costs.attribute_legacy_ask(ask);
     }
     let rows = attempts(&asks, &sizes);
-    crate::adapters::worker_usage::save(&store.root().join(DURATIONS_FILE), &json!(super::model_results::typical_duration(&rows)));
+    let duration_file = store.root().join(DURATIONS_FILE);
+    let known = json!(super::model_results::typical_duration(&rows));
+    if crate::adapters::worker_usage::load(&duration_file) != known {
+        crate::adapters::worker_usage::save(&duration_file, &known);
+    }
     let routes = std::cell::OnceCell::new();
     let price = |session: &str, model: &str| {
         let routes = routes.get_or_init(crate::adapters::worker_usage::Routes::read);

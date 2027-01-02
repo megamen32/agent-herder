@@ -4,7 +4,7 @@ use serde::Serialize;
 #[cfg(unix)]
 mod observe;
 #[cfg(unix)]
-pub(super) use observe::{Durations, Snapshot};
+pub(super) use observe::Durations;
 #[cfg(unix)]
 mod read;
 #[cfg(unix)]
@@ -185,7 +185,7 @@ fn decide(f: &Facts, now: i64) -> Option<Why> {
         } else if d.who == "пастух" {
             "Отложил пастух".into()
         } else if d.who == "неизвестно кто" {
-            "Отложено, кем — неизвестно".into()
+            "Отложено, кем неизвестно".into()
         } else {
             format!("Отложено по решению: {}", d.who)
         };
@@ -203,7 +203,7 @@ fn decide(f: &Facts, now: i64) -> Option<Why> {
         let reason = d
             .reason
             .as_ref()
-            .map(|s| format!(" — {s}"))
+            .map(|s| format!(": {s}"))
             .unwrap_or_default();
         (
             Due,

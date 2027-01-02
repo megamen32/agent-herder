@@ -5,7 +5,7 @@ use crate::application::coordination::quota_targets::Targets;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::application::coordination) struct Slots {
     limits: Value,
     left: BTreeMap<String, usize>,
@@ -212,12 +212,12 @@ impl Slots {
     }
 
     /// Whether this start goes to a member of the mail that has room for it.
-    pub(super) fn by_member(&self, route: &[Place]) -> bool {
+    pub(in crate::application::coordination) fn by_member(&self, route: &[Place]) -> bool {
         self.member_room > 0 && route.first().is_some_and(|place| !place.members.is_empty())
     }
 
     /// Whether an item in work only waits for the merge of its PR and so takes no place.
-    pub(super) fn only_waits(&self, topic: &str, task: &Task) -> bool {
+    pub(in crate::application::coordination) fn only_waits(&self, topic: &str, task: &Task) -> bool {
         self.answered.contains(&(topic.to_owned(), key(&task.id)))
     }
 
@@ -316,7 +316,7 @@ impl Slots {
     }
 
     /// A start takes a slot of the first model it can reach, also behind members of the mail.
-    pub(super) fn take(&mut self, route: &[Place]) {
+    pub(in crate::application::coordination) fn take(&mut self, route: &[Place]) {
         if self.by_member(route) { self.member_room -= 1; return; }
         let first = route.iter().find(|place| place.members.is_empty());
         self.charge(first.map(|place| place.model.as_deref().unwrap_or(&place.instance)));
@@ -333,6 +333,9 @@ impl Slots {
         }
     }
 }
+
+#[cfg(unix)]
+mod wait;
 
 #[cfg(test)]
 mod tests {
