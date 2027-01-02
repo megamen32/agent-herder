@@ -87,10 +87,12 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, mode = "", touches = {} as { [number: string]: string[] }, baseRed = [] as string[], requireReserved = false, pins = [] as [number, string][] } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, mode = "", touches = {} as { [number: string]: string[] }, baseRed = [] as string[], requireReserved = false, pins = [] as [number, string][], standing = [] as number[] } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
   const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [], searchScripts: string[] = [];
   if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
+  const decide = vi.fn(async () => standing);
+  vi.stubGlobal("decide", decide);
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
   vi.stubGlobal("retry", async (times: number, act: () => Promise<any>) => {
@@ -130,7 +132,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     if (verb === refuse) return done("", 1);
     return done(verb === "update-branch" ? update : "");
   });
-  return { saved, calls, sets, searchScripts };
+  return { saved, calls, sets, searchScripts, decide };
 }
 
 test("legacy batch without a parseable joins line is never squash merged", async () => {
@@ -363,7 +365,7 @@ test("an opted-in repository sends ready heads, not GitHub runs, to the builder"
   const urgent = { ...nine[1], labels: ["urgent-ci"] };
   const draft = { ...nine[2], draft: true };
   const fork = { ...nine[3], fork: true };
-  const { calls } = world([nine[0], urgent, draft, fork], { mode: "merge" });
+  const { calls } = world([nine[0], urgent, draft, fork], { mode: "merge", standing: [1, 2] });
   await main();
   expect(calls).toEqual([["standing-integration.py", pull.repo,
     JSON.stringify([[[1, "h1"], [2, "h2"]], [[2, "h2"]]])]]);
@@ -374,7 +376,7 @@ test("an isolated head gets a repair, never a GitHub per-PR rerun", async () => 
     { ...red, name: "integration / batch", app: "status", run: null },
     red,
   ] };
-  const { calls, sets } = world([failed, nine[1]], { mode: "merge" });
+  const { calls, sets } = world([failed, nine[1]], { mode: "merge", standing: [1, 2] });
   await main();
   expect(sets[0].id).toBe("pr-app-1");
   expect(calls).toEqual([["standing-integration.py", pull.repo, JSON.stringify([[[2, "h2"]], []])]]);
@@ -400,7 +402,7 @@ test('a cancelled PR in an open batch or standing integration is not rerun alone
   const batch = world([cancelled, joined]);
   await main();
   expect(batch.calls).toEqual([]);
-  const integration = world([cancelled], { mode: "merge", pins: [[9, "abc"]] });
+  const integration = world([{ ...cancelled, base: "parent-branch" }], { mode: "merge", pins: [[9, "abc"]] });
   await main();
   expect(integration.calls.every(call => call[0] !== "gh run rerun")).toBe(true);
 });
@@ -419,7 +421,7 @@ test.each(["", "merge"])("queue clean-up incident: repair conflict, recover stac
   const batch: Pull = { ...pull, repo: lower.repo, number: 2201, branch: "merge-batch/fixture",
     batchHeads: { [pinned.number]: pinned.head }, checks: [], draft: true };
   const tasks: any[] = [];
-  const { calls, sets } = world([lower, above, pinned, batch], { mode, tasks });
+  const { calls, sets } = world([lower, above, pinned, batch], { mode, tasks, standing: [lower.number] });
   await main();
   tasks.push(...sets);
   await main();
@@ -468,4 +470,52 @@ test('an uncertain cancellation replay is reserved once per head before the prov
   expect(calls).toHaveLength(1);
   expect(saved.get("reruns")).toEqual({ "megamen32/App#9@abc": time });
   expect(sets).toEqual([]);
+});
+
+test.each(["merge", "check"])("ready own PRs use only the standing lane (%s), even while it has no reservation", async mode => {
+  const absent = { ...recoveryDraft, draft: false, checks: [] };
+  const cancelled = { ...recoveryDraft, draft: false, number: 10, head: "cancelled-head" };
+  const { calls, sets, saved, decide } = world([absent, cancelled], { mode, standing: [9, 10] });
+  await main();
+  await main();
+  expect(decide).toHaveBeenCalledWith("merge-green.standing", { mode, off: false, pulls: [
+    { number: 9, own: true, base: "main", branch: absent.branch, legacy: false, withdrawn: false, joins: [] },
+    { number: 10, own: true, base: "main", branch: cancelled.branch, legacy: false, withdrawn: false, joins: [] },
+  ] });
+  const admitted = JSON.stringify([[[9, "abc"], [10, "cancelled-head"]], []]);
+  expect(calls).toEqual([
+    ["standing-integration.py", recoveryDraft.repo, admitted],
+    ["standing-integration.py", recoveryDraft.repo, admitted],
+  ]);
+  expect(saved.get("reruns")).toEqual({});
+  expect(sets).toEqual([]);
+});
+
+test.each(["merge", "check"])("a ready PR outside standing lane's base still recovers (%s)", async mode => {
+  const stacked = { ...recoveryDraft, draft: false, base: "parent-branch" };
+  const { calls } = world([stacked], { mode });
+  await main();
+  expect(calls).toEqual([["gh workflow run", stacked.repo, "9", "abc"]]);
+});
+
+test("ready own PRs still recover when the standing lane is disabled", async () => {
+  const cancelled = { ...recoveryDraft, draft: false };
+  const { calls } = world([cancelled], { mode: "off" });
+  await main();
+  expect(calls).toEqual([["gh workflow run", cancelled.repo, "9", "abc"]]);
+});
+
+test.each(["merge", "check"])("other repositories do not replay cancelled ready PRs beside standing CI (%s)", async mode => {
+  const cancelled = { ...pull, checks: [{ ...red, state: "CANCELLED" }] };
+  const { calls } = world([cancelled], { mode, standing: [cancelled.number] });
+  await main();
+  expect(calls).toEqual([["standing-integration.py", cancelled.repo, JSON.stringify([[[9, "abc"]], []])]]);
+});
+
+test("checkRecovery leaves a head covered by the standing admission decision", () => {
+  const ready = { ...recoveryDraft, draft: false };
+  for (const pr of [ready, { ...ready, checks: [] }]) {
+    expect(checkRecovery(pr, [pr], [], [], {}, time, true)).toBe("leave");
+    expect(checkRecovery(pr, [pr], [], [], {}, time, false)).toBe("short");
+  }
 });

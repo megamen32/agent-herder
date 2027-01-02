@@ -55,7 +55,8 @@ type Pin = [number, string];
 type CheckRecovery = "short" | number[] | "leave";
 
 // A reservation is for this exact head, not the PR number or the batch's branch.
-export function checkRecovery(p: Pull, all: Pull[], batch: Pin[], off: string[], reruns: Counts, time: number): CheckRecovery {
+export function checkRecovery(p: Pull, all: Pull[], batch: Pin[], off: string[], reruns: Counts, time: number, standing = false): CheckRecovery {
+  if (standing) return "leave";
   if (p.mergeable === "CONFLICTING" || off.includes(p.repo) || p.fork || p.branch === "integration" || legacyBatch(p)
     || Object.prototype.hasOwnProperty.call(reruns, `${keyOf(p)}@${p.head}`)
     || batch.some(([number, head]) => number === p.number && head === p.head)
@@ -67,7 +68,7 @@ export function checkRecovery(p: Pull, all: Pull[], batch: Pin[], off: string[],
   if (checks.some(c => c.name === recoveryStatus || c.name === "integration / batch" && c.state === "SUCCESS")
     || checks.some(c => c.state !== "CANCELLED" && c.state !== "SUCCESS")
     || checks.some(c => c.state === "SUCCESS") && !checks.some(c => c.state === "CANCELLED")) return "leave";
-  // Wait briefly for a just-pushed head's checks and for first admission into the standing lane.
+  // Wait briefly for a just-pushed head's checks.
   if (p.repo === recoveryRepo)
     return checks.length || time - p.committedMs >= 30 * minute ? "short" : "leave";
   // Other repositories retain their own CI definitions. Never replay a draft as a full workflow.
@@ -344,11 +345,23 @@ export default async function main() {
   });
   const touched: string[] = [];
   const modes = new Map<string, string>();
+  // One snapshot of structural eligibility for both admission and recovery.
+  const standing = new Map<string, Set<number>>();
   const admitted = new Map<string, Pull[]>();
   for (const repo of new Set(pulls.filter(p => !p.fork && owners.includes(p.author)).map(p => p.repo))) {
     await attempt(`${repo} CI mode`, async () => {
       const mode = (await shell(integration, "mode", repo)).trim();
       modes.set(repo, mode);
+      if (mode === "merge" || mode === "check") {
+        const numbers: number[] = await decide("merge-green.standing", {
+          mode, off: off.includes(repo),
+          pulls: pulls.filter(p => p.repo === repo).map(p => ({
+            number: p.number, own: !p.fork && owners.includes(p.author), base: p.base, branch: p.branch,
+            legacy: legacyBatch(p), withdrawn: withdrawn(p), joins: p.joins ?? [],
+          })),
+        });
+        standing.set(repo, new Set(numbers));
+      }
       return mode === "off" || !mode ? "legacy" : mode;
     });
   }
@@ -357,9 +370,7 @@ export default async function main() {
     if (!p.fork && owners.includes(p.author) && mode === undefined) continue;
     if (mode === "check" || mode === "merge") {
       if (legacyBatch(p)) { (waiting["legacy batch left for its owner"] ??= []).push(key); continue; }
-      if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration"
-        || withdrawn(p) || (mode === "merge" && off.includes(p.repo))
-        || pulls.some(other => carries(other, p))) continue;
+      if (!standing.get(p.repo)?.has(p.number)) continue;
       if (!admitted.has(p.repo)) admitted.set(p.repo, []);
       const result = p.checks.find(c => c.name === "integration / batch" && c.app === "status");
       if (result?.state === "FAILURE" || p.mergeable === "CONFLICTING") {
@@ -435,11 +446,15 @@ export default async function main() {
   for (const p of pulls) {
     const key = keyOf(p), mark = `${key}@${p.head}`, mode = modes.get(p.repo);
     if (!p.fork && owners.includes(p.author) && mode === undefined) continue;
-    if (checkRecovery(p, pulls, [], off, reruns, time) === "leave") continue;
+    // A failed host decision is reported by the CI mode attempt. Do not guess
+    // this repository's lane; unrelated repositories still proceed this tick.
+    if ((mode === "merge" || mode === "check") && !standing.has(p.repo)) continue;
+    const eligible = standing.get(p.repo)?.has(p.number);
+    if (checkRecovery(p, pulls, [], off, reruns, time, eligible) === "leave") continue;
     await attempt(`${key} check recovery`, async () => {
       if ((mode === "check" || mode === "merge") && !pinsByRepo.has(p.repo))
         pinsByRepo.set(p.repo, JSON.parse(await shell(batchPins, p.repo)));
-      const plan = checkRecovery(p, pulls, pinsByRepo.get(p.repo) ?? [], off, reruns, time);
+      const plan = checkRecovery(p, pulls, pinsByRepo.get(p.repo) ?? [], off, reruns, time, eligible);
       if (plan === "leave") return "covered by integration";
       if ((await shell(currentHead, p.repo, String(p.number))).trim() !== `open\t${p.head}\t${p.draft}\t${p.repo}`)
         return "PR changed; read its new state on the next tick";
