@@ -180,12 +180,23 @@ impl WorkflowApplication {
                 let reads = FLEET.get().filter(|_| fleet_limit).or_else(|| host.reads.get())
                     .ok_or_else(|| "herder reads are unavailable".to_owned())?;
                 let last = crate::mcp::transport::message_last(&dispatched.request);
-                let result = tokio::time::timeout(
-                    HERDER_READ_TIMEOUT,
-                    reads.call(&host.identity, dispatched.request),
-                )
-                .await
-                .map_err(|_| format!("herder {tool} read exceeded 20 s"))?
+                let result = if super::search_read::owns(&dispatched.request) {
+                    super::search_read::call(
+                        self.search_read_slots.clone(),
+                        reads.clone(),
+                        host.identity.clone(),
+                        dispatched.request,
+                    )
+                    .await
+                    .map_err(|code| format!("herder {tool} was refused: {code}"))?
+                } else {
+                    tokio::time::timeout(
+                        HERDER_READ_TIMEOUT,
+                        reads.call(&host.identity, dispatched.request),
+                    )
+                    .await
+                    .map_err(|_| format!("herder {tool} read exceeded 20 s"))?
+                }
                 .ok_or_else(|| format!("herder {tool} read is not connected"))?;
                 if result.is_error == Some(true) {
                     let code = result

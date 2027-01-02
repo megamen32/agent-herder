@@ -11,6 +11,7 @@ tokio::task_local! {
 pub struct SearchBudget {
     deadline: Instant,
     caller: watch::Receiver<()>,
+    index_reserve: Duration,
 }
 
 impl SearchBudget {
@@ -21,6 +22,7 @@ impl SearchBudget {
             Self {
                 deadline,
                 caller: live,
+                index_reserve: Duration::ZERO,
             },
         )
     }
@@ -61,8 +63,34 @@ impl SearchBudget {
         Self {
             deadline: self.deadline.min(deadline),
             caller: self.caller.clone(),
+            index_reserve: self.index_reserve,
         }
     }
+
+    /// The workflow caller reserves time for the already available index and
+    /// the final access recheck. Ordinary admitted MCP searches keep their
+    /// existing zero reserve.
+    pub(crate) fn with_index_reserve(mut self, reserve: Duration) -> Self {
+        self.index_reserve = reserve;
+        self
+    }
+
+    pub fn optional_stage(&self, maximum: Duration) -> Self {
+        let now = Instant::now();
+        let slice = optional_slice(self.remaining(), maximum, self.index_reserve);
+        self.capped_at(now + slice)
+    }
+
+    pub fn may_start_optional_work(&self) -> bool {
+        !optional_slice(self.remaining(), Duration::MAX, self.index_reserve).is_zero()
+    }
+}
+
+fn optional_slice(remaining: Option<Duration>, maximum: Duration, reserve: Duration) -> Duration {
+    remaining
+        .unwrap_or_default()
+        .saturating_sub(reserve)
+        .min(maximum)
 }
 
 pub fn current() -> Option<SearchBudget> {
@@ -115,5 +143,23 @@ mod tests {
         assert_eq!(slice.deadline, now + Duration::from_secs(30));
         drop(caller);
         assert_eq!(slice.remaining(), None);
+    }
+
+    #[test]
+    fn optional_refresh_cannot_spend_the_index_reserve() {
+        let seconds = Duration::from_secs;
+        for (remaining, cap, reserve, expected) in [
+            (None, 8, 1, 0),
+            (Some(0), 8, 1, 0),
+            (Some(1), 8, 1, 0),
+            (Some(4), 8, 1, 3),
+            (Some(20), 8, 1, 8),
+            (Some(4), 8, 0, 4),
+        ] {
+            assert_eq!(
+                optional_slice(remaining.map(seconds), seconds(cap), seconds(reserve)),
+                seconds(expected)
+            );
+        }
     }
 }

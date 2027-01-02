@@ -37,6 +37,7 @@ mod cancel_create_recovery;
 mod cancel_native_poll;
 mod builtin_git_diff;
 mod builtin_lead_reads;
+mod search_read_deadline;
 mod effort_review_schema;
 mod activity_writes;
 mod retry_keys_lost_ack;

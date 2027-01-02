@@ -1,6 +1,6 @@
 use super::*;
 use herder::application::session_search_budget::{self, SearchBudget};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Parent composition calls this before its other request handlers. `None`
 /// means this facade does not own the request, never an authorization failure.
@@ -110,7 +110,7 @@ pub async fn call(
 /// All metadata reads share one slice, which leaves time for FTS and the
 /// final authorization pass even if a controller stalls.
 fn metadata_budget() -> Option<SearchBudget> {
-    session_search_budget::current().map(|b| b.capped_at(Instant::now() + Duration::from_secs(8)))
+    session_search_budget::current().map(|b| b.optional_stage(Duration::from_secs(8)))
 }
 
 fn expired(budget: Option<&SearchBudget>) -> bool {
@@ -220,7 +220,7 @@ fn native_search_with_metadata(
             let id = params["id"]
                 .as_str()
                 .ok_or_else(|| ReadError("missing native id".into()))?;
-            let budget = caller.as_ref().map(|b| b.capped_at(Instant::now() + REFRESH_TIME));
+            let budget = caller.as_ref().map(|b| b.optional_stage(REFRESH_TIME));
             let (bytes, format) = read(&SessionAddress {
                 instance: policy.instance.clone(),
                 native_session_id: id.into(),
