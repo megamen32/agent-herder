@@ -16,6 +16,8 @@ curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/insta
 
 打开命令打印的本地地址。控制台无需连接智能体即可打开；接入任意一种受支持的智能体运行环境（harness）就能开始工作。
 
+如果最初在没有 harness 的情况下启动控制台，之后可以安装 Codex，停止控制台，并在 `codex` 位于 `PATH` 或设置了 `AGENT_HERDER_CODEX_EXECUTABLE` 后重新运行命令。Herder 会在现有 authority 上创建单独的 Codex 配置，同时保留核心配置和状态。已有的 Codex 配置会继续使用且不作修改；再次启动正在运行的控制台不会重启它。
+
 请仅在个人电脑上使用本地模式，不要将端口暴露到外部网络。
 
 配置通知后，可以在手机或电脑上接收提问和任务完成提醒。

@@ -17,7 +17,8 @@ HEADS = [[n, str(n)*40] for n in range(1, 8)]
 CONTEXT = "herder / local prepush"
 
 class GitHub:
-    def __init__(self, configured=True):
+    def __init__(self, configured=True, date="2999-01-01T00:00:00Z"):
+        self.date = date
         self.configured = configured
         self.requests = []
         self.published = []
@@ -32,6 +33,8 @@ class GitHub:
                 raise queue.CommandError("HTTP 404")
             return {"type":"file", "sha":CONFIG}
         sha = path.split("/")[1]
+        if path == f"commits/{sha}":
+            return {"commit": {"committer": {"date": self.date}}}
         assert path == f"commits/{sha}/status?per_page=100"
         n = int(sha[0])
         row = {1:("success", "PASSED "+CONFIG), 2:("error", "NOT_CHECKED "+CONFIG),
@@ -62,7 +65,22 @@ class PrepushAdmissionTest(unittest.TestCase):
     def test_only_exact_pass_and_explicit_not_checked_join(self):
         gh = GitHub()
         self.assertEqual(self.observe(gh, [HEADS[2]]), [HEADS[:2]])
-        self.assertEqual(sum(p.startswith("commits/") for p in gh.requests), len(HEADS))
+        self.assertEqual(sum(p.endswith("/status?per_page=100") for p in gh.requests), len(HEADS))
+
+    def test_a_head_without_a_receipt_joins_as_not_checked_after_half_an_hour(self):
+        gh = GitHub(date="2000-01-01T00:00:00Z")
+        # 3 is red and 6 answers for another commit: they stay out.
+        self.assertEqual(self.observe(gh), [[HEADS[n - 1] for n in (1, 2, 4, 5, 7)]])
+        self.assertEqual(gh.unchecked, [2, 4, 5, 7])
+
+    def test_the_grace_is_counted_from_the_head_commit(self):
+        row = {"context": CONTEXT, "state": "failure", "description": "FAILED " + CONFIG}
+        sha = "1" * 40
+        none = {"sha": sha, "statuses": []}
+        self.assertIsNone(queue.admission(CONFIG, sha, none, 1799))
+        self.assertEqual(queue.admission(CONFIG, sha, none, 1800), "unchecked")
+        self.assertIsNone(queue.admission(CONFIG, sha, {"sha": sha, "statuses": [row]}, 10**9))
+        self.assertIsNone(queue.admission(CONFIG, sha, {"sha": sha, "statuses": [dict(row, state="pending")]}, 10**9))
 
     def test_unconfigured_repo_keeps_existing_behavior(self):
         gh = GitHub(configured=False)

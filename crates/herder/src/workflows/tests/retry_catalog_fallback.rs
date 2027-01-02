@@ -76,6 +76,13 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
             JobState::Completed,
         ),
         (
+            // The first owner's create was refused before a worker saw the item.
+            "owner_adapter_unavailable",
+            "[{ model: 'fast-agent', retries: 2, backoffMs: 1 }, { model: 'glm' }]",
+            vec!["fast-agent", "glm"],
+            JobState::Completed,
+        ),
+        (
             "unsupported_model",
             "[{ model: 'gpt-6.1-terra' }, {}]",
             vec!["gpt-6.1-terra"],
@@ -116,6 +123,14 @@ async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
                 .map(|s| Some(s.to_owned()))
                 .collect::<Vec<_>>()
         );
+        if code == "owner_adapter_unavailable" {
+            assert_eq!(done.result, Some(json!("done")));
+            let events = child.0.lock().unwrap();
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[0]["op"], "create");
+            assert_eq!(events[0]["model"], "glm");
+            assert_eq!(events[1]["op"], "deliver");
+        }
     }
 }
 
