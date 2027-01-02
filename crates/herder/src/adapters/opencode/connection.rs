@@ -89,6 +89,7 @@ pub struct OpenCodeApiDescription {
     pub has_session_create: bool,
     pub has_event_stream: bool,
     pub has_synthetic_queue: bool,
+    pub has_quiet_jobs: bool,
     /// The prompt route takes `{"prompt":{"text"},"delivery"}` (OpenCode 1.x)
     /// instead of `{"text","delivery","metadata"}`.
     pub nested_prompt: bool,
@@ -128,6 +129,10 @@ fn describe(document: &[u8]) -> Option<OpenCodeApiDescription> {
         has_session_create: route("/api/session", "post").is_some(),
         has_event_stream: route("/api/event", "get").is_some(),
         has_synthetic_queue: route("/api/session/{sessionID}/synthetic", "post").is_some(),
+        has_quiet_jobs: route("/api/experimental/job", "get").is_some()
+            && route("/api/experimental/job/{id}/cancel", "post")
+                .and_then(|op| op["parameters"].as_array())
+                .is_some_and(|params| params.iter().any(|p| p["name"] == "quiet" && p["in"] == "query")),
         nested_prompt,
         openapi_version: wire.openapi,
     })
@@ -229,6 +234,7 @@ impl OpenCodeConnection {
                 has_session_create: false,
                 has_event_stream: false,
                 has_synthetic_queue: false,
+                has_quiet_jobs: false,
                 nested_prompt: false,
             },
         };
@@ -486,6 +492,23 @@ mod description_tests {
     fn a_web_page_is_not_a_description() {
         assert_eq!(describe(b"<!doctype html>"), None);
         assert_eq!(describe(b"{}"), None);
+    }
+
+    #[test]
+    fn quiet_cancel_requires_both_routes_and_the_quiet_query() {
+        for (list, cancel, quiet, expected) in [(true, true, true, true),
+            (false, true, true, false), (true, false, false, false), (true, true, false, false)] {
+            let mut wire = json!({"openapi":"3.1.0", "paths":{}});
+            if list {
+                wire["paths"]["/api/experimental/job"] = json!({"get":{}});
+            }
+            if cancel {
+                let param = if quiet { "quiet" } else { "other" };
+                wire["paths"]["/api/experimental/job/{id}/cancel"] =
+                    json!({"post":{"parameters":[{"name":param,"in":"query"}]}});
+            }
+            assert_eq!(describe(wire.to_string().as_bytes()).unwrap().has_quiet_jobs, expected);
+        }
     }
 
     #[test]

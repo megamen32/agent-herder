@@ -1,0 +1,56 @@
+name: OpenCode stop and archive boundary
+
+on:
+  pull_request:
+    paths:
+      - 'crates/herder/src/adapters/opencode/**'
+      - 'crates/herder/src/application/scoped_stop/archive.rs'
+      - 'crates/herder/src/application/scoped_stop/mcp_stop.rs'
+      - 'crates/herder/src/application/scoped_stop/mcp_stop/native_session.rs'
+      - 'crates/herder/src/application/scoped_stop/types.rs'
+      - 'crates/herder/src/bin/herder_native_stdio/owner_native_opencode/**'
+      - 'tests/native/opencode_stop_archive_check.py'
+      - '.github/workflows/opencode-stop-archive.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opencode-stop-archive-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  boundary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the pinned OpenCode and namespace tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2
+          if ! unshare --user --map-root-user --net -- true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          npm install --prefix "$RUNNER_TEMP/herder-opencode" --ignore-scripts --no-save --no-audit --no-fund @opencode/cli-linux-x64@2.6.7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/herder-http -> ../../target
+      - name: Build Herder HTTP
+        run: cargo build --locked --manifest-path crates/herder-http/Cargo.toml --bin herder-http
+      - name: Check four session boundaries with a fake model
+        run: |
+          opencode="$RUNNER_TEMP/herder-opencode/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          schema="$PWD/crates/herder/src/store"
+          /usr/bin/python3 -uB tests/native/launch.py --ro-bind "$schema" -- \
+            /usr/bin/python3 -uB "$PWD/tests/native/opencode_stop_archive_check.py" \
+            --opencode "$opencode" --http "$CARGO_TARGET_DIR/debug/herder-http" --schema-dir "$schema"

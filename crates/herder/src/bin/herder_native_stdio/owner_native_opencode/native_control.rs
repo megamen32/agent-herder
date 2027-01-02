@@ -246,6 +246,14 @@ impl BoundedFreshRootCreate for NativeControl {
 }
 
 impl BoundedNativeInterrupt for NativeControl {
+    fn supports_session_stop(&self) -> bool {
+        self.control.supports_session_stop()
+    }
+
+    fn stop_native_session(&self, target: &SessionAddress) -> herder::application::scoped_stop::NativeSessionStop {
+        self.control.stop_native_session(target)
+    }
+
     // The library impl runs on its own thread: this is called while the MCP
     // dispatch already drives a runtime, where a nested block_on panics.
     fn interrupt_exact(&self, target: &SessionAddress, native_turn_id: &str) -> InterruptAttempt {

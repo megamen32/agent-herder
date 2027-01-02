@@ -114,11 +114,39 @@ pub trait BoundedNativeHandoff {
 /// An exact, bounded interrupt for the known native turn. Failure, including a
 /// timeout or lost reply, is UNKNOWN and never confirms cancellation.
 pub trait BoundedNativeInterrupt {
+    /// An explicitly advertised session-wide stop, independent of any previous
+    /// delivery receipt. Never use it to interrupt a specific automated input.
+    fn supports_session_stop(&self) -> bool {
+        false
+    }
+
+    fn stop_native_session(&self, _target: &crate::domain::address::SessionAddress) -> NativeSessionStop {
+        NativeSessionStop {
+            background_commands: BackgroundCommands::Unconfirmed,
+            native_interrupt: "required_or_reconcile",
+        }
+    }
+
     fn interrupt_exact(
         &self,
         target: &crate::domain::address::SessionAddress,
         native_turn_id: &str,
     ) -> InterruptAttempt;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundCommands {
+    NoneRunning,
+    StillRunning,
+    Unconfirmed,
+    Unsupported,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct NativeSessionStop {
+    pub background_commands: BackgroundCommands,
+    pub native_interrupt: &'static str,
 }
 
 #[derive(Debug, PartialEq, Eq)]
