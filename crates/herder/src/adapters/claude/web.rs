@@ -15,7 +15,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, time::Duration};
 
 const API: &str = "https://api.anthropic.com/v1/sessions/";
 pub(super) const ERROR: Fault = Fault { code: -32000, message: "Claude Web unavailable or result unknown", data: None };
@@ -136,7 +136,10 @@ impl Web {
     async fn pages(&self, path: &str, parent: Option<&str>) -> Result<Vec<Value>, Fault> {
         let mut rows = vec![];
         let mut after = None;
-        for _ in 0..20 {
+        let mut seen = BTreeSet::new();
+        // Only the account catalog is unbounded; histories and scoped calls keep their existing budgets.
+        let pages = if path.is_empty() && parent.is_none() { usize::MAX } else { 20 };
+        for _ in 0..pages {
             let mut query = vec![("limit", "100")];
             if let Some(p) = parent {
                 query.push(("parent_session_id", p));
@@ -149,7 +152,8 @@ impl Web {
             if page["has_more"] != true {
                 return Ok(rows);
             }
-            after = Some(page["last_id"].as_str().ok_or(ERROR)?.to_owned());
+            after = super::channels::next_cursor(&mut seen, &page["last_id"])?;
+            if after.is_none() { return Err(ERROR); }
         }
         Err(ERROR)
     }

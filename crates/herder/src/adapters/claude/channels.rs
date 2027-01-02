@@ -174,15 +174,31 @@ pub(super) fn catalog_rows(channels: Vec<Value>, own: &[Value], now: &str) -> Ve
     merged
 }
 
-fn due(attempted: Option<Instant>, now: Instant) -> bool {
-    attempted.is_none_or(|at| now.duration_since(at) >= FRESH)
+/// End on a missing cursor; a cursor the server already returned is not another page.
+pub(super) fn next_cursor(seen: &mut BTreeSet<String>, cursor: &Value) -> Result<Option<String>, Fault> {
+    let next = cursor.as_str().filter(|next| !next.is_empty()).map(str::to_owned);
+    if next.as_ref().is_some_and(|next| !seen.insert(next.clone())) { return Err(ERROR); }
+    Ok(next)
+}
+
+fn due(looking: bool, attempted: Option<Instant>, now: Instant) -> bool {
+    !looking && attempted.is_none_or(|at| now.duration_since(at) >= FRESH)
 }
 
 #[derive(Default)]
 struct Catalog {
     rows: Vec<Value>,
     attempted: Option<Instant>,
+    looking: bool,
 }
+
+struct Look(Arc<Mutex<Catalog>>);
+impl Drop for Look {
+    fn drop(&mut self) {
+        locked(&self.0).looking = false;
+    }
+}
+
 static CATALOGS: LazyLock<Mutex<HashMap<(String, PathBuf), Arc<Mutex<Catalog>>>>> = LazyLock::new(Mutex::default);
 
 fn locked<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -222,73 +238,86 @@ impl Web {
     }
 
     /// Pages of messages in the order they are served, until `enough` rows are there.
-    async fn talk(&self, path: &str, enough: usize, pages: usize) -> Result<Vec<Value>, Fault> {
-        let (mut rows, mut cursor) = (vec![], None::<String>);
-        for _ in 0..pages {
+    /// A failed extension of the catalog scan must not hide the pages the old budget already covered.
+    async fn talk(&self, path: &str, enough: usize, pages: Option<usize>) -> Result<Vec<Value>, Fault> {
+        let (mut rows, mut cursor, mut seen) = (vec![], None::<String>, BTreeSet::new());
+        for index in 0..pages.unwrap_or(usize::MAX) {
             let mut query = vec![("limit", "100")];
             if let Some(cursor) = cursor.as_deref() {
                 query.push(("cursor", cursor));
             }
-            let mut page = self.fetch(path, &query, false).await?;
+            let mut page = match self.fetch(path, &query, false).await {
+                Err(_) if pages.is_none() && index >= PAGES => {
+                    eprintln!("Claude Web: extended Duet timeline unavailable; the catalog kept the pages already read");
+                    break;
+                }
+                reply => reply?,
+            };
             rows.append(page["data"].as_array_mut().ok_or(ERROR)?);
-            cursor = page["next_cursor"].as_str().filter(|next| !next.is_empty()).map(str::to_owned);
-            if rows.len() >= enough || cursor.is_none() {
-                break;
-            }
+            if rows.len() >= enough { break; }
+            cursor = next_cursor(&mut seen, &page["next_cursor"])?;
+            if cursor.is_none() { break; }
         }
         Ok(rows)
     }
 
     pub(super) async fn joined(&self) -> Result<Vec<Value>, Fault> {
-        let (mut rows, mut cursor) = (vec![], None::<String>);
-        for _ in 0..PAGES {
+        self.joined_pages(Some(PAGES)).await
+    }
+
+    async fn joined_pages(&self, pages: Option<usize>) -> Result<Vec<Value>, Fault> {
+        let (mut rows, mut cursor, mut seen) = (vec![], None::<String>, BTreeSet::new());
+        for _ in 0..pages.unwrap_or(usize::MAX) {
             let mut query = vec![("scope", "joined"), ("limit", "50")];
             if let Some(cursor) = cursor.as_deref() {
                 query.push(("cursor", cursor));
             }
             let mut page = self.fetch(CHANNELS, &query, false).await?;
             rows.append(page["data"].as_array_mut().ok_or(ERROR)?);
-            cursor = page["next_cursor"].as_str().filter(|next| !next.is_empty()).map(str::to_owned);
-            if cursor.is_none() {
-                break;
-            }
+            cursor = next_cursor(&mut seen, &page["next_cursor"])?;
+            if cursor.is_none() { break; }
         }
         Ok(rows)
     }
 
     /// Threads of a project: the first page has the head of every section.
     pub(super) async fn threads(&self, id: &str) -> Result<Vec<Value>, Fault> {
+        self.thread_pages(id, Some(PAGES)).await
+    }
+
+    async fn thread_pages(&self, id: &str, pages: Option<usize>) -> Result<Vec<Value>, Fault> {
         let path = format!("{CHANNELS}/{id}/threads");
         let mut first = self.fetch(&path, &[("limit", "100")], false).await?;
         let mut rows = vec![];
         for section in first["sections"].as_array_mut().ok_or(ERROR)? {
             let status = section["status"].as_str().unwrap_or_default().to_owned();
             rows.append(section["data"].as_array_mut().unwrap_or(&mut vec![]));
-            let mut cursor = section["next_cursor"].as_str().map(str::to_owned);
-            for _ in 0..PAGES {
-                let Some(next) = cursor.take().filter(|next| !next.is_empty()) else { break };
+            let mut seen = BTreeSet::new();
+            let mut cursor = next_cursor(&mut seen, &section["next_cursor"])?;
+            for _ in 0..pages.unwrap_or(usize::MAX) {
+                let Some(next) = cursor.take() else { break };
                 let query = [("limit", "100"), ("status", status.as_str()), ("cursor", next.as_str())];
                 let mut page = self.fetch(&path, &query, false).await?;
-                for section in page["sections"].as_array_mut().into_iter().flatten() {
-                    cursor = section["next_cursor"].as_str().map(str::to_owned);
-                    rows.append(section["data"].as_array_mut().unwrap_or(&mut vec![]));
-                }
+                let section = page["sections"].as_array_mut().ok_or(ERROR)?.iter_mut()
+                    .find(|section| section["status"].as_str() == Some(status.as_str())).ok_or(ERROR)?;
+                rows.append(section["data"].as_array_mut().ok_or(ERROR)?);
+                cursor = next_cursor(&mut seen, &section["next_cursor"])?;
             }
         }
         Ok(rows)
     }
 
     /// One channel with its threads, and the channels it talks about.
-    async fn explore(&self, channel: Value) -> (Vec<Value>, String) {
+    async fn explore(&self, channel: Value, pages: Option<usize>) -> (Vec<Value>, String) {
         let id = channel["id"].as_str().unwrap_or_default().to_owned();
         // Duet has no separate thread list: only its timeline supplies thread roots.
-        // Use the same bounded cursor walk as the rest of the channel catalog.
-        let pages = if duet(&channel) { PAGES } else { 1 };
-        let talk = self.talk(&format!("{CHANNELS}/{id}/timeline"), usize::MAX, pages).await.unwrap_or_default();
+        // A catalog of Duet threads must reach the end of the timeline. A project has its own thread list.
+        let timeline_pages = if duet(&channel) { pages } else { Some(1) };
+        let talk = self.talk(&format!("{CHANNELS}/{id}/timeline"), usize::MAX, timeline_pages).await.unwrap_or_default();
         let threads = if duet(&channel) {
             talk.iter().filter(|row| row["has_thread"] == true).cloned().collect()
         } else {
-            self.threads(&id).await.unwrap_or_default()
+            self.thread_pages(&id, pages).await.unwrap_or_default()
         };
         // The first events of a room's session introduce the rooms around it.
         let events = match session_id(&channel["channel_session_id"]) {
@@ -306,7 +335,7 @@ impl Web {
     /// Everything this account can open: its list, then what that leads to.
     async fn discover(&self, mut seeds: BTreeSet<String>) -> Result<Vec<Value>, Fault> {
         let file = self.rooms.as_deref();
-        let listed = self.joined().await?;
+        let listed = self.joined_pages(None).await?;
         let mut known: BTreeSet<_> = listed.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
         seeds.extend(recall(file));
         let unlisted: Vec<_> = seeds.into_iter().filter(|id| known.insert(id.clone())).collect();
@@ -321,7 +350,7 @@ impl Web {
         let mut rows = vec![];
         while !next.is_empty() {
             let live = next.into_iter().filter(|channel| channel["archived_at"].is_null());
-            let explored: Vec<_> = stream::iter(live).map(|c| self.explore(c)).buffer_unordered(4).collect().await;
+            let explored: Vec<_> = stream::iter(live).map(|c| self.explore(c, None)).buffer_unordered(4).collect().await;
             let mut names = BTreeSet::new();
             for (found, text) in explored {
                 rows.extend(found);
@@ -342,16 +371,19 @@ impl Web {
         let now = Instant::now();
         let (renew, empty) = {
             let mut catalog = locked(&entry);
-            let renew = due(catalog.attempted, now);
+            let renew = due(catalog.looking, catalog.attempted, now);
             if renew {
                 catalog.attempted = Some(now);
+                catalog.looking = true;
             }
             (renew, catalog.rows.is_empty())
         };
         if renew {
             let (web, entry) = (self.clone(), entry.clone());
             let seeds = session_room_seeds(own);
+            let look = Look(entry.clone());
             let task = tokio::spawn(async move {
+                let _look = look;
                 // A failed look keeps what the last good one saw.
                 if let Ok(rows) = web.discover(seeds).await {
                     locked(&entry).rows = rows;
@@ -377,7 +409,7 @@ impl Web {
             }
             ("getSession", Address::Thread { message, .. }) => {
                 let channel = self.channel(id).await?;
-                let talk = self.talk(&path, 1, 1).await?;
+                let talk = self.talk(&path, 1, Some(1)).await?;
                 let first = talk.iter().find(|row| row["id"] == message.as_str()).ok_or(ERROR)?;
                 // Asked for by its message, it answers by its message.
                 let mut row = thread_row(&channel, first).ok_or(ERROR)?;
@@ -386,16 +418,16 @@ impl Web {
             }
             ("getParent", Address::Thread { .. }) => channel_row(&self.channel(id).await?, false).ok_or(ERROR),
             ("listChildren", Address::Channel(_)) => {
-                let (rows, _) = self.explore(self.channel(id).await?).await;
+                let (rows, _) = self.explore(self.channel(id).await?, Some(PAGES)).await;
                 Ok(Value::Array(rows.into_iter().skip(1).collect()))
             }
             ("getSessionMessages", _) => {
-                Ok(Value::Array(messages(self.talk(&path, enough, PAGES).await?, limit)))
+                Ok(Value::Array(messages(self.talk(&path, enough, Some(PAGES)).await?, limit)))
             }
-            ("getTranscript", _) => Ok(transcript(&messages(self.talk(&path, enough, PAGES).await?, usize::MAX))),
+            ("getTranscript", _) => Ok(transcript(&messages(self.talk(&path, enough, Some(PAGES)).await?, usize::MAX))),
             ("getRawTranscript", _) => {
                 let id = call.params.id.as_deref().unwrap_or_default();
-                Ok(web_raw(id, &messages(self.talk(&path, enough, PAGES).await?, usize::MAX)))
+                Ok(web_raw(id, &messages(self.talk(&path, enough, Some(PAGES)).await?, usize::MAX)))
             }
             _ => Ok(Value::Null),
         }

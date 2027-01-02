@@ -75,9 +75,11 @@ itself; `session_register` is only a fallback.
   runner's `$HOME/claude-channels.json`. A room without a discoverable link
   still takes one `session_register` with its `chan_…`. A project thread also
   listed as a standalone session appears once, under its channel.
-- The list is served from memory and renewed behind the answer, at most every
-  90 seconds, so something new shows up in the next `session_list`. One failing
-  account does not affect the others.
+- The channel list is served from memory and renewed behind the answer, at most
+  every 90 seconds, with at most one renewal per account in flight. The account
+  catalog walks native chats, joined channels, project thread sections and Duet
+  timelines through their last page. Individual transcripts keep their separate
+  page budget. One failing account does not affect the others.
 
 ## Export by link
 

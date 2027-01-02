@@ -76,12 +76,25 @@ fn a_long_title_is_cut_on_a_letter() {
     assert_eq!(head(" \n"), "Untitled thread");
 }
 
-#[tokio::test]
-async fn a_catalog_is_renewed_when_it_ages() {
+#[test]
+fn a_catalog_is_renewed_when_it_ages_but_never_while_it_is_running() {
     let now = Instant::now();
-    assert!(due(None, now));
-    assert!(!due(Some(now), now + FRESH / 2));
-    assert!(due(Some(now), now + FRESH));
+    assert!(due(false, None, now));
+    assert!(!due(false, Some(now), now + FRESH / 2));
+    assert!(due(false, Some(now), now + FRESH));
+    assert!(!due(true, Some(now), now + FRESH * 2));
+}
+
+#[test]
+fn catalog_pagination_detects_the_end_and_repeated_cursors() {
+    let mut seen = BTreeSet::new();
+    for cursor in ["first", "second"] {
+        assert_eq!(next_cursor(&mut seen, &json!(cursor)).unwrap().as_deref(), Some(cursor));
+    }
+    assert!(next_cursor(&mut seen, &json!("first")).is_err());
+    for end in [Value::Null, json!("")] {
+        assert_eq!(next_cursor(&mut seen, &end).unwrap(), None);
+    }
 }
 
 #[test]
@@ -154,9 +167,15 @@ fn reply(path: &str) -> Option<Value> {
         _ if of(FAR, "/timeline?limit=100&cursor=4") => json!({"data":[
             {"id":note(FAR, "Four"),"created_at":"4","body":"recent"}],"next_cursor":"3"}),
         _ if of(FAR, "/timeline?limit=100&cursor=3") => json!({"data":[
-            {"id":note(FAR, "Three"),"created_at":"3","body":"older"}],"next_cursor":"2"}),
-        _ if of(FAR, "/timeline?limit=100&cursor=2") => json!({"data":[
-            {"id":note(FAR, "Two"),"created_at":"2","body":"far reply","has_thread":true}]}),
+            {"id":note(FAR, "Three"),"created_at":"3","body":"older"}],"next_cursor":"page-4"}),
+        _ if rest.starts_with(&format!("/{FAR}/timeline?limit=100&cursor=page-")) => {
+            let page: usize = rest.rsplit_once("page-")?.1.parse().ok()?;
+            if page < 22 {
+                json!({"data":[],"next_cursor":format!("page-{}", page + 1)})
+            } else {
+                json!({"data":[{"id":note(FAR, "Two"),"created_at":"2","body":"far reply","has_thread":true}]})
+            }
+        }
         _ if of(OWN_ROOM, "/timeline?limit=100") => json!({"data":[
             {"id":note(OWN_ROOM, "One"),"created_at":"1","body":"own room reply","has_thread":true}]}),
         _ if of(THREAD_ROOM, "/timeline?limit=100") => json!({"data":[
@@ -171,7 +190,12 @@ fn reply(path: &str) -> Option<Value> {
         _ if path == "/v1/sessions/session_01R/events?limit=100" => json!({"data":[{"rooms":FAR}]}),
         _ if path == "/v1/sessions/session_01R" => json!({"id":"session_01R"}),
         _ if path.starts_with("/v1/sessions/session_01") => json!({"data":[]}),
-        _ if path == "/v1/sessions/?limit=100" => json!({"data":[
+        _ if path == "/v1/sessions/?limit=100" => json!({"data":[], "has_more":true, "last_id":"page-2"}),
+        _ if path.starts_with("/v1/sessions/?limit=100&after_id=page-") && !path.ends_with("=page-21") => {
+            let page: usize = path.rsplit_once("page-")?.1.parse().ok()?;
+            json!({"data":[], "has_more":true, "last_id":format!("page-{}", page + 1)})
+        }
+        _ if path == "/v1/sessions/?limit=100&after_id=page-21" => json!({"data":[
             {"id":"session_01Own","title":format!("Open {OWN_ROOM}"),"created_at":"2026-12-12T07:00:00Z"},
             {"id":"session_01A","title":"also listed as a standalone chat","configured_model":"sonnet"}
         ],"has_more":false}),
@@ -261,7 +285,8 @@ async fn everything_an_account_holds_is_listed_and_read() {
         rows.as_array().unwrap().iter().map(|row| row["text"].as_str().unwrap().to_owned()).collect()
     };
     assert_eq!(texts(ask("getSessionMessages", json!({"id":ROOM,"limit":10})).await.unwrap()), ["ask", "reply"]);
-    assert_eq!(texts(ask("getSessionMessages", json!({"id":FAR,"limit":10})).await.unwrap()), ["far reply", "older", "recent", "newer"]);
+    // The catalog found the thread on page 22; the ordinary transcript keeps its shorter page budget.
+    assert_eq!(texts(ask("getSessionMessages", json!({"id":FAR,"limit":10})).await.unwrap()), ["older", "recent", "newer"]);
     // The tail of a session is read without walking through all of it.
     let tail = ask("getSessionMessages", json!({"id":"session_01Long","limit":2})).await.unwrap();
     let times: Vec<_> = tail.as_array().unwrap().iter().map(|row| row["timestamp"].clone()).collect();
