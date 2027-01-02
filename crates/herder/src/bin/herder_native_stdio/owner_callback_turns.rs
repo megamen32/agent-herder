@@ -7,6 +7,7 @@ use herder::{
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone)]
 pub(super) struct ObservedTurn {
     pub turn_id: String,
     pub enrolled_turn: String,

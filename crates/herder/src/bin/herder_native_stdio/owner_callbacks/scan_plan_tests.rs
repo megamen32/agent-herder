@@ -151,3 +151,52 @@ fn observation_io_does_not_hold_the_selection_mutex() {
         assert!(unlocked,"observation held selection state");
     });
 }
+
+#[test]
+fn legacy_terminal_admission_outlives_the_watch_without_a_native_read() {
+    let at = 8 * 3_600_000;
+    let candidate = || {
+        let mut row = row("terminal", "root", false);
+        row.child.completion = None;
+        row.key.completion = None;
+        row.sent = Some(0);
+        row.backoff = Some((read_backoff::SETTLED_FAILURES, at - 60_000));
+        row
+    };
+    let key = candidate().key;
+    let mut state = ScanState::default();
+    let retry = LegacyAdmission {
+        turns: Arc::new(vec![ObservedTurn {
+            turn_id: "terminal-turn".into(),
+            enrolled_turn: "terminal-turn".into(),
+            status: "completed".into(),
+            title: None,
+            last_assistant: None,
+            cause: None,
+            failure: None,
+        }]),
+        instance: instance(0),
+        child: herder::domain::address::SessionRef("terminal".into()),
+        native_id: "terminal".into(),
+        observed_at: at - 60_000,
+        open: false,
+        sent: Some(0),
+        retry_at: at,
+    };
+    let outcome = |legacy_admission| WorkResult { legacy_admission, ..Default::default() };
+    record_result(&mut state, &key, false, None, outcome(Some(retry)));
+    plan_observed(vec![], &mut state, ScanKind::Full, at - 1);
+    assert!(state.legacy_admissions.contains_key(&key), "an unavailable inventory is not a removal");
+
+    let group = || vec![callback_group(0, vec![candidate()])];
+    let plan = plan_observed(group(), &mut state, ScanKind::InputPolling, at - 1);
+    assert!(plan.work.is_empty(), "a busy store must not be retried in a hot loop");
+
+    let plan = plan_observed(group(), &mut state, ScanKind::InputPolling, at);
+    assert_eq!(plan.work.len(), 1);
+    assert_eq!(plan.scheduled_reads(), 0);
+    assert_eq!(plan.work[0].legacy_admission.as_ref().unwrap().turns[0].turn_id, "terminal-turn");
+    assert!(state.legacy_admissions.contains_key(&key));
+    record_result(&mut state, &key, false, None, outcome(None));
+    assert!(!state.legacy_admissions.contains_key(&key));
+}

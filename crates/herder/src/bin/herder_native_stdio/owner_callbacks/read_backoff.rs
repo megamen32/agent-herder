@@ -143,11 +143,11 @@ pub(super) fn legacy_chat_due(entry: Option<(u32, u64)>, now: u64, sent: Option<
 
 /// A quiet poll can look open without yielding a turn. Only a terminal
 /// observation can settle discovery, after its callback work is resolved.
-pub(super) fn legacy_chat_read(open: bool, terminal_resolved: Option<bool>) -> Read {
-    match terminal_resolved {
-        None | Some(false) => Read::Failed,
-        Some(true) if !open => Read::Settled,
-        Some(true) => Read::Active,
+pub(super) fn legacy_chat_read(open: bool, terminal_resolved: bool) -> Read {
+    match (open, terminal_resolved) {
+        (_, false) => Read::Failed,
+        (false, true) => Read::Settled,
+        (true, true) => Read::Active,
     }
 }
 
@@ -161,13 +161,11 @@ fn after_legacy_read(
 
 #[test]
 fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send() {
-    assert_eq!(legacy_chat_read(true, Some(false)), Read::Failed);
-    assert_eq!(legacy_chat_read(false, Some(false)), Read::Failed);
-    assert_eq!(legacy_chat_read(true, Some(true)), Read::Active);
+    assert_eq!(legacy_chat_read(true, true), Read::Active);
     // The AHAP callback projection reports an empty successful read as open.
-    assert_eq!(legacy_chat_read(true, None), Read::Failed);
-    assert_eq!(legacy_chat_read(false, None), Read::Failed);
-    let settled = after_legacy_read(None, legacy_chat_read(false, Some(true)), 100, Some(99));
+    assert_eq!(legacy_chat_read(true, false), Read::Failed);
+    assert_eq!(legacy_chat_read(false, false), Read::Failed);
+    let settled = after_legacy_read(None, legacy_chat_read(false, true), 100, Some(99));
     assert!(!legacy_chat_due(settled, 180_000, Some(99)));
     assert!(legacy_chat_due(settled, 180_000, Some(101)));
     assert!(!legacy_chat_due(None, 8 * 3_600_000, Some(0)));
@@ -175,7 +173,7 @@ fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send()
     let mut now = 0;
     for attempts in 1..=SETTLED_FAILURES {
         assert!(legacy_chat_due(entry, now, None));
-        entry = after_legacy_read(entry, legacy_chat_read(true, None), now, None);
+        entry = after_legacy_read(entry, legacy_chat_read(true, false), now, None);
         assert_eq!(entry, Some((attempts, now)));
         assert!(!legacy_chat_due(entry, now + gap_ms(attempts) - 1, None));
         now += gap_ms(attempts);
