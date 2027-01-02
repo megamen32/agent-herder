@@ -158,6 +158,7 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
         });
         job.missing.extend(node.missing.iter().cloned());
         let mut branch = BTreeMap::new();
+        let mut branch_share = (!node.models.is_empty()).then_some(0.);
         for (model, sum) in &node.models {
             let dollars = sum
                 .usd
@@ -177,7 +178,9 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
             }
             job.calls += a.calls;
             job.api_usd += a.api_usd;
-            if let Some(rate) = rates[rate_key(prices, model)].as_f64() {
+            let rate = rates[rate_key(prices, model)].as_f64();
+            branch_share = branch_share.zip(rate.zip(dollars)).map(|(sum, (rate, usd))| sum + rate * usd);
+            if let Some(rate) = rate {
                 *job.week_percent
                     .entry(model_plan(model).to_owned())
                     .or_default() += rate * a.api_usd;
@@ -185,7 +188,7 @@ fn summarize(nodes: &Nodes, prices: &Value, rates: &Value) -> Vec<Job> {
             merge(job.models.entry(model.clone()).or_default(), &a);
             branch.insert(model, a);
         }
-        job.branches.push(json!({"session":id,"parent":node.parent.as_ref().filter(|p|nodes.contains_key(*p)),"models":branch,"missing":node.missing}));
+        job.branches.push(json!({"session":id,"parent":node.parent.as_ref().filter(|p|nodes.contains_key(*p)),"models":branch,"missing":node.missing,"percentOfWeek":branch_share}));
     }
     let mut result: Vec<_> = jobs
         .into_values()

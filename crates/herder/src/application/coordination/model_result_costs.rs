@@ -91,7 +91,7 @@ fn recorded_glm_calls_are_never_charged_at_deepseek_in_the_model_table() {
     let costs = Costs::from(&report);
     assert_eq!(costs.price(session, &asked, &asked), None);
     costs.attribute_legacy_ask(&mut asks[0]);
-    let sizes = [Sized {
+    let sizes = [Sized { kind: Default::default(),
         topic: "agent-herder".into(),
         item: "example".into(),
         size: Size::S,

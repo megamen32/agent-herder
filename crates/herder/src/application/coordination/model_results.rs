@@ -2,7 +2,7 @@
 //! under «Сколько стоили дела». Pure: the reader in `model_results_read`
 //! brings the saved runs, the item sizes and the prices of the chats.
 
-use super::channel::Size;
+use super::{channel::Size, model_figures::Kind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,6 +81,7 @@ pub struct Dispatch {
 /// A size an item got at a moment, from the item events of its topic.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sized {
+    pub(super) kind: Kind,
     pub topic: String,
     pub item: String,
     pub at_ms: u64,
@@ -103,6 +104,8 @@ pub enum Outcome {
 /// One try of one model on one item at one size.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
+    #[serde(default)]
+    pub(super) kind: Kind,
     pub model: String,
     pub size: Size,
     pub outcome: Outcome,
@@ -110,6 +113,9 @@ pub struct Row {
     pub sessions: Vec<String>,
     pub started_ms: u64,
     pub has_all_sessions: bool,
+    /// Export only actual models whose effort survived the native observation.
+    #[serde(skip)]
+    pub(super) known_effort: bool,
 }
 
 const CUT_WORDS: [&str; 12] = [
@@ -174,8 +180,8 @@ fn ends_try(last: &Dispatch, next: &Dispatch) -> bool {
     last.said == Said::Cut || (last.run != next.run && last.end != End::Unknown)
 }
 
-fn size_at(sizes: &[&Sized], at: u64) -> Option<Size> {
-    sizes.iter().rev().find(|s| s.at_ms <= at).or(sizes.first()).map(|s| s.size)
+fn size_at<'a>(sizes: &[&'a Sized], at: u64) -> Option<&'a Sized> {
+    sizes.iter().rev().find(|s| s.at_ms <= at).or(sizes.first()).copied()
 }
 
 /// Events and runs to rows: the asks of an item in order, cut into tries
@@ -200,7 +206,8 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
         list.sort_by(|a, b| (a.at_ms, &a.run).cmp(&(b.at_ms, &b.run)));
         let mut tries: Vec<(Size, Vec<&Dispatch>)> = Vec::new();
         for d in list {
-            let Some(size) = size_at(sizes, d.at_ms) else { continue };
+            let Some(sized) = size_at(sizes, d.at_ms) else { continue };
+            let size = sized.size;
             match tries.last_mut() {
                 Some((s, asks)) if *s == size && answering_model(asks[0]) == answering_model(d) && !ends_try(asks.last().unwrap(), d) => asks.push(d),
                 _ => tries.push((size, vec![d])),
@@ -230,6 +237,7 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
             };
             let sessions: BTreeSet<_> = asks.iter().filter_map(|d| d.session.clone()).collect();
             rows.push(Row {
+                kind: size_at(sizes, asks[0].at_ms).map_or(Kind::default(), |s| s.kind),
                 model: answering_model(asks[0]).to_owned(),
                 size,
                 outcome,
@@ -237,6 +245,8 @@ pub fn attempts(asks: &[Dispatch], sizes: &[Sized]) -> Vec<Row> {
                 sessions: sessions.into_iter().collect(),
                 started_ms: asks[0].at_ms,
                 has_all_sessions: asks.iter().all(|ask| ask.session.is_some()),
+                known_effort: asks.iter().all(|ask| ask.actual_model.as_deref()
+                    .is_none_or(super::model_figures::known_effort)),
             });
         }
     }

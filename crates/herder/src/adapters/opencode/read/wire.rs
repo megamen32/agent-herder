@@ -33,6 +33,7 @@ pub(super) struct SessionModelWire {
     #[serde(rename = "providerID")]
     pub(super) provider: String,
     pub(super) id: String,
+    pub(super) variant: Option<String>,
 }
 
 impl SessionModelWire {
@@ -41,7 +42,14 @@ impl SessionModelWire {
         if !valid(&self.provider) || self.provider.contains('/') || !valid(&self.id) {
             return None;
         }
-        Some(format!("{}/{}", self.provider, self.id))
+        // Only the native observation can confirm the effort variant. Unknown
+        // labels stay out of the qualified model identity.
+        let variant = self.variant.as_deref().filter(|value| matches!(*value,
+            "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"));
+        Some(match variant {
+            Some(value) if !self.id.contains('#') => format!("{}/{}#{value}", self.provider, self.id),
+            _ => format!("{}/{}", self.provider, self.id),
+        })
     }
 }
 

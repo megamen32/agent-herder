@@ -6,6 +6,7 @@
 
 use crate::application::coordination::{
     channel::{Size, Task},
+    model_figures::{self, Kind},
     worker_models::{self, Ladder, WorkerModels, pick},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,18 +34,33 @@ impl Count {
     fn fails(self) -> bool { self.weight() > 0. && self.share() <= FAILS }
 }
 
-fn count(models: &WorkerModels, name: &str, size: Size) -> Count {
+/// Native history can spell the default effort explicitly; keep both keys
+/// without changing the model identities used by exports or start requests.
+fn default_effort_alias(id: &str) -> Option<String> {
+    let bare = id.strip_suffix("#default").unwrap_or(id);
+    if bare.contains('#') || model_figures::known_effort(bare) {
+        return None;
+    }
+    Some(if bare == id { format!("{bare}#default") } else { bare.to_owned() })
+}
+
+fn count(models: &WorkerModels, name: &str, size: Size, kind: Kind) -> Count {
     let Some(model) = models.places.get(name).and_then(|place| place.model.as_deref()) else { return Count::default() };
-    let ids = pick::every(models, model);
+    let ids: BTreeSet<_> = pick::every(models, model).into_iter()
+        .flat_map(|id| default_effort_alias(&id).into_iter().chain([id])).collect();
     let known = models.ladder.as_ref().and_then(|ladder| ladder.known.get(name));
-    ids.iter().flat_map(|id| [Size::S, Size::M, Size::L].map(|at| (at, models.tried.get(&(id.clone(), at)))))
-        .chain(known.into_iter().flatten().map(|(at, found)| (*at, Some(found))))
-        .filter_map(|(at, found)| Some((at, found?)))
-        .fold(Count::default(), |sum, (at, (solved, failed))| Count {
+    let logical = pick::unqualified(models, model);
+    [Size::S, Size::M, Size::L].into_iter().fold(Count::default(), |mut sum, at| {
+        let own: Vec<_> = ids.iter().filter_map(|id| models.tried.get(&(id.clone(), at)).copied())
+            .chain(known.and_then(|rows| rows.get(&at).copied())).collect();
+        let fallback = own.is_empty().then(|| model_figures::counts(&logical, at, kind)).flatten();
+        for (solved, failed) in own.into_iter().chain(fallback) {
             // Solved at a larger size speaks for this one, failed at a smaller one against it.
-            solved: sum.solved + f64::from(*solved) * if at == size { 1. } else if at > size { BORROWED } else { 0. },
-            failed: sum.failed + f64::from(*failed) * if at == size { 1. } else if at < size { BORROWED } else { 0. },
-        })
+            sum.solved += f64::from(solved) * if at == size { 1. } else if at > size { BORROWED } else { 0. };
+            sum.failed += f64::from(failed) * if at == size { 1. } else if at < size { BORROWED } else { 0. };
+        }
+        sum
+    })
 }
 
 /// More effort is taken as not worse, so a step also hears what its neighbours mostly did.
@@ -96,7 +112,7 @@ pub(super) fn steps_for(models: &WorkerModels, topic: &str, task: &Task, expand:
     } else {
         BTreeSet::new()
     };
-    climb(models, ladder, size, |name| {
+    climb(models, ladder, size, task.kind.as_deref().into(), |name| {
         takes(name)
             && models.places.get(name).is_some_and(|place| place.members.is_empty())
             && (eligible.iter().any(|allowed| allowed == name)
@@ -105,10 +121,10 @@ pub(super) fn steps_for(models: &WorkerModels, topic: &str, task: &Task, expand:
 }
 
 /// The names an item of this size goes through, one after the other until it is solved.
-pub(super) fn climb(models: &WorkerModels, ladder: &Ladder, size: Size, fits: impl Fn(&str) -> bool) -> Vec<String> {
+fn climb(models: &WorkerModels, ladder: &Ladder, size: Size, kind: Kind, fits: impl Fn(&str) -> bool) -> Vec<String> {
     ladder.models.iter().flat_map(|names| {
         let names: Vec<&String> = names.iter().filter(|name| fits(name)).collect();
-        let own: Vec<Count> = names.iter().map(|name| count(models, name, size)).collect();
+        let own: Vec<Count> = names.iter().map(|name| count(models, name, size, kind)).collect();
         efforts(&own, ladder.measure).into_iter().map(|n| names[n].clone()).collect::<Vec<_>>()
     }).collect()
 }
@@ -120,6 +136,39 @@ mod tests {
 
     fn counts(list: &[(u32, u32)]) -> Vec<Count> {
         list.iter().map(|(solved, failed)| Count { solved: f64::from(*solved), failed: f64::from(*failed) }).collect()
+    }
+
+    #[test]
+    fn model_figures_route_without_local_history_and_local_counts_override_them() {
+        let mut models: WorkerModels = serde_json::from_value(json!({
+            "places": {
+                "Luna": {"instance":"test","model":"opencodex/gpt-6-luna"},
+                "Luna max": {"instance":"test","model":"opencodex/gpt-6-luna-max"}
+            },
+            "ladder":{"measure":false,"models":[["Luna","Luna max"]]}
+        })).unwrap();
+        let pick = |models: &WorkerModels| climb(models, models.ladder.as_ref().unwrap(), Size::M, Kind::default(), |_| true);
+        assert_eq!(pick(&models), ["Luna", "Luna max"]);
+        models.tried.insert(("opencodex/gpt-6-luna#high".into(), Size::M), (0, 20));
+        assert_eq!(pick(&models), ["Luna", "Luna max"]);
+        models.tried.insert(("opencodex/gpt-6-luna#default".into(), Size::M), (0, 19));
+        assert_eq!(pick(&models), ["Luna max"]);
+        models.tried.insert(("opencodex/gpt-6-luna".into(), Size::M), (0, 1));
+        models.places.get_mut("Luna").unwrap().model = Some("opencodex/gpt-6-luna#default".into());
+        assert_eq!(count(&models, "Luna", Size::M, Kind::default()), Count { solved: 0., failed: 20. });
+    }
+
+    #[test]
+    fn only_default_effort_has_an_implicit_alias() {
+        for (id, expected) in [
+            ("pool/account/model", Some("pool/account/model#default")),
+            ("pool/account/model#default", Some("pool/account/model")),
+            ("pool/model#high", None),
+            ("pool/model-high", None),
+            ("pool/model-high#default", None),
+        ] {
+            assert_eq!(default_effort_alias(id).as_deref(), expected, "{id}");
+        }
     }
 
     #[test]
@@ -227,7 +276,7 @@ mod tests {
                 "B low": {"instance": "i", "model": "p/b-low"}, "B max": {"instance": "i", "model": "p/b-max"}},
             "ladder": {"measure": true, "models": [["A low", "A max"], ["B low", "B max"]]}
         })).unwrap();
-        let climbs = |models: &WorkerModels, size| climb(models, models.ladder.as_ref().unwrap(), size, |name| name != "B low");
+        let climbs = |models: &WorkerModels, size| climb(models, models.ladder.as_ref().unwrap(), size, Kind::default(), |name| name != "B low");
         assert_eq!(climbs(&models, Size::M), ["A low", "A max", "B max"]);
         models.tried = [(("p/a-max".into(), Size::M), (0, 2)), (("p/big/a-max".into(), Size::M), (0, 1))].into();
         assert_eq!(climbs(&models, Size::M), ["B max"]);

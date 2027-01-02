@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "provider": "opencodex",
+  "model_version": "gpt-6.1-terra",
+  "sources": [
+    {
+      "source": "owner-bench-20261230",
+      "date": "2026-12-30",
+      "herder_version": null,
+      "rows": [
+        {
+          "effort": "default",
+          "size": "S",
+          "kind": "unspecified",
+          "samples": 6,
+          "first": 6,
+          "seconds": null,
+          "tokens": null,
+          "limit_share": null
+        },
+        {
+          "effort": "default",
+          "size": "M",
+          "kind": "unspecified",
+          "samples": 16,
+          "first": 13,
+          "seconds": null,
+          "tokens": null,
+          "limit_share": null
+        },
+        {
+          "effort": "high",
+          "size": "M",
+          "kind": "unspecified",
+          "samples": 8,
+          "first": 6,
+          "seconds": null,
+          "tokens": null,
+          "limit_share": null
+        }
+      ]
+    }
+  ]
+}

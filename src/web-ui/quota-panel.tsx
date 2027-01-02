@@ -3,6 +3,7 @@
 import React from "react";
 import { createPortal } from "react-dom";
 import "./model-results.css";
+import { ModelFiguresExport, type FigurePreview } from "./model-figures-export.js";
 import { LimitBar, share, type LimitWindow } from "./quota-bar.js";
 import { QuotaTargetControls, type QuotaRequest } from "./quota-target.js";
 import { AccountOwner, accountMail, useAccountNames, type AccountName } from "./codex-quota-settings.js";
@@ -684,14 +685,13 @@ export function CostSection({ days, setDays, reload, report }: {
 import "./quota-page.css";
 export { ClaudeSigninPanel } from "./claude-signin-panel.js";
 
-// «Что модели доводят до конца»: результаты дел, которые раздал пастух, по моделям и размерам.
 
 export type ResultCell = {
   model: string; size: "S" | "M" | "L"; given: number; first: number; repaired: number; givenOn: number; notDone: number; cut: number;
   percent: { first: number; repaired: number; givenOn: number; notDone: number } | null;
   minutes: number | null; usd: number | null; sparse: boolean;
 };
-export type Results = { cells: ResultCell[]; issues: string[] };
+export type Results = { cells: ResultCell[]; issues: string[]; figures?: FigurePreview[] };
 type Reply = { isError?: boolean; structuredContent?: { results?: Results } | null; content?: Array<{ type?: string; text?: string }> };
 export type ResultLine = { key: string; name: string; size: string; figures: Array<{ label: string; value: string }>; note?: string };
 
@@ -767,5 +767,5 @@ export function ModelResults({ request }: { request: <T>(path: string) => Promis
       .catch(() => { if (active) setResults(null); });
     return () => { active = false; };
   }, [refresh, request]);
-  return <ModelResultsCard results={results} reload={reload} />;
+  return <><ModelResultsCard results={results} reload={reload} />{results?.figures && <ModelFiguresExport figures={results.figures} />}</>;
 }

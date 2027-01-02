@@ -38,6 +38,23 @@ fn schema_permitted_session_model_is_passed_through_verbatim() {
 }
 
 #[test]
+fn model_figures_native_assistant_keeps_explicit_variant_only() {
+    for (variant, expected) in [
+        (serde_json::Value::Null, "opencodex/gpt-6.1-terra"),
+        (serde_json::json!("high"), "opencodex/gpt-6.1-terra#high"),
+        (serde_json::json!("default"), "opencodex/gpt-6.1-terra#default"),
+        (serde_json::json!("private label"), "opencodex/gpt-6.1-terra"),
+    ] {
+        let mut value: Value = serde_json::from_str(LIVE_MESSAGES_BODY).unwrap();
+        value["data"][1]["model"]["variant"] = variant;
+        let wire = parse_message_list(value, "ses_d7e975706ffetqpb6G4f6umJiO").unwrap();
+        let assistant = wire.data.into_iter().filter_map(project_message)
+            .find(|message| message.role == "assistant").unwrap();
+        assert_eq!(assistant.model.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn live_v251_assistant_row_carries_no_parentid_so_projection_is_null() {
     let wire = parse_message_list(serde_json::from_str(LIVE_MESSAGES_BODY).unwrap(), "ses_d7e975706ffetqpb6G4f6umJiO").unwrap();
     let projected: Vec<_> = wire.data.into_iter().filter_map(project_message).collect();
@@ -96,10 +113,13 @@ fn recorded_switch_uses_the_assistant_model_not_the_session_selection() {
     let audit = &payload["data"][1];
     assert_eq!(audit["type"], "model-switched");
     assert_eq!(audit["previous"]["id"], "deepseek-v4.1-flash-free");
+    let assistant = payload["data"].as_array().unwrap().iter()
+        .find(|row| row["type"] == "assistant").unwrap();
+    assert_eq!(assistant["model"]["variant"], "high");
     let wire = parse_message_list(payload, "ses_d380b43c9ffeo5WDU3xBXL5Tc5").unwrap();
     let messages: Vec<_> = wire.data.into_iter().filter_map(project_message).collect();
     assert_eq!(messages.len(), 2, "the switch is not an answer");
     assert_eq!(messages[1].phase, Some("stop"));
     let page = serde_json::to_value(messages).unwrap();
-    assert_eq!(page[1]["model"], "zai-coding-plan/glm-5.3-flash");
+    assert_eq!(page[1]["model"], "zai-coding-plan/glm-5.3-flash#high");
 }
