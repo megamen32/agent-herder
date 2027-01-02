@@ -78,18 +78,14 @@ impl ChatGptReader {
 
     /// Use the same final document guard as a script-version reload; if the composer or its attachments
     /// cannot be observed, retain the original read/baseline refusal instead of destroying a possible draft.
-    pub(crate) async fn reload_page(&mut self, why: &'static str) -> bool {
+    pub(crate) async fn reload_page(&mut self, why: &str) -> bool {
         self.cdp.reload_guarded(why).await
     }
 
-    /// Load the page of `chat` again when it draws no message: with its empty message box, or with none at all.
-    pub(crate) async fn reload_empty(&mut self, chat: &str) -> bool {
+    pub(crate) async fn text_page(&mut self) -> super::super::reload::TextPage {
         use super::super::reload;
-        if self.cdp.evaluate(reload::EMPTY_JS).await.ok() != Some(Value::Bool(true)) {
-            return false;
-        }
-        let boxless = format!("{}({})", reload::boxless_reload_js(), Value::from(chat));
-        self.reload_page("the page shows no message").await || self.cdp.evaluate(&boxless).await.is_ok_and(|value| value == true)
+        let value = self.cdp.evaluate(reload::EMPTY_HISTORY_JS).await.unwrap_or_default();
+        reload::text_page(&value)
     }
 
     /// The baseline once the page has loaded the chat it could not open at first; none when it does not.

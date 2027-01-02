@@ -7,7 +7,7 @@
 // lost-reply (the site takes the question and answers it, but the page's request fails: Failed to fetch),
 // drop-notice (and the bridge says that it dropped events), drop-output-answer (the answer to a block output, and later
 // nudges, never appears),
-// empty-chat (the next load of a chat's page gets 429 for its conversation, once: the page stays empty, live 30.12),
+// page-history-429 (Retry-After seconds: the next chat document's own history GET fails once, leaving the page empty),
 // long-turn (seconds the first words of an answer take: the page's query cache has nothing of a new chat until the turn ends),
 // stale (the page's query cache no longer gets new turns), old-reads (N: after the next send into a chat, the next N reads of its
 // data, the page's own and herder's, still give the messages from before that send, as the live site did 29.12), cut / cut-half (the site cuts the stream of an answer after
@@ -39,6 +39,7 @@ const scope = createHash("sha256").update(other?.ACCOUNT ?? account).digest("hex
 const chats = new Map(); // id -> rows
 let sends = 0;
 let longRounds = 0;
+const pageHistory = new Map(); // chat id -> Retry-After for the first GET, null for subsequent loads
 const held = new Map(); // chat id -> {rows, left}: the old messages its data still give (`old-reads`)
 
 // ---- the model
@@ -87,7 +88,7 @@ function conversation(id) {
 const inventory = () => ({ offset: 0, total: chats.size, items: [...chats].map(([id, rows]) => ({ id, title: "Fixture " + id.slice(0, 4), create_time: rows[0].time, update_time: rows.at(-1).time, async_status: 0 })).reverse() });
 
 // ---- the page (runs in Chrome)
-function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered, unanswered) {
+function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered, unanswered, fetchHistory) {
   const form = document.querySelector("form"), main = document.querySelector("main");
   let box = document.querySelector("#prompt-textarea");
   const send = form.querySelector("[data-testid=send-button]"), stop = form.querySelector("[data-stop]");
@@ -121,7 +122,12 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered, unans
     if (role === "user") el.dataset.acceptedPromptId = id; else el.dataset.finalResponse = "";
     main.append(el); return el;
   };
-  if (initial) { const path = []; for (let c = initial.current_node; c; c = initial.mapping[c].parent) path.unshift(initial.mapping[c].message); for (const m of path) append(m.author.role, m.id, m.content.parts[0]); }
+  const draw = data => { const path = []; for (let c = data.current_node; c; c = data.mapping[c].parent) path.unshift(data.mapping[c].message); for (const m of path) append(m.author.role, m.id, m.content.parts[0]); };
+  if (initial) draw(initial);
+  if (fetchHistory) void fetch("/backend-api/conversation/" + chatId() + "?fixture-document-load=1").then(async response => {
+    if (!response.ok) return;
+    const data = await response.json(); cached = { data, at: Date.now() }; draw(data);
+  });
   // Like the site's editor: one paragraph per line.
   document.execCommand("defaultParagraphSeparator", false, "p");
   const blank = () => { box.innerHTML = "<p><br></p>"; }; blank();
@@ -196,8 +202,12 @@ function pageMain(initial, sidebar, account, hydrate, newMarkup, rendered, unans
   };
 }
 function render(id) {
-  const refused = id && flag("empty-chat"); if (refused) { rmSync(join(dir, "empty-chat")); log("empty-chat", { chat: id }); }
-  const args = JSON.stringify([id && !refused && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt"), flag("drop-output-answer")]).replaceAll("<", "\\u003c");
+  if (id && flag("page-history-429")) {
+    pageHistory.set(id, readFileSync(join(dir, "page-history-429"), "utf8"));
+    rmSync(join(dir, "page-history-429"));
+  }
+  const fetchHistory = pageHistory.has(id);
+  const args = JSON.stringify([id && !fetchHistory && chats.has(id) ? conversation(id) : null, inventory(), account, flag("hydrate") ? Number(readFileSync(join(dir, "hydrate"), "utf8")) || 3000 : 0, flag("new-markup"), flag("rendered-prompt"), flag("drop-output-answer"), fetchHistory]).replaceAll("<", "\\u003c");
   return `<!doctype html><html data-theme-account-id="${account}" data-theme-user-id="${user}"><meta charset="utf-8"><title>Fixture</title><main></main>
   <form><div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown style="min-height:20px;white-space:pre-wrap"></div>
   <input id="upload-files" type="file" multiple hidden><button id="composer-submit-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>
@@ -209,7 +219,7 @@ const BROKEN = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\
 async function serve(q, s) {
   if (other) return other.serve(q, s, { flag, log });
   if (await servePlugins(q, s, { account, user, log })) return;
-  const { pathname: p } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
+  const { pathname: p, searchParams } = new URL(q.url, "https://chatgpt.com"); requests[p.replace(/[0-9a-f-]{36}/, ":id")] = (requests[p.replace(/[0-9a-f-]{36}/, ":id")] ?? 0) + 1;
   const json = (b, c = 200) => s.writeHead(c, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(b));
   if (q.method === "GET" && (p === "/" || p.startsWith("/c/"))) { if (flag("net-error")) { rmSync(join(dir, "net-error"), { force: true }); log("net-error", { p }); return q.socket.end(BROKEN); } log("document", { p }); return s.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(render(p === "/" ? null : p.slice(3))); }
   if (p.startsWith("/fixture/answer/")) return json(chats.get(p.slice(16)).at(-1));
@@ -225,6 +235,13 @@ async function serve(q, s) {
     const chunks = []; for await (const c of q) chunks.push(c);
     const { is_archived: archived } = JSON.parse(Buffer.concat(chunks)); log("archive", { chat: read[1], archived });
     return json({ success: true });
+  }
+  if (read && searchParams.has("fixture-document-load")) {
+    const chat = read[1], retry = pageHistory.get(chat);
+    pageHistory.set(chat, null);
+    log("page-history", { chat, status: retry ? 429 : 200 });
+    if (retry) return s.writeHead(429, { "Retry-After": retry, "Cache-Control": "no-store" }).end("rate limited");
+    return json(conversation(chat));
   }
   if (read) { if (own()) return json({ detail: "rate limited" }, 429); return chats.has(read[1]) ? json(conversation(read[1])) : json({}, 404); }
   if (q.method === "POST" && p === "/backend-api/f/conversation") {

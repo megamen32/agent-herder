@@ -108,8 +108,70 @@ pub(crate) fn boxless_reload_js() -> String {
     format!("(id=>{{{RELOAD_GUARD_JS}\nreturn scheduleGuardedReload(() => location.pathname==='/c/'+id && !document.querySelector('#prompt-textarea,'+draftEditorSelector) && reloadStreamsClear(globalThis.__bezbrowserChatgptNetworkStreams),setTimeout,() => location.reload());}})")
 }
 
-/// Whether the page draws no message of a chat at all (the site refused the chat to it, or it is still loading).
-pub(crate) const EMPTY_JS: &str = "!document.querySelector('main [data-message-id],main [data-message-author-role],main [data-user-message-bubble],main [data-response-body]')";
+/// Document-start observation of the page's own history GET. Do not fetch, read its body,
+/// or change the promise returned to the site. Retain only the 429 timing in this document.
+pub(crate) const HISTORY_RETRY_JS: &str = r#"
+      if (href && method.toUpperCase() === 'GET') {
+        const url = new URL(href, location.href);
+        const id = url.pathname.match(/^\/backend-api\/conversations?\/([\w-]{1,128})$/)?.[1];
+        const path = location.pathname;
+        if (url.origin === location.origin && id && path === '/c/' + id) {
+          void promise.then(response => {
+            if (response.status === 429 && !response.redirected && location.pathname === path) {
+              window[Symbol.for('agent-herder.chatgpt.history-retry')] =
+                {path, at: Date.now(), mono: performance.now(), header: response.headers.get('Retry-After')?.slice(0, 128)};
+            }
+          }).catch(() => {});
+        }
+      }
+"#;
+
+/// Take a display observation and the same document's Retry-After in one evaluation.
+pub(super) const EMPTY_HISTORY_JS: &str = r#"(() => {
+  const hasMessages = !!document.querySelector('main [data-message-id],main [data-message-author-role],main [data-user-message-bubble],main [data-response-body]');
+  const retry = window[Symbol.for('agent-herder.chatgpt.history-retry')];
+  return {hasMessages, retry: retry?.path === location.pathname ?
+    {at: retry.at, elapsed: Math.floor(performance.now() - retry.mono), header: retry.header} : null};
+})()"#;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TextPage {
+    Unknown,
+    HasMessages,
+    Empty { retry_ms: u64 },
+}
+
+/// Interpret the page observation. Measure elapsed time in the browser so a skewed
+/// runner clock cannot shorten a numeric Retry-After.
+pub(super) fn text_page(value: &serde_json::Value) -> TextPage {
+    match value["hasMessages"].as_bool() {
+        Some(true) => TextPage::HasMessages,
+        Some(false) => {
+            let retry = &value["retry"];
+            let at = retry["at"].as_u64().unwrap_or_default();
+            let elapsed = retry["elapsed"].as_u64().unwrap_or_default();
+            let seconds = super::throttle::server_secs(retry["header"].as_str(), at / 1000);
+            let retry_ms = seconds.saturating_mul(1000).saturating_sub(elapsed);
+            TextPage::Empty { retry_ms }
+        }
+        None => TextPage::Unknown,
+    }
+}
+
+#[test]
+fn table_the_history_retry_is_a_deadline_from_the_response() {
+    use serde_json::json;
+    for (observation, expected) in [
+        (json!(null), TextPage::Unknown),
+        (json!({"hasMessages":true}), TextPage::HasMessages),
+        (json!({"hasMessages":false}), TextPage::Empty { retry_ms: 0 }),
+        (json!({"hasMessages":false,"retry":{"at":1_123,"elapsed":877,"header":"60"}}), TextPage::Empty { retry_ms: 59_123 }),
+        (json!({"hasMessages":false,"retry":{"at":1_123,"elapsed":60_000,"header":"60"}}), TextPage::Empty { retry_ms: 0 }),
+        (json!({"hasMessages":false,"retry":{"at":1_123,"elapsed":877,"header":"Thu, 01 Jan 1970 00:01:00 GMT"}}), TextPage::Empty { retry_ms: 58_123 }),
+    ] {
+        assert_eq!(text_page(&observation), expected, "{observation}");
+    }
+}
 
 /// Pure preliminary stream gate. The final page observation is still required before scheduling a reload.
 pub(crate) fn allowed(streams_open: Option<u64>) -> bool {

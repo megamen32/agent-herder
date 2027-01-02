@@ -384,6 +384,7 @@
         const dots = new URL(href, location.href).pathname.includes('/tbo');
         promise.then(response => tell(response, dots), () => {});
       }
+      /* @@HISTORY_RETRY@@ */
     } catch {}
     return promise;
   };
