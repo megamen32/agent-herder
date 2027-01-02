@@ -19,12 +19,23 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             reader,
             control,
             retain_until,
+            delivery_clock: Arc::new(utc_now),
             delivery_mode: SendMode::Start,
             automatic_continuation: true,
             delivery_keys: None,
             policy: None,
         })
     }
+    /// The delivery record clock is supplied by trusted server composition.
+    /// A deterministic clock also permits tests of expired receipts without editing durable evidence.
+    pub fn with_delivery_clock(
+        mut self,
+        clock: Arc<dyn Fn() -> Result<String, ()> + Send + Sync>,
+    ) -> Self {
+        self.delivery_clock = clock;
+        self
+    }
+
     /// Restrict this application to the mode selected by trusted composition.
     /// Current is admitted here so a busy session can be steered through the
     /// native adapter using its observed turn identity.

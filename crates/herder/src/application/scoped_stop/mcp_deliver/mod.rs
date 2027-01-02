@@ -40,6 +40,7 @@ pub struct ScopedDeliverApplication<R, C> {
     reader: Arc<R>,
     control: Arc<C>,
     retain_until: String,
+    delivery_clock: Arc<dyn Fn() -> Result<String, ()> + Send + Sync>,
     delivery_mode: SendMode,
     automatic_continuation: bool,
     delivery_keys: Option<Arc<DeliveryKeyRegistry>>,

@@ -190,7 +190,7 @@ impl Sessions {
         journal: Option<&super::super::protocol::admission::Journal>,
     ) -> Result<String, BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
-        self.model = model.map(str::to_owned); self.foreign_warning = None;
+        self.foreign_warning = None;
         self.foreign_copy = None;
         let normalized = (config.provider == Provider::ChatGpt).then(|| normalize::normalize(text));
         let text = normalized.as_deref().unwrap_or(text);
@@ -206,8 +206,8 @@ impl Sessions {
             .await
             .map_err(|_| BrowserSubmitError::Refused(super::super::Refusal::Scope))?;
         let draft;
-        let (remote, target) = match session {
-            SessionId::Remote(remote) => (remote, None),
+        let (remote, target, native_id) = match session {
+            SessionId::Remote(remote) => (remote, None, remote),
             SessionId::Draft(key) => {
                 if config.provider == Provider::ChatGpt && self.drafts.get(&key).is_ok_and(|draft| draft.state != DraftState::Pending) {
                     self.recover_foreign_on_access(config, &key).await;
@@ -216,13 +216,14 @@ impl Sessions {
                 match (&draft.state, draft.remote_id.as_deref()) {
                     (DraftState::Pending, None) if recovery.is_none() => {
                         self.restore_if_needed(config, &key).await.map_err(|_| BeforeSend)?;
+                        self.model = self.session_model(config.provider, &key, model);
                         let sent = self.first(config, deadline, &key, input, text, files).await;
                         if sent.is_ok() && let Ok(Draft { remote_id: Some(remote), .. }) = self.drafts.get(&key) {
                             self.expect_text_run(config, &remote, id, text, sent.as_deref().ok());
                         }
                         return sent;
                     }
-                    (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref()),
+                    (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref(), draft.id.as_str()),
                     _ if recovery.is_some() => return Err(BeforeSend),
                     _ => return Err(Unknown),
                 }
@@ -235,6 +236,8 @@ impl Sessions {
         }
         let place = task.as_ref().map_or_else(|| remote.to_owned(), crate::adapters::chatgpt::dot_tasks::place);
         let remote = task.as_ref().map_or(remote, |task| task.dot.as_str());
+        let model = self.session_model(config.provider, native_id, model);
+        let model = model.as_deref();
         let writer = match super::super::page::SENDING.scope(true, self.writer_for(config, remote, target)).await {
             Ok(writer) => writer,
             Err(error) => {
@@ -284,6 +287,17 @@ impl Sessions {
         }
         if task.is_none() { self.expect_text_run(config, remote, id, text, Some(message.as_str())); }
         observed::record(config, remote, BrowserActivity::Busy, observed::Kind::Sent); Ok(message)
+    }
+
+    fn session_model(&self, provider: Provider, id: &str, requested: Option<&str>) -> Option<String> {
+        if provider == Provider::ChatGpt {
+            // The native id is stable even when a draft acquires a provider URL or moves tabs.
+            match self.drafts.model_preference(id, requested) {
+                Ok(choice) => return choice,
+                Err(_) => crate::adapters::chatgpt::diag_emit("chatgpt session model preference unavailable"),
+            }
+        }
+        requested.map(str::to_owned)
     }
 
     /// One read of the chat for a send whose click was marked and whose receipt never came: what the chat shows, decided.

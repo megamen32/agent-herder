@@ -418,6 +418,7 @@ impl ChatGptReader {
         }
         let fresh = self.fresh_blank;
         self.fresh_blank = false;
+        let clicked_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         match self.native("click", args).await {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false))
@@ -430,17 +431,21 @@ impl ChatGptReader {
         // Every remaining operation is read-only, including after an
         // ambiguous acknowledgment. Never issue a second click.
         let deadline = Instant::now() + Duration::from_secs(receipt_step::WAIT_SECS);
-        self.confirm_submission(conversation_id, conversation_id, &ticket, text, &before, deadline).await
+        self.confirm_submission(Some((conversation_id, clicked_ms)), conversation_id, &ticket, text, &before, deadline).await
     }
 
+    /// `click` carries the known chat (if any) and the pre-click timestamp. A later receipt
+    /// recovery instead has a draft ticket and a candidate route, but no live click timestamp.
     pub(crate) async fn confirm_submission(
-        &mut self, conversation_id: Option<&str>, candidate: Option<&str>, ticket: &str,
+        &mut self, click: Option<(Option<&str>, u64)>, candidate: Option<&str>, ticket: &str,
         text: &str, before: &[String], deadline: Instant,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::Unknown;
         timeout_at(deadline, async {
             let mut observed = candidate.map(str::to_owned);
-            let mut feed = network_step::Feed::new(chrono::Utc::now().timestamp_millis().max(0) as u64);
+            // Reconciliation has no click timestamp; its ticket and bound route are its evidence.
+            let conversation_id = click.and_then(|(known, _)| known);
+            let mut feed = click.map(|(_, ms)| network_step::Feed::new(ms));
             for attempt in 0..receipt_step::ATTEMPTS {
                 sleep(Duration::from_millis(receipt_step::pause_ms(attempt))).await;
                 let answer = self.native("receipt", json!({
@@ -454,7 +459,13 @@ impl ChatGptReader {
                 if attempt % 5 == 0 { diag::emit(&diag::receipt(attempt, read.as_ref())); }
                 match receipt_step::step(read.as_ref(), &mut observed, before) {
                     receipt_step::Step::Retry => {
-                        if let Some(done) = network_step::acknowledged(self, conversation_id, &mut feed, observed.is_none(), text, before).await { return Ok(done); }
+                        if let Some(feed) = &mut feed
+                            && let Some(done) = network_step::acknowledged(
+                                self, conversation_id, feed, observed.as_deref(), text, before,
+                            ).await
+                        {
+                            return Ok(done);
+                        }
                     }
                     receipt_step::Step::Done(route, message) => return Ok((route, message)),
                     receipt_step::Step::Unknown => return Err(Unknown),

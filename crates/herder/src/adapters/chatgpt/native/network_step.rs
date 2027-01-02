@@ -47,23 +47,31 @@ impl Feed {
 }
 
 /// What the stream says of a send, one look: for a known chat the id the page gave the prompt (a tab whose page lags,
-/// hidden or frozen, still has it); for a new chat (`nothing_observed`) the chat itself, proved by its first message.
-pub(super) async fn acknowledged(reader: &mut ChatGptReader, chat: Option<&str>, feed: &mut Feed, nothing_observed: bool, text: &str, before: &[String]) -> Option<(String, String)> {
+/// hidden or frozen, still has it); for a new chat, the chat itself, proved by its first message.
+pub(super) async fn acknowledged(reader: &mut ChatGptReader, chat: Option<&str>, feed: &mut Feed, observed: Option<&str>, text: &str, before: &[String]) -> Option<(String, String)> {
     if let Some(chat) = chat {
         return reader.accepted_prompt_id(chat, text, feed.clicked_ms()).await.map(|message| (chat.to_owned(), message));
     }
-    if nothing_observed { bound(reader, feed, text, before, std::time::Instant::now()).await } else { None }
+    bound(reader, feed, observed, text, before, Instant::now()).await
+}
+
+fn receipt_route(events: &[Event], clicked_ms: u64, before: &[String], observed: Option<&str>) -> Option<String> {
+    // A provisional route in the tab does not prove the prompt, but the stream must agree with it.
+    match network_events::chat_of_click(events, clicked_ms, before) {
+        Pick::One(chat) if observed.is_none_or(|route| route == chat) => Some(chat),
+        _ => None,
+    }
 }
 
 /// One look: read the new events and, when exactly one new chat started at our click, prove it by
 /// its first message. `None` means "not yet" (no event, ambiguous, proof unreadable or different).
 pub(super) async fn bound<S: Source>(
-    source: &mut S, feed: &mut Feed, text: &str, before: &[String], now: Instant,
+    source: &mut S, feed: &mut Feed, observed: Option<&str>, text: &str, before: &[String], now: Instant,
 ) -> Option<(String, String)> {
     let (items, next) = source.events(feed.cursor).await?;
     feed.cursor = next;
     feed.events.extend(network_events::parse_all(&items));
-    let Pick::One(chat) = network_events::chat_of_click(&feed.events, feed.clicked_ms, before) else { return None };
+    let chat = receipt_route(&feed.events, feed.clicked_ms, before, observed)?;
     // The page named the prompt itself (the id it gave it): the chat is proved without a read of ours. One prompt in the chat since
     // our click is ours whatever the editor made of the text (a table, HTML, emoji, maths...): the text is only a warning.
     if let Some((message, differs)) = network_events::ours_among(&feed.events, &chat, text) {
@@ -135,7 +143,7 @@ mod tests {
             let mut feed = Feed::new(10_000);
             let mut got = Vec::new();
             for look in looks {
-                got.push(bound(&mut source, &mut feed, "hello", &[], at(look)).await.is_some());
+                got.push(bound(&mut source, &mut feed, None, "hello", &[], at(look)).await.is_some());
             }
             assert_eq!(got, expected, "{name}");
         }
@@ -147,7 +155,7 @@ mod tests {
         let mut source = fake(vec![vec![conv(CHAT, 10_100)]], Some("different"));
         let mut feed = Feed::new(10_000);
         for seconds in [0, 3, 9, 10, 11] {
-            let _ = bound(&mut source, &mut feed, "hello", &[], t0 + Duration::from_secs(seconds)).await;
+            let _ = bound(&mut source, &mut feed, None, "hello", &[], t0 + Duration::from_secs(seconds)).await;
         }
         assert_eq!(source.proofs, 2, "the first look and the one after ten seconds");
     }
@@ -161,21 +169,48 @@ mod tests {
     async fn the_prompt_event_proves_the_chat_without_any_read() {
         let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "hello")]], None);
         let mut feed = Feed::new(10_000);
-        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-1".to_owned())));
+        assert_eq!(bound(&mut source, &mut feed, None, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-1".to_owned())));
         assert_eq!(source.proofs, 0);
         // A late event, in the look after the first one found nothing.
         let mut source = fake(vec![vec![conv(CHAT, 10_100)], vec![prompt(CHAT, "m-2", 1, 2, "hel"), prompt(CHAT, "m-2", 2, 2, "lo")]], None);
         let mut feed = Feed::new(10_000);
         let t0 = Instant::now();
-        assert!(bound(&mut source, &mut feed, "hello", &[], t0).await.is_none());
-        assert_eq!(bound(&mut source, &mut feed, "hello", &[], t0 + Duration::from_secs(1)).await, Some((CHAT.to_owned(), "m-2".to_owned())));
+        assert!(bound(&mut source, &mut feed, None, "hello", &[], t0).await.is_none());
+        assert_eq!(bound(&mut source, &mut feed, None, "hello", &[], t0 + Duration::from_secs(1)).await, Some((CHAT.to_owned(), "m-2".to_owned())));
+    }
+
+    #[test]
+    fn provisional_route_must_agree_with_the_unique_receipt_route() {
+        let chat = Event::Conversation { id: CHAT.into(), started_at: 10_100 };
+        let other = Event::Conversation { id: OTHER.into(), started_at: 10_200 };
+        for (events, observed, expected) in [
+            (vec![chat.clone()], None, Some(CHAT)),
+            (vec![chat.clone()], Some(CHAT), Some(CHAT)),
+            (vec![chat.clone()], Some(OTHER), None),
+            (vec![chat, other], Some(CHAT), None),
+        ] {
+            assert_eq!(receipt_route(&events, 10_000, &[], observed).as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provisional_tab_route_still_takes_the_first_page_receipt() {
+        let first_look = Instant::now();
+        for (observed, expected) in [(None, true), (Some(CHAT), true), (Some(OTHER), false)] {
+            let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "hello")]], None);
+            let mut feed = Feed::new(10_000);
+            let receipt = bound(&mut source, &mut feed, observed, "hello", &[], first_look).await;
+            assert_eq!(receipt, expected.then(|| (CHAT.to_owned(), "m-1".to_owned())));
+            assert_eq!(source.calls, 1);
+            assert_eq!(source.proofs, 0);
+        }
     }
 
     #[tokio::test]
     async fn the_only_prompt_is_ours_whatever_the_editor_made_of_the_text() {
         let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "| a | b |\n|---|---|\n<b>x</b> 😀 $x^2$")]], None);
         let mut feed = Feed::new(10_000);
-        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-1".to_owned())));
+        assert_eq!(bound(&mut source, &mut feed, None, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-1".to_owned())));
         assert_eq!(source.proofs, 0);
     }
 
@@ -187,19 +222,19 @@ mod tests {
         ] {
             let mut source = fake(vec![vec![vec![conv(CHAT, 10_100)], batch].concat()], None);
             let mut feed = Feed::new(10_000);
-            assert!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await.is_none());
+            assert!(bound(&mut source, &mut feed, None, "hello", &[], Instant::now()).await.is_none());
         }
         // Two prompts: the text decides.
         let mut source = fake(vec![vec![conv(CHAT, 10_100), prompt(CHAT, "m-1", 1, 1, "other"), prompt(CHAT, "m-2", 1, 1, "hello")]], None);
         let mut feed = Feed::new(10_000);
-        assert_eq!(bound(&mut source, &mut feed, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-2".to_owned())));
+        assert_eq!(bound(&mut source, &mut feed, None, "hello", &[], Instant::now()).await, Some((CHAT.to_owned(), "m-2".to_owned())));
     }
 
     #[tokio::test]
     async fn a_chat_the_attempt_knew_is_never_bound() {
         let mut source = fake(vec![vec![conv(CHAT, 10_100)]], Some("hello"));
         let mut feed = Feed::new(10_000);
-        assert!(bound(&mut source, &mut feed, "hello", &[CHAT.to_owned()], Instant::now()).await.is_none());
+        assert!(bound(&mut source, &mut feed, None, "hello", &[CHAT.to_owned()], Instant::now()).await.is_none());
         assert_eq!(source.proofs, 0);
     }
 }

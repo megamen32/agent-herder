@@ -10,6 +10,11 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, closed]
   workflow_dispatch:
+    inputs:
+      chatgpt_chain_only:
+        description: Run the full pre-rollout autopilot chain on fake ChatGPT
+        type: boolean
+        default: false
   schedule:
     - cron: '17 2 * * *'
   # Part of the full tier on main and on releases (fleet-session.yml).
@@ -29,7 +34,7 @@ jobs:
     if: (github.event.action != 'closed' && ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || (github.event.label.name == 'full-ci'))) && (github.event_name != 'pull_request' || !github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'full-ci')) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || vars.INTEGRATION_CI == 'off')
     name: Browser fixture and ChatGPT recovery
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.chatgpt_chain_only && 50 || 25 }}
     permissions:
       contents: read
       pull-requests: read
@@ -48,11 +53,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PR: ${{ github.event.pull_request.number }}
+          CHAIN_ONLY: ${{ inputs.chatgpt_chain_only }}
         run: |
           python3 tests/native/test_browser_fixture_needed.py
           run=true
           permission_ui=true
-          if [ -n "$PR" ]; then
+          if [ "$CHAIN_ONLY" = true ]; then
+            permission_ui=false
+          elif [ -n "$PR" ]; then
             gh api "repos/${{ github.repository }}/pulls/$PR/files" --paginate --jq '.[].filename' > "$RUNNER_TEMP/changed.txt"
             run=$(python3 scripts/browser-fixture-needed.py "$LABELS" < "$RUNNER_TEMP/changed.txt")
             permission_ui=$(python3 scripts/browser-fixture-needed.py "$LABELS" permission-ui < "$RUNNER_TEMP/changed.txt")
@@ -101,7 +109,9 @@ jobs:
           cargo build --locked --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio --bin herder-browser
           cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml
           cargo build --locked --manifest-path crates/herder-http/Cargo.toml --bin herder-http
-          cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration --no-run
+          if [ "${{ inputs.chatgpt_chain_only }}" != true ]; then
+            cargo test --locked --manifest-path crates/herder/Cargo.toml --test browser_registration --no-run
+          fi
       - name: Install the pinned Chromium
         if: steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true'
         shell: bash
@@ -131,14 +141,39 @@ jobs:
           node tests/native/web_ui_session_pagination.mjs | tee "$RUNNER_TEMP/browser-fixture/session-pagination.log"
           node tests/native/web_ui_quota_wait.mjs | tee "$RUNNER_TEMP/browser-fixture/quota-wait.log"
           node tests/native/web_ui_unfinished_empty.mjs | tee "$RUNNER_TEMP/browser-fixture/unfinished-empty.log"
+      - name: Run the fake ChatGPT autopilot chain
+        if: inputs.chatgpt_chain_only
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/chatgpt-autopilot-chain"
+          mkdir -p "$evidence"
+          git rev-parse HEAD > "$evidence/commit.txt"
+          npm install --prefix "$RUNNER_TEMP/ts" --ignore-scripts --no-save --no-audit --no-fund typescript@5.9.3
+          export AGENT_HERDER_TYPESCRIPT_MODULE="$RUNNER_TEMP/ts/node_modules/typescript/lib/typescript.js"
+          python3 -uB tests/native/chatgpt_chain_stand.py --bin-dir "$CARGO_TARGET_DIR/debug" \
+            --output "$evidence/stand" --drop-start 4 |& tee "$evidence/chain.log"
+      - name: Save the fake ChatGPT chain result
+        if: always() && inputs.chatgpt_chain_only
+        uses: actions/upload-artifact@v4
+        with:
+          name: fake-chatgpt-autopilot-chain
+          path: |
+            ${{ runner.temp }}/chatgpt-autopilot-chain/commit.txt
+            ${{ runner.temp }}/chatgpt-autopilot-chain/chain.log
+            ${{ runner.temp }}/chatgpt-autopilot-chain/stand/autopilot-*.json
+            ${{ runner.temp }}/chatgpt-autopilot-chain/stand/server.log
+            ${{ runner.temp }}/chatgpt-autopilot-chain/stand/world.err
+            ${{ runner.temp }}/chatgpt-autopilot-chain/stand/world/world.jsonl
+          retention-days: 30
       - name: Deliveries, recovery, sends and pages at once
-        if: steps.needed.outputs.run == 'true'
+        if: steps.needed.outputs.run == 'true' && !inputs.chatgpt_chain_only
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/browser-fixture"
           BIN_DIR="$CARGO_TARGET_DIR/debug" OUT="$RUNNER_TEMP/browser-fixture" tests/native/browser_fixture_lanes.sh
       - name: Keep fixture receipts for diagnosis
-        if: always() && (steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true')
+        if: always() && !inputs.chatgpt_chain_only && (steps.needed.outputs.run == 'true' || steps.needed.outputs.permission_ui == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: browser-fixture-receipts
