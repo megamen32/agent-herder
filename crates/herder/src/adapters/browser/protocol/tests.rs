@@ -662,3 +662,72 @@ async fn old_empty_and_missing_chatgpt_draft_history_needs_no_browser() {
     }
     assert_eq!(browser.0.load(Ordering::SeqCst), 0, "no browser read or retry for either local case");
 }
+
+/// The bridge itself can refuse create after the runner's tab snapshot said
+/// there was room. The wire must distinguish the proven refusal from lost
+/// transport; a subsequent listing must not create a tab or show a draft.
+#[tokio::test]
+async fn bridge_tab_cap_refuses_create_without_an_unknown_outcome() {
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use std::sync::{Arc, Mutex};
+    struct Full {
+        code: &'static str,
+        message: &'static str,
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    impl BrowserMcp for Full {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            crate::adapters::browser::schema_check::assert_valid(tool, &args);
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
+            match (tool, args["action"].as_str()) {
+                ("browser_tabs", Some("list")) => Ok(json!({"tabs": [], "leases": []})),
+                ("browser_tabs", Some("create")) => Err(ParentSinkError {
+                    code: self.code, message: self.message.into(), retry_at: None, retry_after_ms: None,
+                }),
+                ("browser_script_events", _) => Ok(json!({"next": 0, "events": []})),
+                _ => panic!("a refused create must not touch the site: {tool}"),
+            }
+        }
+    }
+
+    for (code, message, hints, refused) in [
+        ("browser_chat_tool_error", "TAB_LIMIT_REACHED", false, true),
+        ("browser_chat_tool_error", "TAB_LIMIT_REACHED", true, true),
+        ("browser_chat_transport_unknown", "TAB_LIMIT_REACHED", true, false),
+        ("browser_chat_tool_error", "TAB_LIMIT_REACHED_EXTRA", true, false),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let browser = Arc::new(Full { code, message, calls: Mutex::default() });
+        let mut cfg = config(Provider::ChatGpt);
+        cfg.browser_id = Some("fixture".into());
+        cfg.bezbrowser_namespace = Some("fixture".into());
+        cfg.bezbrowser = Some(browser.clone());
+        cfg.home = home.path().into();
+        cfg.cwd = home.path().into();
+        let frames = [
+            ("initialize", json!({"harness":"chatgpt","ahapVersion":"0.1"})),
+            ("init", json!({})),
+            ("createSession", json!({"options":{"name":"fixture","cwd":home.path()},"tabLimitHints":hints})),
+            ("listSessions", json!({})),
+            ("shutdown", json!({})),
+        ];
+        let input: String = frames.iter().enumerate()
+            .map(|(id, (method, params))| format!("{}\n", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))).collect();
+        let mut output = Vec::new();
+        serve(cfg, input.as_bytes(), &mut output).await.unwrap();
+        let replies: Vec<Value> = String::from_utf8(output).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let create = replies.iter().find(|frame| frame["id"] == 2).unwrap();
+        if refused {
+            assert_eq!(create["error"], json!({"code":-32000,"message":"ChatGPT tab limit reached",
+                "data":{"outcome":"not_submitted","reason":"chatgpt_tab_limit"}}));
+        } else {
+            assert_ne!(create["error"]["data"]["outcome"], "not_submitted", "{create}");
+            assert!(create["error"].is_object(), "{create}");
+        }
+        let read_back = replies.iter().find(|frame| frame["id"] == 3).unwrap();
+        assert_eq!(read_back["result"], json!([]));
+        assert_eq!(browser.calls.lock().unwrap().iter().filter(|(tool, args)|
+            tool == "browser_tabs" && args["action"] == "create").count(), 1);
+    }
+}
