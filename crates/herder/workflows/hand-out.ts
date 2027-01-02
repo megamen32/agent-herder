@@ -345,6 +345,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     const item = { topic, me: start.me, id: start.id };
     const taken = await call("goal_set", { ...item, state: "active" });
     if (taken.heldBy) return { id: start.id, heldBy: taken.heldBy };
+    const nativeStep = `native-${start.id}`;
     let route = start.route;
     let steps: any[][] = start.steps ?? [];
     if (start.router) {
@@ -389,7 +390,10 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           catch (_) { /* Keep the last known route when refresh fails. */ }
         }
         const route = current.map(place => ({ ...place, cwd: start.folder, retries: 2 }));
-        return ask<any>(prompt + HERE, { route, schema: SCHEMA, maxMs: 6 * 3600000, coordinatorTopic: topic, releaseLongQuota: !start.planner });
+        const options = { route, schema: SCHEMA, maxMs: 6 * 3600000, releaseLongQuota: !start.planner };
+        return start.native_only
+          ? step(nativeStep, s => s.ask<any>(prompt, { ...options, questions: false, onlyUnsent: true }))
+          : ask<any>(prompt + HERE, { ...options, coordinatorTopic: topic });
       };
     };
     // A member of the mail gets the item and one letter; herder decides who and what its answers mean.
@@ -497,26 +501,32 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     };
     try {
       try {
-        // The free head members get first refusal before any measurement step.
-        const firstModel = route.findIndex((place: any) => !place.members);
-        const head = firstModel < 0 ? route.length : firstModel;
-        if (head && await walk(route.slice(0, head)) === "gone") return { id: start.id, outcome: "gone" };
-        route = route.slice(head);
-        if (!answer) {
-          // One model and effort after the other, each from the same beginning, until one solves it.
-          for (const [n, step] of steps.entries()) {
-            measured = true;
-            const said = await runner(step)(prompt + (n ? AFRESH : ""));
-            if (said.outcome === "done") { answer = said; break; }
+        if (start.native_only) {
+          // The native route already has the ladder first. Try the next place only
+          // if Herder proved that it never sent the job to the previous one.
+          answer = await runner(route)(prompt);
+        } else {
+          // The free head members get first refusal before any measurement step.
+          const firstModel = route.findIndex((place: any) => !place.members);
+          const head = firstModel < 0 ? route.length : firstModel;
+          if (head && await walk(route.slice(0, head)) === "gone") return { id: start.id, outcome: "gone" };
+          route = route.slice(head);
+          if (!answer) {
+            // One model and effort after the other, each from the same beginning, until one solves it.
+            for (const [n, step] of steps.entries()) {
+              measured = true;
+              const said = await runner(step)(prompt + (n ? AFRESH : ""));
+              if (said.outcome === "done") { answer = said; break; }
+            }
           }
+          if (steps.length && !answer) {
+            route = route.filter((place: any) => !steps.some(step => keptPlaces([place], step).length));
+            prompt += AFRESH;
+          }
+          if (!answer && await walk(route) === "gone") return { id: start.id, outcome: "gone" };
         }
-        if (steps.length && !answer) {
-          route = route.filter((place: any) => !steps.some(step => keptPlaces([place], step).length));
-          prompt += AFRESH;
-        }
-        if (!answer && await walk(route) === "gone") return { id: start.id, outcome: "gone" };
       } catch (error) {
-        if (refused || !/cyber_policy/i.test(String(error))) throw error;
+        if (start.native_only || refused || !/cyber_policy/i.test(String(error))) throw error;
         refused = true;
         answer = undefined;
         const said = String(error).slice(0, 600);
@@ -525,7 +535,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (away.length && await walk(away) === "gone") return { id: start.id, outcome: "gone" };
         if (!away.length) answer = { outcome: "refused", result: `GPT refused it (cyber_policy) and no model that is not GPT has a place; it waits: ${said}` };
       }
-      if (answer?.outcome === "done" && answer.pr && answer.checked === "nothing") {
+      if (!start.native_only && answer?.outcome === "done" && answer.pr && answer.checked === "nothing") {
         const rest = `${answer.result}\n${answer.pr}`;
         // Nobody holds the item meanwhile; if this run dies, it falls due by itself.
         await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + longestLook + 3600000), dueForHandOut: true, note: `GitHub compiles its draft PR: ${rest}` });
@@ -534,24 +544,32 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (back.heldBy) return { id: start.id, heldBy: back.heldBy };
         answer = { ...answer, outcome, result: `${rest}\n${note}`, pr: undefined };
         if (outcome === "done" && start.awaited) answer.result += `\n${await merged(rest.split("\n").pop()!)}`;
-      } else if (answer?.outcome === "done" && answer.pr) {
+      } else if (!start.native_only && answer?.outcome === "done" && answer.pr) {
         const note = start.awaited ? `\n${await merged(answer.pr)}` : "";
         answer = { ...answer, result: `${answer.result}\n${answer.pr}${note}` };
       }
       if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
-      const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
+      const busy = (error as any)?.unsent === true && (start.native_only || (error as any)?.busy === true);
       answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
     }
+    if (start.native_only && answer.outcome === "waits") answer = { outcome: "not_done", result: answer.result };
     if (answer.outcome === "waits") {
       await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), dueForHandOut: true, note: `Waits, nothing to do until then: ${answer.result}` });
       return { id: start.id, outcome: "waits" };
     }
+    // A native-only producer reads the report, not another worker. Record the
+    // specific child even if it finished before the producer's first poll.
+    let session: string | undefined;
+    if (start.native_only) {
+      const run = await call("workflow_status", { run_id: start.me.slice("herder-hands-".length) });
+      session = run.run?.named_ask_sessions?.[nativeStep];
+    }
     const told = { outcome: answer.outcome, result: answer.result, again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };
-    await call("goal_set", { ...item, answer: told });
+    await call("goal_set", { ...item, answer: told, ...(session ? { session } : {}) });
     // The item is closed; the checks of its PR only say how good the model was.
-    const red = measured && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
+    const red = !start.native_only && measured && answer.outcome === "done" && answer.pr && await graded(answer.pr) === "red";
     return {
       id: start.id,
       outcome: answer.outcome,
@@ -570,7 +588,13 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     try {
       const run = (await herder("workflow_status", { run_id: item.run_id }))?.run;
       const note = deadRunNote(item, run);
-      if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
+      if (note) {
+        const ref = { topic: item.topic, id: item.id };
+        // A producer can only use its reserve when no worker was sent.
+        await call("goal_set", item.native_only
+          ? { ...ref, me: item.me, answer: { outcome: "lost", result: note } }
+          : { ...ref, me: item.me, state: "open", note });
+      }
     } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }
   const results = await started;

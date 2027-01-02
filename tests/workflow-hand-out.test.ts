@@ -98,6 +98,27 @@ test("an item goes up the steps from the same beginning until one solves it", as
   }
 });
 
+test("a native incident takes the rated route once and returns the first report with its exact session", async () => {
+  const place = (model: string) => ({ instance: "i", model });
+  const result = JSON.stringify({ outcome: "not_done", summary: "Проверка не прошла.", options: [] });
+  const named: Array<{ name: string; route: any[]; onlyUnsent: boolean }> = [];
+  vi.stubGlobal("step", async (name: string, f: (ops: unknown) => Promise<unknown>) => f({
+    ask: async (_: string, { route, onlyUnsent }: any) => {
+      named.push({ name, route, onlyUnsent });
+      return { outcome: "not_done", result };
+    },
+  }));
+  const statuses = { "1": { named_ask_sessions: { "native-incident": "oc:repair" } } };
+  const over = { native_only: true, route: [place("rated"), place("next")], steps: [[place("rated")]] };
+  const { asked, sets } = await run(["incident"], [], undefined, [], statuses, over);
+  expect(asked).toEqual([]);
+  expect(named).toEqual([{ name: "native-incident", onlyUnsent: true, route: [
+    { ...place("rated"), cwd: "/srv/p", retries: 2 },
+    { ...place("next"), cwd: "/srv/p", retries: 2 },
+  ] }]);
+  expect(sets.at(-1)).toMatchObject({ answer: { outcome: "not_done", result, again: 0 }, session: "oc:repair" });
+});
+
 test.each([
   ["MERGED", 0, 1, 0, "green"], ["OPEN", 3, 0, 0, "green"], ["OPEN", 3, 1, 1, "red"],
   ["OPEN", 3, 0, 1, undefined], ["OPEN", 0, 0, 0, undefined], ["CLOSED", 0, 0, 0, "red"],

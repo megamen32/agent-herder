@@ -275,7 +275,9 @@ fn named(
         if !item.shared() {
             return Ok(named);
         }
-        let decision = goals::item_decision(store, &channel, &topic, &item, ctx).map_err(io::Error::other)?;
+        let Some(decision) = goals::item_decision(store, &channel, &topic, &item, ctx).map_err(io::Error::other)? else {
+            return Ok(named);
+        };
         for to in decision.reached.iter().filter(|to| to.as_str() != item.me()) {
             named.recipients.push(one(None, to, found(store, &channel, models, projects, &mut all, to)?));
         }
