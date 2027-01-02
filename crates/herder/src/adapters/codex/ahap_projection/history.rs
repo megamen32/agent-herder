@@ -155,7 +155,7 @@ fn decode_template_literal(raw: &str) -> Option<String> {
                 }
                 decoded.push('\n');
             }
-            '\n' | '\u{2028}' | '\u{2029}' => decoded.push('\n'),
+            '\n' => decoded.push('\n'),
             '\\' => {
                 let escaped = *chars.get(next)?;
                 next += 1;
@@ -453,6 +453,13 @@ mod template_literal_tests {
 +const tick = "`";
 +const template = "${name}";
 *** End Patch"#;
+        assert_eq!(exec_apply_patch(input).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn template_literal_preserves_raw_unicode_line_separators() {
+        let input = "text(await tools.apply_patch(`*** Begin Patch\n*** Add File: receipt.js\n+left\u{2028}right\u{2029}end\n*** End Patch`))";
+        let expected = "*** Begin Patch\n*** Add File: receipt.js\n+left\u{2028}right\u{2029}end\n*** End Patch";
         assert_eq!(exec_apply_patch(input).as_deref(), Some(expected));
     }
 
