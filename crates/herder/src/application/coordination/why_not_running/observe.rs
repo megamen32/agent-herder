@@ -284,8 +284,11 @@ fn annotate_queue(
     ) {
         let o = observations.get_mut(key).expect("known task");
         let c = &candidates[key];
-        let by_member = c
+        let ready = c
             .route
+            .as_ref()
+            .and_then(|route| simulated.fitting(route.clone(), task.urgent));
+        let by_member = ready
             .as_ref()
             .is_some_and(|route| simulated.by_member(route));
         let full = !task.urgent && !by_member && busy >= limit;
@@ -297,22 +300,23 @@ fn annotate_queue(
         {
             o.facts.admission = Some(Kind::Places);
         }
-        let Some(route) = &c.route else {
+        if c.route.is_none() {
             // If two independent gates are known, the later one wins.
-            let room = if task.urgent { Some(next) } else { initial };
+            let room = if task.urgent {
+                Some(next)
+            } else {
+                room_at(&places, limit).map(|(_, at)| at)
+            };
             if let Some(at) = c.at
                 && let Some(place) = room
             {
                 o.facts.estimate = Some(at.saturating_add(MINUTE).max(place));
             }
             continue;
-        };
+        }
         // Account capacity/pacing may be consumed by an item earlier in the
         // queue. Do not promise the next minute after that happens.
-        if simulated
-            .fitting(route.clone(), task.urgent)
-            .is_some()
-        {
+        if let Some(route) = ready {
             let start = if by_member {
                 Some(next)
             } else if task.urgent {
@@ -323,7 +327,7 @@ fn annotate_queue(
             };
             o.facts.estimate = start;
             if start == Some(next) {
-                simulated.take(route);
+                simulated.take(&route);
             }
         }
         if o.facts.estimate.is_none() && !full {
