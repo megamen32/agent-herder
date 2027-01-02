@@ -56,6 +56,21 @@ class Decisions(unittest.TestCase):
         self.assertFalse(remote.checkout_eligible(" M src/lib.rs", refs))
         self.assertFalse(remote.checkout_eligible("?? input", refs))
 
+    def test_admission_policy_is_pure_and_combines_observed_capacity_and_hold(self):
+        tool = {"gb": 2, "cores": 2}
+        allowed = remote.admission_allowed({}, "project cargo test", tool, 8,
+                                           16, 16, [], None)
+        self.assertTrue(allowed)
+        self.assertFalse(remote.admission_allowed({}, "project cargo test", tool, 8,
+                                                  1, 16, [], None))
+        self.assertFalse(remote.admission_allowed({}, "project cargo test", tool, 8,
+                                                  16, 16, [{"gb": 15, "cores": 1}], None))
+        self.assertFalse(remote.admission_allowed({}, "project cargo test", tool, 8,
+                                                  16, 16, [], "operator hold"))
+        learned = {"project cargo test": [{"gb": 12, "cores": 1}]}
+        self.assertFalse(remote.admission_allowed(learned, "project cargo test", tool, 8,
+                                                  8, 16, [], None))
+
     def test_returned_codes_are_not_transport_or_admission_codes(self):
         self.assertEqual(remote.unit("a" * 32), f"build-lease-overflow-{'a' * 32}.service")
         for code in (0, 75, 255):

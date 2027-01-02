@@ -278,6 +278,14 @@ def mirror(request):
     return name if isinstance(name, str) and Path(name).is_absolute() and Path(name).is_dir() else None
 
 
+def admission_allowed(learned, what, tool, cores, free, total, running, quiet):
+    """Pure worker admission policy over already-observed settings and resources."""
+    import build_lease as lease
+    need = lease.need(learned, what, tool, cores)
+    room = lease.room(free, total, cores, running)
+    return not quiet and lease.fits(need, room)
+
+
 def ready(request):
     import build_lease as lease
     machine = os.uname()
@@ -290,9 +298,9 @@ def ready(request):
     what = lease.key(request["tool"], tool, request["args"], request["project"])
     with book.open() as state:
         free, total, _ = lease.server()
-        return (not lease.quiet(str(Path(book.path).with_name("quiet")))
-                and lease.fits(lease.need(state["learned"], what, tool, os.cpu_count()),
-                               lease.room(free, total, os.cpu_count(), state["running"])))
+        quiet = lease.quiet(str(Path(book.path).with_name("quiet")))
+        return admission_allowed(state["learned"], what, tool, os.cpu_count(),
+                                 free, total, state["running"], quiet)
 
 
 def submit(job, path, request):
