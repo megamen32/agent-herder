@@ -219,6 +219,24 @@ fn a_long_context_fits_one_question() {
 }
 
 #[test]
+fn leader_message_with_23k_original_task_keeps_worker_result_under_transport_limit() {
+    let (start, end) = ("original-task-start ", " original-task-end");
+    let original_task = format!("{start}{}{end}", "x".repeat(23_000 - start.len() - end.len()));
+    let worker_result = "worker-result-marker: completed the requested check";
+    let message = review_context_with_task(
+        Some("Summarized goal"), Some(worker_result), &[], None, &[], 5, None, None, Some(&original_task),
+    );
+    let (_, payload) = message.rsplit_once('\n').unwrap();
+    let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+
+    assert!(units(&message) <= QUESTION_UNITS, "{}", units(&message));
+    assert_eq!(data["goal"], "Summarized goal");
+    assert_eq!(data["executor_model_result"], worker_result);
+    let shown = data["original_task"].as_str().unwrap();
+    assert!(shown.starts_with(start) && shown.ends_with(end));
+}
+
+#[test]
 fn wait_needs_a_next_prompt_and_the_leader_is_told_when_to_use_it() {
     let wait = |next: Option<&str>, reason: Option<&str>| parse_verdict(&serde_json::json!({"verdict": "wait", "next_prompt": next, "reason": reason}).to_string());
     assert_eq!(wait(Some("дочитай журнал"), None), Ok(Verdict::Wait("дочитай журнал".into())));

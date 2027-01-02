@@ -512,7 +512,7 @@ for line in sys.stdin:
 }
 
 #[test]
-fn trusted_extra_owner_profiles_open() {
+fn trusted_direct_ahap_profiles_open() {
     let fixture = Fixture::new();
     let executable = fs::canonicalize("/usr/bin/true").unwrap();
     for kind in [
@@ -524,16 +524,17 @@ fn trusted_extra_owner_profiles_open() {
         "acp",
         "external-ahap",
         "external",
+        "new-adapter",
     ] {
         let profile = serde_json::json!({"database":fixture.db,"gate":fixture.gate,"generation":"generation",
             "owner":{"kind":kind,"principal":"qa","node":"local","instance":"qa","executable":executable,
-            "code_home":fixture.root,"cwd":fixture.root}});
+            "code_home":fixture.root,"cwd":fixture.root,"ahap_args":[]}});
         fs::write(&fixture.profile, profile.to_string()).unwrap();
         assert!(
             scoped_profile::open_owner(&fixture.profile)
                 .unwrap()
                 .owner
-                .is_extra_harness(),
+                .has_ahap_runner(),
             "{kind}"
         );
     }

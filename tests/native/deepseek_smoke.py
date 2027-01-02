@@ -14,6 +14,7 @@ from threading import Thread
 from ahap_opencode_stand import RpcProcess, rpc_tool, wait_task
 from bezbrowser_smoke import mutate, tool, transcript
 from browser_adapter_smoke import check, exact, owner_task
+from deepseek_pace_probe import over_pace_result
 from chatgpt_draft_smoke import main
 from chatgpt_chain_stand import Herder, FakeOpenCode, ThreadingHTTPServer
 from stand import World, base_env, bridge_config, owner_profiles, wait_for
@@ -288,13 +289,11 @@ def run(stack, bins, root):
     # completes even when the page never receives a message; read its result.
     pace_request = {'session_ref': old, 'mode': 'current',
                     'message': 'Сверх лимита.', 'request_key': 'over-pace'}
-    handle = rpc_tool(rpc, 'deliver_message', pace_request, timeout=60)
-    task_id = handle.get('taskId')
-    check(task_id, f'over-limit send missing task: {handle}')
-    task = wait_task(rpc, task_id)
-    exact(task.get('taskId'), task_id, 'over-limit task correlation')
-    exact(task.get('status'), 'completed', 'over-limit task status')
-    refused = task['result']
+    refused = over_pace_result(
+        lambda request: rpc_tool(rpc, 'deliver_message', request, timeout=60),
+        lambda task_id: wait_task(rpc, task_id),
+        pace_request,
+    )
     body = refused.get('structuredContent', {})
     reason = body.get('reason') or ''
     check(refused.get('isError') and body.get('effect') == 'none' and
