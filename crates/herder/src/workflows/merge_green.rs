@@ -68,10 +68,15 @@ mod tests {
             branch: "feature".into(),
             legacy: false,
             withdrawn: false,
-            joins: vec![1], // A self-reference does not hold a PR.
+            joins: vec![],
         };
         let pulls = vec![
-            ready.clone(),
+            Pull {
+                // A self-reference does not hold a PR. Keep it on this row
+                // rather than inheriting it into every other owned pull.
+                joins: vec![1],
+                ..ready.clone()
+            },
             Pull {
                 number: 2,
                 own: false,
