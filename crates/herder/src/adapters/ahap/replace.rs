@@ -104,11 +104,16 @@ impl AhapClient {
         let mut config = before.config.clone();
         config.executable = launch.executable;
         config.args = launch.args;
-        // The verified owner of this client goes on with the same native worker, as after a herder restart. Any other
-        // program or instance never gets the reserved owner metadata or the event gate.
+        // Reject a change of verified owner binding before starting the candidate.
+        // Its startup and advertised methods cannot decide whether it owns this instance.
         let owned = survives_swap(
             before.allow_owner_question_events, &config.env, &config.executable, &config.args,
         );
+        if before.allow_owner_question_events && !owned {
+            return Err(ReplaceError::Incompatible(
+                "replacement must preserve the verified native owner binding".into(),
+            ));
+        }
         if !owned {
             config.env.retain(|(key, _)| key != OWNER_BINDING_ENV);
         }
