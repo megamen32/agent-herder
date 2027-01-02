@@ -1,6 +1,10 @@
 //! Connection ownership for registered owner databases. Provisioning and migration
 //! tools which have not started an owner continue to use independent connections.
 use super::Writer;
+#[path = "authority_files.rs"]
+mod files;
+#[path = "authority_guard.rs"]
+mod guard;
 #[path = "authority_usage.rs"]
 mod usage;
 #[path = "authority_wal.rs"]
@@ -92,38 +96,80 @@ impl State {
 
 type Identity = (u64, u64);
 type Site = &'static std::panic::Location<'static>;
-#[cfg(unix)]
 fn identity(path: &Path) -> Option<Identity> {
-    use std::os::unix::fs::MetadataExt;
-    let m = path.symlink_metadata().ok()?;
-    (m.is_file() && m.nlink() == 1).then_some((m.dev(), m.ino()))
-}
-#[cfg(not(unix))]
-fn identity(_: &Path) -> Option<Identity> {
-    None
+    files::metadata_identity(&path.symlink_metadata().ok()?)
 }
 
 struct Pool {
+    path: PathBuf,
     file: Identity,
     state: Mutex<State>,
     ready: Condvar,
+    wal: wal::Monitor,
+    _owner: Option<Arc<std::fs::File>>,
+}
+
+impl Pool {
+    // The writer lane excludes a checked-out writer. A reader that has already
+    // entered must finish before the old WAL and SHM can both be closed.
+    fn close_idle(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.readers.active != 0 {
+            return false;
+        }
+        let readers = std::mem::take(&mut state.readers.idle);
+        let writer = std::mem::take(&mut state.writer.idle);
+        drop(state);
+        drop(readers);
+        drop(writer);
+        true
+    }
 }
 static POOLS: LazyLock<Mutex<HashMap<PathBuf, Arc<Pool>>>> = LazyLock::new(Default::default);
+
+fn registered(path: &Path) -> Option<Arc<Pool>> {
+    let get = |p: &Path| POOLS.lock().unwrap_or_else(|e| e.into_inner()).get(p).cloned();
+    get(path).or_else(|| get(&path.canonicalize().ok()?))
+}
+
+pub(crate) fn claim_writer(path: &Path) -> Result<Arc<std::fs::File>> {
+    guard::acquire(path)
+}
 
 pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
     if identity(path) != Some(file) {
         return Err(Error::InvalidPath(path.into()));
     }
+    let key = path.canonicalize().map_err(guard::store_io)?;
+    if let Some(pool) = registered(&key) {
+        return if pool.file == file { Ok(()) } else { Err(Error::InvalidPath(path.into())) };
+    }
+    let owner = guard::acquire(&key)?;
+    let wal = wal::Monitor::open(&key, file)?;
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if pools.get(path).is_none_or(|p| p.file != file) {
-        pools.insert(
-            path.into(),
-            Arc::new(Pool {
-                file,
-                state: Default::default(),
-                ready: Condvar::new(),
-            }),
-        );
+    let pool = pools.entry(key.clone()).or_insert_with(|| {
+        Arc::new(Pool {
+            path: key,
+            file,
+            state: Default::default(),
+            ready: Condvar::new(),
+            wal,
+            _owner: Some(owner),
+        })
+    });
+    if pool.file != file {
+        return Err(Error::InvalidPath(path.into()));
+    }
+    drop(pools);
+    wal::watch();
+    Ok(())
+}
+
+pub(super) fn check_durable(path: &Path) -> std::io::Result<()> {
+    if let Some(pool) = registered(path)
+        && !pool.wal.ready(&pool.path)
+    {
+        return Err(std::io::Error::other(pool.wal.unavailable()));
     }
     Ok(())
 }
@@ -132,13 +178,7 @@ struct Sqlite(Option<Arc<Pool>>);
 pub(crate) fn store(
     path: &Path,
 ) -> impl AuthorityStore<Read = Writer, Write = Reservation, Error = Error> + use<> {
-    Sqlite(
-        POOLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(path)
-            .cloned(),
-    )
+    Sqlite(registered(path))
 }
 
 fn busy() -> Error {
@@ -234,7 +274,7 @@ fn admission_preserves_the_original_budget_and_queue_order() {
 
 impl Sqlite {
     #[track_caller]
-    fn reserve(&self, role: Role, wait: Wait) -> Result<Reservation> {
+    fn reserve(&self, role: Role, wait: Wait, report_busy: bool) -> Result<Reservation> {
         let site = std::panic::Location::caller();
         let start = Instant::now();
         let Some(pool) = &self.0 else {
@@ -266,7 +306,7 @@ impl Sqlite {
                     break;
                 }
                 Admission::Reject => {
-                    if role == Role::Writer {
+                    if role == Role::Writer && report_busy {
                         state.stats.writer_try_busy += 1;
                         *state.writer_try_busy_by_site.entry(site).or_default() += 1;
                         let count = state.stats.writer_try_busy;
@@ -322,11 +362,11 @@ impl AuthorityStore for Sqlite {
     type Error = Error;
     #[track_caller]
     fn reader(&self, path: &Path, wait: Wait) -> Result<Writer> {
-        self.reserve(Role::Reader, wait)?.open(path)
+        self.reserve(Role::Reader, wait, true)?.open(path)
     }
     #[track_caller]
     fn writer(&self, wait: Wait) -> Result<Reservation> {
-        self.reserve(Role::Writer, wait)
+        self.reserve(Role::Writer, wait, true)
     }
     #[cfg(test)]
     fn stats(&self) -> Option<Stats> {
@@ -360,7 +400,18 @@ impl Reservation {
         let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
         remaining()?;
         let read = self.role == Role::Reader;
+        let owner = if !read && self.pool.is_none() {
+            Some(guard::acquire(path)?)
+        } else {
+            None
+        };
         let cached = if let Some(pool) = &self.pool {
+            if !pool.wal.ready(&pool.path) {
+                if read {
+                    return Err(pool.wal.unavailable());
+                }
+                pool.wal.repair(pool)?;
+            }
             if identity(path) != Some(pool.file) {
                 return Err(Error::InvalidPath(path.into()));
             }
@@ -395,6 +446,7 @@ impl Reservation {
                         OpenFlags::SQLITE_OPEN_READ_WRITE
                     },
                 )?;
+                files::keep_wal(&db)?;
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
                     wal::defer(&db);
@@ -417,17 +469,19 @@ impl Reservation {
         remaining()?;
         let db = Writer::configure(db, version)?;
         db.busy_timeout(remaining()?)?;
-        if self
-            .pool
-            .as_ref()
-            .is_some_and(|p| identity(path) != Some(p.file))
-        {
-            return Err(Error::InvalidPath(path.into()));
+        if let Some(pool) = &self.pool {
+            if !pool.wal.ready(&pool.path) {
+                return Err(pool.wal.unavailable());
+            }
+            if identity(path) != Some(pool.file) {
+                return Err(Error::InvalidPath(path.into()));
+            }
         }
         Ok(Writer {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
+                _owner: owner,
             },
         })
     }
@@ -477,12 +531,14 @@ impl Drop for Reservation {
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
+    _owner: Option<Arc<std::fs::File>>,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
+            _owner: None,
         }
     }
 }
@@ -514,6 +570,13 @@ impl Drop for Lease {
             return;
         }
         if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
+            return;
+        }
+        if !pool.wal.ready(&pool.path) {
+            drop(db);
+            if permit.role == Role::Writer && !std::thread::panicking() {
+                let _ = pool.wal.repair(pool);
+            }
             return;
         }
         if std::thread::panicking() || !db.is_autocommit() || super::durability::wait_again(&db).is_err() {
@@ -609,9 +672,12 @@ fn opening_site_counts_only_real_opens() {
 #[test]
 fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
     let pool = Arc::new(Pool {
+        path: PathBuf::new(),
         file: (0, 0),
         state: Default::default(),
         ready: Condvar::new(),
+        wal: wal::Monitor::unwatched(),
+        _owner: None,
     });
     let store = Sqlite(Some(pool.clone()));
     let first = store.writer(Wait::Try).unwrap();
@@ -620,7 +686,7 @@ fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
             .writer(Wait::bounded(Duration::from_millis(1)))
             .is_err()
     );
-    assert!(store.reserve(Role::Reader, Wait::Try).is_ok());
+    assert!(store.reserve(Role::Reader, Wait::Try, true).is_ok());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for id in 1..=2 {

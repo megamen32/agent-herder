@@ -40,6 +40,8 @@ pub(crate) use test_support::v4_fixture;
 pub(crate) mod slow_disk;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+mod authority_wal_test;
 
 
 pub(crate) mod change_signal;
