@@ -69,6 +69,10 @@ fn morning_using_reads(
         for call in calls {
             let value = match (call.kind.as_str(), call.args["tool"].as_str()) {
                 ("now", _) => json!(at),
+                ("decide", _) => {
+                    assert_eq!(call.args["name"], "grepmesh_discovery_v1");
+                    super::super::grepmesh_discovery::plan(&call.args["args"]).unwrap()
+                }
                 ("state.get", _) => Value::Null,
                 ("state.set", _) => {
                     saved = call.args["key"].as_str().unwrap().to_owned();

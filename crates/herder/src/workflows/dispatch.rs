@@ -201,9 +201,14 @@ impl WorkflowApplication {
                         let before = journal.len();
                         match dispatch_decide::dispatch(&call.kind, &call.args) {
                             Dispatch::Decide => {
-                                // Old saved recipes can still resume with a pending decision.
-                                let entry = JournalValue::Err {
-                                    ok: false, error: "unknown decision".into(), rev: 0, issued_rev: 0,
+                                let result = match call.args["name"].as_str() {
+                                    Some("grepmesh_discovery_v1") => super::grepmesh_discovery::plan(&call.args["args"]),
+                                    // Preserve the error for old recipes and unknown decision names.
+                                    _ => Err("unknown decision".into()),
+                                };
+                                let entry = match result {
+                                    Ok(value) => JournalValue::Ok { ok: true, value, rev: 0, issued_rev: 0 },
+                                    Err(error) => JournalValue::Err { ok: false, error, rev: 0, issued_rev: 0 },
                                 };
                                 stamp_journal(&mut journal, call, entry);
                                 changed = true;

@@ -1,7 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import main, { continuation, iso, jobCostLines, on, reason, superseded } from '../crates/herder/workflows/daily-check.js';
 
+// Model only the healthy decision for tests unrelated to discovery. The Rust
+// planner is tested independently and used by the engine's daily-check tests.
+beforeEach(() => vi.stubGlobal('decide', async (_name:string, {fleet,servers}:any) => ({
+  peers:fleet.host_status.map((h:any)=>h.host_id).filter((id:string)=>!servers.includes(id)),
+  offline:[], failures:[], unaccounted:false,
+})));
 afterEach(() => vi.unstubAllGlobals());
 test('one item per open fault, independent probes and a letter even on recovery', async () => {
   expect(on.cron).toBe('0 6 * * *');
@@ -295,3 +301,49 @@ async function regressionMorning({at=1800000000000,items=[],failed=[],recovery=[
   });
   return {report:await main(),letters,calls};
 }
+
+test('an accounted partial discovery searches the reachable peers and names the powered-off Mac in the report', async () => {
+  const linux = ['server-100','server-44','server-88'], peers = ['archive','mac-mini','yadisk'];
+  const offline = {id:'mac-intel-node',reason:'connect; io_kind=ConnectionRefused; errno=111'};
+  const status = (ids:string[])=>ids.map(host_id=>({host_id,ok:true,state:'ok'}));
+  const fleet = {partial:true,host_status:[
+    ...status([...linux,...peers]), {host_id:offline.id,ok:false,state:'failed',error:offline.reason},
+  ]};
+  const decide = vi.fn(async () => ({peers,offline:[offline],failures:[],unaccounted:false}));
+  vi.stubGlobal('decide',decide);
+  const {report,letters,calls} = await regressionMorning({mesh:(tool,args)=>{
+    if (tool==='list_locations') return fleet;
+    return {state:'complete',host_status:status(args.hosts)};
+  }});
+  expect(decide).toHaveBeenCalledWith('grepmesh_discovery_v1',{fleet,servers:linux,expectedOffline:offline.id});
+  expect(report.metrics).toMatchObject({hosts:7,meshFailures:0,meshPartial:0});
+  expect(report.faults).toEqual({});
+  expect(letters[0]).toContain(`GrepMesh: ${offline.id} intentionally offline (${offline.reason})`);
+  expect(letters[0]).toContain('faults: none');
+  expect(calls.filter(([tool])=>tool==='search')).toEqual([
+    ['search',{hosts:linux,roots:['/etc'],path_globs:['**/hosts'],query:'localhost',mode:'literal',max_matches:3,wait_ms:3000}],
+    ['search',{hosts:peers,query:'nightly-live-path.ts',mode:'literal',max_matches:3,wait_ms:3000}],
+  ]);
+});
+
+test.each(['missing host status','search exception'])('discovery and search diagnostics survive: %s', async why => {
+  const peer = 'unplanned-peer';
+  const failure = {id:peer,reason:'peer unavailable',partial:false};
+  vi.stubGlobal('decide',async () => ({peers:[peer],offline:[],failures:[failure],unaccounted:false}));
+  const {report} = await regressionMorning({mesh:(tool,args)=>{
+    if (tool==='list_locations') return {partial:true,host_status:[{host_id:peer,ok:false,state:'failed',error:failure.reason}]};
+    if (args.query==='localhost') return {state:'complete',host_status:args.hosts.map((host_id:string)=>({host_id,ok:true,state:'ok'}))};
+    if (why==='search exception') throw Error(why);
+    return {state:'complete',host_status:[]};
+  }});
+  expect(report.faults.grepmesh).toBeUndefined();
+  expect(report.faults.meshFailures).toBe(`meshFailures: ${peer} (${failure.reason}; ${why})`);
+});
+
+test('partial discovery with no accountable failed row is still a fault', async () => {
+  vi.stubGlobal('decide',async () => ({peers:['archive'],offline:[],failures:[],unaccounted:true}));
+  const {report,calls} = await regressionMorning();
+  expect(report.faults.grepmesh).toContain('unaccounted partial discovery');
+  expect(report.metrics).toMatchObject({hosts:4,meshFailures:0});
+  expect(calls.filter(([tool])=>tool==='search')).toHaveLength(4);
+});
