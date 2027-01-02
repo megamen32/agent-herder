@@ -17,7 +17,7 @@ pub(in crate::application::coordination) struct Slots {
     /// Unix seconds of the decision.
     now: i64,
     /// Items the members of the mail still take. They cost no account and no number.
-    member_room: usize,
+    member_room: Option<BTreeMap<String, usize>>,
 }
 
 /// Over this share of its short (5 h) window an account takes no new item, so that the work
@@ -185,7 +185,7 @@ impl Slots {
             .collect();
         let paced = Pace::with_targets(models, &limits, now, targets);
         let pace = (models.by_mark || paced.has_targets()).then_some(paced);
-        Self { limits, left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: 0 }
+        Self { limits, left, refused: Vec::new(), pace, answered: BTreeSet::new(), now, member_room: None }
     }
 
     /// Reads which places refused the sign-in lately; `fitting` passes them over.
@@ -203,17 +203,34 @@ impl Slots {
         Ok(&self.refused)
     }
 
-    pub(in crate::application::coordination) fn free_members(&mut self, room: usize) {
-        self.member_room = room;
+    pub(in crate::application::coordination) fn free_members(&mut self, room: BTreeMap<String, usize>) {
+        self.member_room = Some(room);
     }
 
     pub(super) fn members_free(&self) -> bool {
-        self.member_room > 0
+        self.member_room.as_ref().is_some_and(|room| room.values().any(|left| *left > 0))
+    }
+
+    /// Keep a single reserved member, so concurrent starts cannot take each other's places.
+    /// The least loaded eligible member wins, in route order on a tie.
+    pub(super) fn member_route(&self, mut route: Vec<Place>) -> Vec<Place> {
+        let Some(room) = &self.member_room else { return route };
+        let prefix = route.iter().take_while(|place| !place.members.is_empty());
+        let chosen = prefix.flat_map(|place| &place.members)
+            .filter_map(|member| room.get(member).filter(|left| **left > 0).map(|left| (member, left)))
+            .min_by_key(|(_, left)| std::cmp::Reverse(**left))
+            .map(|(member, _)| member.clone());
+        route.retain(|place| place.members.is_empty());
+        if let Some(member) = chosen {
+            route.insert(0, Place { instance: String::new(), model: None, members: vec![member] });
+        }
+        route
     }
 
     /// Whether this start goes to a member of the mail that has room for it.
     pub(super) fn by_member(&self, route: &[Place]) -> bool {
-        self.member_room > 0 && route.first().is_some_and(|place| !place.members.is_empty())
+        route.first().and_then(|place| place.members.first())
+            .and_then(|member| self.member_room.as_ref()?.get(member)).is_some_and(|left| *left > 0)
     }
 
     /// Whether an item in work only waits for the merge of its PR and so takes no place.
@@ -317,7 +334,11 @@ impl Slots {
 
     /// A start takes a slot of the first model it can reach, also behind members of the mail.
     pub(super) fn take(&mut self, route: &[Place]) {
-        if self.by_member(route) { self.member_room -= 1; return; }
+        if let Some(left) = route.first().and_then(|first| first.members.first())
+            .and_then(|member| self.member_room.as_mut()?.get_mut(member)).filter(|left| **left > 0) {
+            *left -= 1;
+            return;
+        }
         let first = route.iter().find(|place| place.members.is_empty());
         self.charge(first.map(|place| place.model.as_deref().unwrap_or(&place.instance)));
     }

@@ -679,6 +679,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
                 let mut held = Vec::new();
+                let mut projects = Vec::new();
                 for topic in &hand_out::fair(topics, ctx.now_ms) {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
                     let Some(path) = store.topic_path(topic) else { continue };
@@ -689,13 +690,20 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     };
                     held.extend(hand_out::held(&channel, topic));
                     if parallel == 0 { continue; }
-                    let resolve = |models: &WorkerModels, topic: &str, task: &Task| {
-                        folders.find(models, topic, task.cwd.as_deref())
-                            .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
-                    };
                     let fitting = lessons::fitting(topic, lessons::read(topic), &common);
-                    start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), &fitting, &mut slots));
+                    projects.push((topic.clone(), channel, parallel, fitting, (0, false)));
+                }
+                let resolve = |models: &WorkerModels, topic: &str, task: &Task| {
+                    folders.find(models, topic, task.cwd.as_deref())
+                        .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
+                };
+                for urgent in [true, false] {
+                    for (topic, channel, parallel, fitting, prior) in &mut projects {
+                        let (batch, used) = hand_out::startable_pass(resolve, channel, topic, &models, *parallel,
+                            ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), fitting, &mut slots, Some(urgent), *prior);
+                        *prior = (used, batch.iter().any(|item| item.planner));
+                        start.extend(batch);
+                    }
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
             }

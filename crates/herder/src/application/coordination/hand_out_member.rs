@@ -9,9 +9,10 @@ use super::take;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// Thirty minutes to take an item, then 45 without
+/// Thirty minutes to take an ordinary item, two when forced, then 45 without
 /// any movement. A run may pass shorter ones (tests).
 pub const TAKE_MS: i64 = 30 * 60_000;
+pub const URGENT_TAKE_MS: i64 = 2 * 60_000;
 pub const QUIET_MS: i64 = 45 * 60_000;
 
 /// What herder knows of one member of a place.
@@ -35,8 +36,8 @@ pub fn pick(seen: &[Seen]) -> Option<&Seen> {
 }
 
 /// Pure: how many further items the free members take.
-pub fn room(seen: &[Seen]) -> usize {
-    seen.iter().filter(|seen| seen.why.is_none()).map(|seen| EACH.saturating_sub(seen.held)).sum()
+pub fn room(seen: &[Seen]) -> std::collections::BTreeMap<String, usize> {
+    seen.iter().filter(|seen| seen.why.is_none()).map(|seen| (seen.id.clone(), EACH.saturating_sub(seen.held))).collect()
 }
 
 /// Items a member holds at once: the Dots work several threads beside each other.
@@ -155,8 +156,9 @@ pub fn step(task: Option<&Task>, letters: &Channel, given: &Given<'_>, now_ms: i
         GoalState::Done => Step::Done { pr: pr(&said), note: said },
         GoalState::Blocked | GoalState::Cancelled => back(format!("{member} could not do it: {said}")),
         GoalState::Open if answered.is_none() => {
-            let minutes = given.take_ms / 60_000;
-            if now_ms - given.given_ms >= given.take_ms { back(format!("{member} did not take it within {minutes} minutes.")) } else { Step::Wait }
+            let take_ms = if task.urgent { given.take_ms.min(URGENT_TAKE_MS) } else { given.take_ms };
+            let minutes = take_ms / 60_000;
+            if now_ms - given.given_ms >= take_ms { back(format!("{member} did not take it within {minutes} minutes.")) } else { Step::Wait }
         }
         GoalState::Open | GoalState::Active => {
             let last = (now_ms - quiet_for(task, now_ms)).max(answered.unwrap_or(i64::MIN)).max(given.given_ms);

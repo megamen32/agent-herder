@@ -503,6 +503,7 @@ test.each([
   ["the order of the start wins", [maha, pro], [pro, maha], [maha, pro]],
   ["a place the kind refuses is gone", [maha, dot, pro], [pro, dot], [dot, pro]],
   ["null fields equal missing ones", [dot], [{ instance: null, model: null, members: ["dot"] }], [dot]],
+  ["the reserved member stays if its group is allowed", [dot], [{ members: ["other", "dot"] }], [dot]],
   ["other members are another place", [dot], [{ members: ["other"] }], []],
   ["a repeated place stays as often as the start has it", [maha, maha], [maha], [maha, maha]],
   ["nothing in common", [maha], [pro], []],
