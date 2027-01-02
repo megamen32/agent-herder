@@ -216,22 +216,21 @@ pub fn refused_model(models: &WorkerModels, topic: &str, model: &str) -> bool {
         .any(|(instance, _)| !takes(models, topic, instance, Some(model)))
 }
 
-/// The repository of a linked worktree, from the text of its `.git` file.
-fn main_repository(git_file: &str) -> Option<PathBuf> {
-    let git = git_file.trim().strip_prefix("gitdir:")?.trim();
+/// The repository of a linked worktree, from its absolute git directory.
+fn main_repository(git: &str) -> Option<PathBuf> {
     let (main, _) = git.split_once("/.git/worktrees/").or_else(|| git.split_once(".git/worktrees/"))?;
-    Some(PathBuf::from(main)).filter(|path| !path.as_os_str().is_empty())
+    Some(PathBuf::from(main)).filter(|path| path.is_absolute())
 }
 
 fn worktree_repository(root: &Path, git_file: &str) -> Option<PathBuf> {
-    let main = main_repository(git_file)?;
+    let git = git_file.trim().strip_prefix("gitdir:")?.trim();
     // Relative gitdir entries are resolved from the directory containing
-    // the .git file, not Herder's process cwd. Canonicalize the local repo
-    // so restrictions also match an exact configured folder path.
-    if main.is_absolute() {
-        Some(main)
+    // the .git file, not Herder's process cwd. Resolve the Git metadata
+    // directory before extracting the project path (also for bare repos).
+    if Path::new(git).is_absolute() {
+        main_repository(git)
     } else {
-        root.join(main).canonicalize().ok()
+        main_repository(root.join(git).canonicalize().ok()?.to_str()?)
     }
 }
 
@@ -407,10 +406,10 @@ mod tests {
     #[test]
     fn a_worktree_names_its_repository() {
         for (text, expected) in [
-            ("gitdir: /w/broker/.git/worktrees/peers\n", Some("/w/broker")),
-            ("gitdir: /w/broker.git/worktrees/peers", Some("/w/broker")),
-            ("gitdir: ../films/.git/worktrees/peers", Some("../films")),
-            ("gitdir: ../.git/modules/x", None),
+            ("/w/broker/.git/worktrees/peers", Some("/w/broker")),
+            ("/w/broker.git/worktrees/peers", Some("/w/broker")),
+            ("../films/.git/worktrees/peers", None),
+            ("../.git/modules/x", None),
             ("", None),
         ] {
             assert_eq!(main_repository(text), expected.map(PathBuf::from), "{text}");
