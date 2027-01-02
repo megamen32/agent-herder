@@ -68,27 +68,53 @@ fn valid_path(path: &str) -> bool {
     !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
 }
 
+fn managed_python_patch(name: &str, version: &str, platform: &str) -> Option<u32> {
+    let (release, abi) = name.strip_prefix("cpython-")?.split_once(platform)?;
+    if abi.is_empty() {
+        return None;
+    }
+    match release.strip_prefix(version)? {
+        "" => Some(0), // uv's optional minor-version symlink
+        suffix => {
+            let patch = suffix.strip_prefix('.')?;
+            if !patch.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            patch.parse().ok()
+        }
+    }
+}
+
 // Some deployed Ubuntu hosts still ship Python 3.10 as `python3`. Pick an
 // installed 3.11+ interpreter without executing a project's shim or using uv
 // to download anything during a hook.
 fn python_in(managed: Option<&Path>) -> Option<std::path::PathBuf> {
-    let managed = managed.filter(|path| path.is_absolute());
+    let managed: Vec<_> = managed
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.read_dir().ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect();
+    let platform = format!("-{}-{}-", std::env::consts::OS, std::env::consts::ARCH);
     for minor in (11..=15).rev() {
         let version = format!("3.{minor}");
+        let executable = format!("python{version}");
         for root in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
-            let path = Path::new(root).join(format!("python{version}"));
+            let path = Path::new(root).join(&executable);
             if path.is_file() {
                 return Some(path);
             }
         }
-        let platform = format!("-{}-{}-", std::env::consts::OS, std::env::consts::ARCH);
-        let prefix = format!("cpython-{version}{platform}");
-        if let Some(path) = managed
-            .map(|dir| {
-                dir.join(prefix + "gnu")
-                    .join(format!("bin/python{version}"))
+        if let Some((_, path)) = managed
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let patch = managed_python_patch(name.to_str()?, &version, &platform)?;
+                let path = entry.path().join("bin").join(&executable);
+                path.is_file().then_some((patch, path))
             })
-            .filter(|path| path.is_file())
+            .max()
         {
             return Some(path);
         }
@@ -234,6 +260,26 @@ pub(super) fn hook(input: &Value, deadline: Instant) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uv_python_directory_names_accept_full_patch_versions_and_aliases() {
+        for (name, expected) in [
+            ("cpython-3.11-linux-x86_64-gnu", Some(0)),
+            ("cpython-3.11.9-linux-x86_64-gnu", Some(9)),
+            ("cpython-3.11.15-linux-x86_64-gnu", Some(15)),
+            ("cpython-3.110.15-linux-x86_64-gnu", None),
+            ("cpython-3.11.15-linux-aarch64-gnu", None),
+            ("cpython-3.11.15-linux-x86_64-", None),
+            ("cpython-3.11.15rc1-linux-x86_64-gnu", None),
+            ("pypy-3.11.15-linux-x86_64-gnu", None),
+        ] {
+            assert_eq!(
+                managed_python_patch(name, "3.11", "-linux-x86_64-"),
+                expected,
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn only_native_edit_paths_are_candidates() {
