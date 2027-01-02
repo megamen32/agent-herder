@@ -66,12 +66,12 @@ fn cron_claim_is_fenced_against_concurrent_definition_edit() {
             .save_source("sample", &format!("{source}\n// edited"), Some(definition.revision))
             .unwrap();
     });
-    let occurrence = repo.claim_due_cron(due).unwrap().remove(0);
+    let occurrence = repo.claim_due_cron(due, |_| true).unwrap().remove(0);
     claimed.send(()).unwrap();
     writer.join().unwrap();
     let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
     repo.admit_cron(&occurrence, &jobs, |_| panic!("admitted edited source")).unwrap();
-    let edited_occurrence = repo.claim_due_cron(due).unwrap().remove(0);
+    let edited_occurrence = repo.claim_due_cron(due, |_| true).unwrap().remove(0);
     repo.admit_cron(&edited_occurrence, &jobs, |_| Ok(cron_test_run(&occurrence))).unwrap();
     assert_eq!(repo.list_automations(Some("sample")).unwrap()[0].last_run_id, None);
 

@@ -25,13 +25,18 @@ pub(super) fn scheduled_definition<'a>(
 }
 
 impl WorkflowRepository {
-    pub(super) fn claim_due_cron(&self, now: u64) -> io::Result<Vec<CronOccurrence>> {
+    pub(super) fn claim_due_cron(
+        &self,
+        now: u64,
+        eligible: impl Fn(&str) -> bool,
+    ) -> io::Result<Vec<CronOccurrence>> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let file = self.read()?;
         let mut due = Vec::new();
         for automation in &file.automations {
             if let Some((scheduled_at, definition)) = scheduled_definition(automation, &file.workflows, now)
                 && scheduled_at <= now
+                && eligible(&definition.name)
             {
                 due.push(CronOccurrence {
                     automation_ref: automation.automation_ref.clone(),

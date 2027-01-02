@@ -427,7 +427,13 @@ impl WorkflowApplication {
 
     pub(super) fn tick_cron_automations_at(&self, now: u64) {
         if self.host.is_none() { return; }
-        let due = match self.workflows.claim_due_cron(now) {
+        // The schedule is shared by the mounted profiles; only the designated
+        // profile may consume a slot for memory maintenance.
+        #[cfg(unix)]
+        let eligible = |name: &str| memory_tidy::allows_cron_on(name, self.owner_instance());
+        #[cfg(not(unix))]
+        let eligible = |_: &str| true;
+        let due = match self.workflows.claim_due_cron(now, eligible) {
             Ok(due) => due,
             Err(error) => {
                 eprintln!("cron schedule read failed: {error}");

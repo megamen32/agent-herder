@@ -46,7 +46,7 @@ async fn cron_and_manual_admissions_are_disjoint() {
     let due = unix_ms();
     file.automations[0].next_fire_at_ms = Some(due);
     app.workflows.write(&file).unwrap();
-    let occurrence = app.workflows.claim_due_cron(due).unwrap().remove(0);
+    let occurrence = app.workflows.claim_due_cron(due, |_| true).unwrap().remove(0);
     let event = occurrence.event();
     let manual = app.admit_workflow_run("sample".into(), source.into(), event.clone(), None, None, None).unwrap();
     app.tick_cron_automations();
@@ -56,6 +56,39 @@ async fn cron_and_manual_admissions_are_disjoint() {
     assert_eq!(app.admit_workflow_run("sample".into(), source.into(), event, None, None, None).unwrap().id, manual.id);
     assert_eq!(terminal(&app, &cron_id).await.result, Some(json!(42)));
     assert_eq!(terminal(&app, &manual.id).await.result, Some(json!(42)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_cron_slot_for_memory_is_admitted_by_open_code_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let child = Arc::new(FakeChild(Arc::new(AtomicUsize::new(0))));
+    let codex = support::hosted_on(directory.path(), child.clone(), "codex-local");
+    let opencode = support::hosted_on(directory.path(), child, "opencode-noticeplace-local");
+
+    // Exercise scheduling and executor binding without reading real memory.
+    let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
+    opencode.workflows.save_source(memory_tidy::NAME, source, Some(0)).unwrap();
+    let mut file = opencode.workflows.read_to_change().unwrap();
+    let due = unix_ms();
+    file.automations[0].next_fire_at_ms = Some(due);
+    opencode.workflows.write(&file).unwrap();
+
+    codex.tick_cron_automations_at(due);
+    let unchanged = codex.workflows.list_automations(Some(memory_tidy::NAME)).unwrap().remove(0);
+    assert_eq!(unchanged.next_fire_at_ms, Some(due));
+    assert!(unchanged.last_run_id.is_none());
+    assert!(unchanged.diagnostic.is_none());
+    assert!(codex.jobs.list().unwrap().is_empty());
+
+    opencode.tick_cron_automations_at(due);
+    let admitted = opencode.workflows.list_automations(Some(memory_tidy::NAME)).unwrap().remove(0);
+    let id = admitted.last_run_id.unwrap();
+    let run = opencode.jobs.get(&id).unwrap().unwrap();
+    assert_eq!(WorkflowApplication::job_owner(&run), Some("opencode-noticeplace-local"));
+    assert_eq!(admitted.last_fired_at_ms, Some(due));
+    assert!(admitted.next_fire_at_ms.unwrap() > due);
+    assert_eq!(terminal(&opencode, &id).await.result, Some(json!(42)));
 }
 
 #[test]
@@ -398,7 +431,7 @@ fn cron_receipt_is_persisted_even_if_next_schedule_fails() {
     let repo = WorkflowRepository::open(&path).unwrap();
     repo.save_source("sample", "export const on = {cron: '* * * * *'}; async function main() {}", Some(0)).unwrap();
     let due = repo.list_automations(Some("sample")).unwrap()[0].next_fire_at_ms.unwrap();
-    let occurrence = repo.claim_due_cron(due).unwrap().remove(0);
+    let occurrence = repo.claim_due_cron(due, |_| true).unwrap().remove(0);
     let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
     let admissions = std::cell::Cell::new(0);
     repo.admit_cron_with_next_fire(&occurrence, &jobs, |_| {
@@ -418,7 +451,7 @@ fn cron_receipt_is_persisted_even_if_next_schedule_fails() {
     let reopened = WorkflowRepository::open(path).unwrap();
     let saved = reopened.list_automations(Some("sample")).unwrap().remove(0);
     assert_eq!((saved.last_fired_at_ms, saved.last_run_id.as_deref()), (Some(due), Some("run")));
-    assert!(reopened.claim_due_cron(due).unwrap().is_empty());
+    assert!(reopened.claim_due_cron(due, |_| true).unwrap().is_empty());
 }
 
 #[test]
@@ -479,6 +512,6 @@ async fn cron_due_is_not_lost_before_run_admission() {
     let source = "export const on = {cron: '* * * * *'}; async function main() {}";
     repo.save_source("sample", source, Some(0)).unwrap();
     let scheduled = repo.list_automations(Some("sample")).unwrap()[0].next_fire_at_ms.unwrap();
-    assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
-    assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
+    assert_eq!(repo.claim_due_cron(scheduled, |_| true).unwrap().len(), 1);
+    assert_eq!(repo.claim_due_cron(scheduled, |_| true).unwrap().len(), 1);
 }

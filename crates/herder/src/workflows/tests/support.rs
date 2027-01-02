@@ -51,6 +51,14 @@ pub(super) fn principal() -> ConnectionIdentity {
 }
 
 pub(super) fn hosted(directory: &Path, deliver: Arc<dyn ApplicationPort>) -> Arc<WorkflowApplication> {
+    hosted_on(directory, deliver, "test-instance")
+}
+
+pub(super) fn hosted_on(
+    directory: &Path,
+    deliver: Arc<dyn ApplicationPort>,
+    instance: &str,
+) -> Arc<WorkflowApplication> {
     Arc::new(
         WorkflowApplication::open(&directory.join("owner.db"))
             .unwrap()
@@ -62,7 +70,7 @@ pub(super) fn hosted(directory: &Path, deliver: Arc<dyn ApplicationPort>) -> Arc
                 mcp: RelayLink::off(RelayOffReason::NoPin),
                 callback: None,
                 reader: Arc::new(NoCompletion),
-                instance_ref: "test-instance".into(),
+                instance_ref: instance.into(),
                 cwd: directory.to_string_lossy().into_owned(),
                 reads: OnceLock::new(),
             }),

@@ -9,11 +9,11 @@
         let mut file = app.workflows.read_to_change().unwrap();
         file.automations[0].next_fire_at_ms = Some(due);
         app.workflows.write(&file).unwrap();
-        let occurrence = app.workflows.claim_due_cron(due).unwrap().remove(0);
+        let occurrence = app.workflows.claim_due_cron(due, |_| true).unwrap().remove(0);
         app.workflows.admit_cron(&occurrence, &app.jobs, |_| Err("workflow_compile_failed: compiler unavailable".into())).unwrap();
         drop(app);
         let app = WorkflowApplication::open(&database).unwrap();
-        assert_eq!(app.workflows.claim_due_cron(due).unwrap().len(), 1);
+        assert_eq!(app.workflows.claim_due_cron(due, |_| true).unwrap().len(), 1);
         let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
         assert_eq!(automation.diagnostic.as_deref(), Some("workflow_compile_failed: compiler unavailable"));
         assert_eq!(automation.next_fire_at_ms, Some(due));
