@@ -267,4 +267,24 @@ mod tests {
         assert_eq!(shown(vec![item_letter(1, true, "x".repeat(1000)), item_letter(2, true, "y".repeat(1000))]).given, [1,2], "both offers are shown when they fit");
     }
 
+    #[test]
+    fn a_wake_with_oversize_quoted_item_still_reaches_the_reader() {
+        let lines = "x\n".repeat(7000);
+        assert!(lines.len() <= FULL_CHARS);
+        let next = "😀".repeat(4096);
+        let Notice { text, given } = shown(vec![
+            letter(1, Some(Tag::Important), "a".repeat(9000)),
+            item_letter(2, true, lines),
+            item_letter(3, true, next.clone()),
+            letter(4, Some(Tag::Report), "😀".repeat(2500)),
+        ]);
+        assert!(crate::domain::attachment::browser_message_fits(&text),
+            "the whole wake must fit, got {} UTF-16 units", text.encode_utf16().count());
+        assert_eq!(given, [3], "the next deliverable handout gets priority");
+        assert!(text.contains(&next));
+        assert!(text.contains("#2 from a2 [important]"));
+        assert!(text.contains("Read: mailbox_read"));
+        assert!(text.contains("#4 from a4 [report]"));
+    }
+
 }
