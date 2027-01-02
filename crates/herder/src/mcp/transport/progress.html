@@ -134,26 +134,12 @@ function plural(n, one, few, many) {
 const about = r => [r.topic, /[а-яё]/i.test(r.what || "") ? r.what : /[а-яё]/i.test(r.title || "") ? "" : r.id, "ждёт " + r.age].filter(Boolean).join(" · ");
 const hasHolder = t => !!(t.assignee || t.session_id);
 const isLimb = t => !!(t.level || t.need || ["branch", "decide"].includes(t.standing));
-/* Название одной строкой: адреса GitHub — «проект #номер», машинные заголовки пастуха по-русски, не длиннее 90 знаков. */
-function plainTitle(raw) {
-  const url = /https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/(pull|issues|actions\/runs)\/(\d+)\S*/g;
-  let text = String(raw || "").trim()
-    .replace(/^This pull request is finished but cannot be merged:\s*(\S+).*$/i, "PR не сливается: $1")
-    .replace(/^The check "([^"]+)" of [\w.-]+\/([\w.-]+) fails on the branch ([\w./-]+?):?(\s.*)?$/i, "$2: проверка «$1» падает на $3")
-    .replace(url, (all, repo, kind, n) => kind === "actions/runs" ? repo + ": проверка" : repo + " #" + n);
-  if (text.length <= 90) return text;
-  const first = /^(.{12,}?[.!?;])\s/.exec(text)?.[1].replace(/[.;]$/, "");
-  if (first && first.length <= 90) return first;
-  const cut = text.slice(0, 90), at = cut.lastIndexOf(" ");
-  return (at > 40 ? cut.slice(0, at) : cut) + "…";
-}
 function itemLabel(t) {
   const full = String(t.text || "").trim();
   const line = String(t.title || "").trim() || (full.replace(/^\s*(Goal|Цель):\s*/i, "").split("\n").find(x => x.trim()) || "").trim();
   const split = /^(.*[а-яё].*?[.!?])\s+(?=[A-Z][a-z]+\b)/i.exec(line);
   const raw = split?.[1] || line, title = plainTitle(raw);
-  const detail = [split && t.title ? line : title !== raw && !full.includes(raw) ? raw : "",
-    full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
+  const detail = [split && t.title ? line : title !== raw && !full.includes(raw) ? raw : "", full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
   return { ...(t.title ? { title, what: "" } : { what: title }), detail };
 }
 const blockedText = t => ({

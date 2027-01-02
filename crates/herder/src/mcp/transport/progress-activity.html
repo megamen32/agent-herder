@@ -64,6 +64,20 @@ function activity(goals, tasks, now) {
   done.sort((a, b) => time(b.at) - time(a.at));
   return { live, done, mirrored };
 }
+/* title:start — Название одной строкой: адреса GitHub — «проект #номер», машинные заголовки пастуха по-русски, не длиннее 90 знаков. */
+function plainTitle(raw) {
+  const url = /https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/(pull|issues|actions\/runs)\/(\d+)\S*/g;
+  let text = String(raw || "").trim()
+    .replace(/^This pull request is finished but cannot be merged:\s*(\S+).*$/i, "PR не сливается: $1")
+    .replace(/^The check "([^"]+)" of [\w.-]+\/([\w.-]+) fails on the branch ([\w./-]+?):?(\s.*)?$/i, "$2: проверка «$1» падает на $3")
+    .replace(url, (all, repo, kind, n) => kind === "actions/runs" ? repo + ": проверка" : repo + " #" + n);
+  if (text.length <= 90) return text;
+  const first = /^(.{12,}?[.!?;])\s/.exec(text)?.[1].replace(/[.;]$/, "");
+  if (first && first.length <= 90) return first;
+  const cut = text.slice(0, 90), at = cut.lastIndexOf(" ");
+  return (at > 40 ? cut.slice(0, at) : cut) + "…";
+}
+/* title:end */
 /* Треды и спутники дота (имя-dot-…, имя-dot/…) стоят под ним; разовые исполнители (…-job-<хэш>) одним узлом. */
 const executorOf = from => {
   const full = String(from || "");

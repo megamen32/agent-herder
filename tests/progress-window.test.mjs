@@ -4,7 +4,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 const html = readFileSync(new URL("../crates/herder/src/mcp/transport/progress.html", import.meta.url), "utf8");
-const pure = html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
+/* Названия дел (plainTitle) живут в продолжении страницы: строки её зовут. */
+const titleFn = "/*" + readFileSync(new URL("../crates/herder/src/mcp/transport/progress-activity.html", import.meta.url), "utf8")
+  .split("/* title:start")[1].split("/* title:end */")[0];
+const pure = titleFn + html.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
 const page = new Function(`${pure};return{view,headline,doneToday,plural,ago,hostsOf,dataOf,once,about,trouble}`)();
 
 const now = Date.parse("2026-12-28T18:00:00Z");
@@ -440,7 +443,7 @@ test("threads of a Dot stand under it, Dots come first, owner-quote preambles ar
   assert.equal(crewPure.shortLine({ text: "gptadmin-oauth-503" }, "Repair OAuth 503"), "Repair OAuth 503");
 });
 
-const { plainTitle } = new Function(`${pure};return{plainTitle}`)();
+const { plainTitle } = new Function(`${pure}${activityPure};return{plainTitle}`)();
 
 test("a long or machine title becomes one short line, the full text stays in details", () => {
   assert.equal(plainTitle("This pull request is finished but cannot be merged: https://github.com/o/agent-herder/pull/2098"), "PR не сливается: agent-herder #2098");
