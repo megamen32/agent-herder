@@ -1,4 +1,4 @@
-use super::{conditions::*, model::*};
+use super::{conditions::*, model::*, NAME};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 

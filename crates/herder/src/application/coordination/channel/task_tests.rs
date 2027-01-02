@@ -368,6 +368,28 @@ fn a_new_name_is_no_news_of_the_work() {
 }
 
 #[test]
+fn only_an_explicit_release_without_a_due_clears_the_hand_out_timer() {
+    for (automatic, state, assignee, due, expected) in [
+        (true, Some(GoalState::Open), Some(""), None, true),
+        (false, Some(GoalState::Open), Some(""), None, false),
+        (true, Some(GoalState::Open), Some(""), Some("2027-01-02"), false),
+        (true, Some(GoalState::Open), None, None, false),
+        (true, Some(GoalState::Open), Some("dot"), None, false),
+        (true, Some(GoalState::Active), Some(""), None, false),
+        (true, None, Some(""), None, false),
+    ] {
+        let task = Task { due_for_hand_out: automatic, ..Task::default() };
+        let line = TaskLine {
+            assignee: assignee.map(str::to_owned),
+            due: due.map(str::to_owned),
+            goal: GoalLine { state, ..GoalLine::default() },
+            ..TaskLine::default()
+        };
+        assert_eq!(clears_hand_out_due(Some(&task), &line), expected, "{line:?}");
+    }
+}
+
+#[test]
 fn an_author_release_does_not_reassign_the_item_to_that_author() {
     let (file, created) = after("", filed("coordinator", "old work", None));
     let (file, _) = after(&file, TaskLine { assignee: Some("coordinator".into()), ..line("coordinator", &created.task.id, Some(GoalState::Active)) });

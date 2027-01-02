@@ -31,8 +31,8 @@ pub(super) enum GoalSetAfterCut {
 }
 
 /// The fields of `goal_set` that an item shows under the same name; the rest (who asks, where) is not state.
-const GOAL_ITEM_FIELDS: [&str; 10] =
-    ["text", "check", "state", "note", "area", "title", "assignee", "due", "until", "after"];
+const GOAL_ITEM_FIELDS: [&str; 11] =
+    ["text", "check", "state", "note", "area", "title", "assignee", "due", "dueForHandOut", "until", "after"];
 
 /// Pure: three-way comparison of the arguments of the call, the item saved with the intent and the item now.
 pub(super) fn goal_set_after_cut(args: &Value, before: Option<&Value>, now: Option<&Value>) -> GoalSetAfterCut {

@@ -8,10 +8,12 @@ mod tests;
 
 use super::{util::unix_ms, PendingCall, WorkflowApplication};
 use github::Repo;
-use model::{Size, State, NAME};
+use model::{Size, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const NAME: &str = "ci-marks";
 
 pub(super) const SOURCE: &str = r#"
 export const on = { cron: "15 4 * * *", webhook: { source: "github", event: "push", match: { ref: "refs/heads/main" } } };

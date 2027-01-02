@@ -1,4 +1,4 @@
-use super::{conditions, event_matches, github::Repo, model::*, planner::plan, receipt_matches};
+use super::{conditions, event_matches, github::Repo, model::*, planner::plan, receipt_matches, NAME};
 use serde_json::{json, Value};
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
