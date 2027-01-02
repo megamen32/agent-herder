@@ -40,8 +40,20 @@ for path in root.glob('*.jsonl'):
         except (ValueError,TypeError,KeyError): malformed+=1
 print(json.dumps(dict(failed=Counter(str(r['failed']) for r in last.values() if r.get('failed')),unconfirmed=sum(1 for r in last.values() if r.get('unconfirmed') and not r.get('failed')),malformed=malformed)))`;
 
-// Letters herder held back because it could not tell the account or model of whom they named: its own fault, so counted.
+// The journal records missing recipient facts and missing sender scope separately.
+// One call can produce many recipient records, and old rows have no attempt id.
 const border = `import pathlib,json,sys
+from collections import Counter
+def classify(rows):
+  recipients=Counter()
+  sender=unclassified=0
+  for row in rows:
+    missing=row.get('missing')
+    member=row.get('member')
+    if isinstance(missing,list) and 'sender project' in missing: sender+=1
+    elif isinstance(member,str) and member: recipients[member]+=1
+    else: unclassified+=1
+  return dict(count=len(rows),recipientRecords=sum(recipients.values()),senderProjectRecords=sender,unclassifiedRecords=unclassified,members=recipients.most_common(5))
 path=pathlib.Path.home()/'.local/state/agent-herder/channels/mail-border.jsonl'
 rows=[]
 if path.exists():
@@ -50,8 +62,7 @@ if path.exists():
       row=json.loads(line)
       if isinstance(row,dict) and row.get('atMs',0)>=int(sys.argv[1]): rows.append(row)
     except ValueError: pass
-from collections import Counter
-print(json.dumps(dict(count=len(rows),members=Counter(str(r.get('member')) for r in rows).most_common(5))))`;
+print(json.dumps(classify(rows)))`;
 
 // exec sees only the system PATH, without the user's own Python.
 const python = (...args: string[]) => local(['bash','-c','exec ~/.local/bin/python3.11 "$@"','python3.11','-c',...args]);
@@ -251,9 +262,13 @@ export default async function main() {
   });
   // Every case is herder's own fault; a repair ends when the next day counts none.
   await probe('mailBorder', 'the mail border journal', async (faults) => {
-    const {count,members} = JSON.parse(await python(border,String(since)));
+    const {count,members,recipientRecords=0,senderProjectRecords=0,unclassifiedRecords=count} = JSON.parse(await python(border,String(since)));
     const n = metrics.mailBorder = count;
-    if (n) faults.mailBorder = `mailBorder: ${n} letters to a member whose account or model herder does not know: ${members.map(([member,times]:any)=>`${member} (${times})`).join(', ')}`;
+    metrics.mailBorderRecipients = recipientRecords;
+    metrics.mailBorderSenderProject = senderProjectRecords;
+    metrics.mailBorderUnclassified = unclassifiedRecords;
+    const named = recipientRecords ? ` (${members.map(([member,times]:any)=>`${member} (${times})`).join(', ')})` : '';
+    if (n) faults.mailBorder = `mailBorder: ${n} journal records; unknown recipient account or model: ${recipientRecords}${named}; unknown sender project: ${senderProjectRecords}; unclassified: ${unclassifiedRecords}`;
   });
   await probe('grepmesh', 'grepmesh bounded Linux and discovered peer searches', async (faults,notes) => {
     const call = async (tool:string,args:any) => {

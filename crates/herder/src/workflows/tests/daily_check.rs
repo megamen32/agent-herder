@@ -8,7 +8,7 @@ fn iso(ms: i64) -> String {
 
 // What the system PATH of exec offers: no python3.11 of its own. The letters are read since a time;
 // `border` is what the mail border journal counts.
-fn python(argv: &[Value], border: usize) -> String {
+fn python(argv: &[Value], border: &Value) -> String {
     assert_eq!((&argv[0], &argv[1]), (&json!("bash"), &json!("-c")), "{argv:?}");
     assert!(argv[2].as_str().unwrap().contains("~/.local/bin/python3.11"), "{argv:?}");
     if argv.len() != 7 {
@@ -16,7 +16,7 @@ fn python(argv: &[Value], border: usize) -> String {
     }
     // The journal of what the mail border could not tell; then the wake lines.
     if argv[5].as_str().unwrap().contains("mail-border") {
-        return format!(r#"{{"count":{border},"members":{}}}"#, if border == 0 { "[]".into() } else { format!(r#"[["stranger",{border}]]"#) });
+        return border.to_string();
     }
     r#"{"failed":{"cloud_session_archived":2},"unconfirmed":9}"#.into()
 }
@@ -31,7 +31,7 @@ fn morning(at: i64, tasks: &Value, refused: bool) -> (Value, Value, String) {
 }
 
 fn morning_with_archive(at: i64, tasks: &Value, refused: bool, archive: &Value) -> (Value, Value, String) {
-    morning_using_reads(at, tasks, refused, archive, None, 0)
+    morning_using_reads(at, tasks, refused, archive, None, &border_counts(0, 0, 0))
 }
 
 // `border` is what the mail border journal counts.
@@ -41,7 +41,7 @@ fn morning_using_reads(
     refused: bool,
     archive: &Value,
     store: Option<(&WorkflowApplication, &Path, &str)>,
-    border: usize,
+    border: &Value,
 ) -> (Value, Value, String) {
     let source = compile_workflow(include_str!("../../../workflows/daily-check.ts")).unwrap();
     let (mut journal, mut letter, mut saved) = (Journal::new(), Value::Null, String::new());
@@ -208,7 +208,7 @@ fn daily_check_run_file_stays_under_one_megabyte_with_large_reads() {
     let job = app.jobs.start("workflow", "daily-check:record-size", None).unwrap();
     let tasks = json!([{"id":"test","state":"done","text":"z".repeat(600_000)}]);
     let archive = json!({"host_id": "archive", "ok": true, "state": "ok"});
-    let (result, _, _) = morning_using_reads(1_798_437_600_000, &tasks, true, &archive, Some((&app, &database, &job.id)), 0);
+    let (result, _, _) = morning_using_reads(1_798_437_600_000, &tasks, true, &archive, Some((&app, &database, &job.id)), &border_counts(0, 0, 0));
     assert_eq!(result["metrics"]["failed"], 4);
     let bytes = check_size(&database, &job.id);
     eprintln!("daily-check run file: {bytes} bytes");
@@ -295,9 +295,38 @@ fn an_archive_search_that_ran_out_of_time_stays_a_fault() {
 fn a_letter_held_for_an_unknown_member_is_counted_and_filed() {
     let at = 1_798_437_600_000;
     let archive = json!({"host_id": "archive", "ok": true, "state": "ok"});
-    let (result, letter, _) = morning_using_reads(at, &json!([]), false, &archive, None, 2);
-    assert_eq!(result["faults"], json!({"mailBorder": "mailBorder: 2 letters to a member whose account or model herder does not know: stranger (2)"}), "{result}");
+    let (result, letter, _) = morning_using_reads(at, &json!([]), false, &archive, None, &border_counts(2, 0, 0));
+    assert_eq!(result["faults"], json!({"mailBorder": "mailBorder: 2 journal records; unknown recipient account or model: 2 (stranger (2)); unknown sender project: 0; unclassified: 0"}), "{result}");
     assert!(letter["text"].as_str().unwrap().contains("mailBorder: 2 (yesterday —)"), "{letter}");
-    let (repaired, _, _) = morning_using_reads(at, &json!([]), false, &archive, None, 0);
+    let (repaired, _, _) = morning_using_reads(at, &json!([]), false, &archive, None, &border_counts(0, 0, 0));
     assert_eq!(repaired["faults"], json!({}), "{repaired}");
+}
+
+fn border_counts(recipient: usize, sender: usize, unknown: usize) -> Value {
+    let members = if recipient == 0 {
+        json!([])
+    } else {
+        json!([["stranger", recipient]])
+    };
+    json!({"count": recipient + sender + unknown, "recipientRecords": recipient,
+        "senderProjectRecords": sender, "unclassifiedRecords": unknown, "members": members})
+}
+
+#[test]
+fn sender_project_faults_are_not_reported_as_unknown_recipients() {
+    let at = 1_798_437_600_000;
+    let archive = json!({"host_id": "archive", "ok": true, "state": "ok"});
+    let (result, letter, _) = morning_using_reads(
+        at, &json!([]), false, &archive, None, &border_counts(2, 3, 1),
+    );
+    assert_eq!(result["metrics"]["mailBorder"], 6, "{result}");
+    assert_eq!(result["metrics"]["mailBorderRecipients"], 2, "{result}");
+    assert_eq!(result["metrics"]["mailBorderSenderProject"], 3, "{result}");
+    assert_eq!(result["metrics"]["mailBorderUnclassified"], 1, "{result}");
+    assert_eq!(result["faults"], json!({
+        "mailBorder": "mailBorder: 6 journal records; unknown recipient account or model: 2 (stranger (2)); unknown sender project: 3; unclassified: 1"
+    }), "{result}");
+    let text = letter["text"].as_str().unwrap();
+    assert!(text.contains("mailBorder: 6 (yesterday —)"), "{text}");
+    assert!(text.contains("unknown sender project: 3"), "{text}");
 }
