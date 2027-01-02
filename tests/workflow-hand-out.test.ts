@@ -238,7 +238,7 @@ test("an item that only waits is put off for hours, not tried again at once", as
   expect(asked).toHaveLength(1);
   expect(asked[0].prompt).toContain("outcome waits");
   expect(sets[1]).toEqual({ topic: "p", me: "herder-hands-1", id: "a", state: "open", assignee: "",
-    due: "2026-12-30T16:00:00Z", note: "Waits, nothing to do until then: PR 8 waits for its checks" });
+    due: "2026-12-30T16:00:00Z", dueForHandOut: true, note: "Waits, nothing to do until then: PR 8 waits for its checks" });
 });
 
 test("a GPT cyber_policy refusal moves the item at once to the places that are not GPT", async () => {
@@ -455,15 +455,16 @@ test("a Dot takes the item by one letter and closes it", async () => {
 });
 
 test("a silent Dot gives the item back and the model hears what it reported", async () => {
-  const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 30 minutes.", late: "went on" }],
+  const stop = "The item a went on to another worker; stop working on it now.";
+  const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 30 minutes.", late: stop }],
     [{ outcome: "done", result: "fixed" }]);
   expect(result).toEqual([{ id: "a", outcome: "done", dotActionExports: ["dot-actions-p-a-pro100-dot-1"] }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
-  expect(asked[0].prompt).toContain("pro100-dot did not take it within 10 minutes.");
-  const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
+  expect(asked[0].prompt).toContain("pro100-dot did not take it within 30 minutes.");
+  const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.nonce === "a-0-late");
+  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "important", text: stop, nonce: "a-0-late" }]]);
   expect(calls.indexOf(late[0])).toBeLessThan(calls.findIndex(([tool]) => tool === "ask"));
-  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "a-0-late" }]]);
 });
 
 test("a head member has first refusal even with a measurement ladder", async () => {

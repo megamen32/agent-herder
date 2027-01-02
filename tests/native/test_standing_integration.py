@@ -22,6 +22,10 @@ class FakeGitHub:
         self.statuses = {}
         self.merges = []
         self.conflicts = set()
+        self.tip_age = 0
+
+    def age(self, _tip):
+        return self.tip_age
 
     def snapshot(self):
         return self.base, self.tip, self.manifest
@@ -154,6 +158,45 @@ class StandingIntegrationTest(unittest.TestCase):
         gh.finish("failure")
         self.tick(gh, members)
         self.assertEqual(gh.manifest["group"], members[2:])
+
+    def test_a_cancelled_run_is_left_behind_once_main_has_moved(self):
+        gh = FakeGitHub()
+        self.tick(gh, pulls(2))
+        gh.finish("cancelled")
+        self.tick(gh, pulls(2))  # Same main: somebody can still rerun it.
+        self.assertEqual(len(gh.published), 1)
+        gh.base = "fixed"
+        self.tick(gh, pulls(2))
+        self.assertEqual(gh.published[-1]["base"], "fixed")
+        self.assertEqual(gh.published[-1]["group"], pulls(2))
+
+    def test_only_a_run_without_a_verdict_on_an_unmoved_main_waits_for_a_rerun(self):
+        for conclusion, base, waits in [("cancelled", "built-on", True), ("cancelled", "tip", True),
+                                        ("cancelled", "moved", False), ("success", "built-on", False),
+                                        ("failure", "built-on", False)]:
+            with self.subTest(conclusion=conclusion, base=base):
+                self.assertEqual(queue.awaits_rerun(conclusion, base, "built-on", "tip"), waits)
+
+    def test_a_push_to_one_member_of_a_red_batch_does_not_rejoin_the_others_whole(self):
+        gh = FakeGitHub()
+        self.tick(gh, pulls(5))
+        gh.finish("failure")
+        pushed = [[1, "new-head"], *pulls(5)[1:]]
+        self.tick(gh, pushed)
+        self.assertEqual(gh.published[-1]["group"], pulls(5)[1:3])
+        self.assertEqual(gh.published[-1]["rest"], [pulls(5)[3:]])
+
+    def test_a_stale_batch_that_never_got_a_run_is_replaced(self):
+        # A member renamed the workflow, so the dispatcher's run never existed and the member has since moved on.
+        gh = FakeGitHub()
+        self.tick(gh, pulls(3))
+        pushed = [[1, "new-head"], *pulls(3)[1:]]
+        self.tick(gh, pushed)  # Young: GitHub may still be indexing the push.
+        gh.tip_age = 3600
+        self.tick(gh, pulls(3))  # Nothing changed: wait, do not spin.
+        self.assertEqual(len(gh.published), 1)
+        self.tick(gh, pushed)
+        self.assertEqual(gh.published[-1]["group"], pushed)
 
     def test_red_base_blames_no_pr(self):
         gh = FakeGitHub()

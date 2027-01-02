@@ -61,6 +61,9 @@ pub struct TaskLine {
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// The hand-out's own look-again time, not a requested deferral.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub due_for_hand_out: bool,
     /// The items to close first; an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,
@@ -146,6 +149,8 @@ pub struct Task {
     pub owner_said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub due_for_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
     /// A condition in words; its branch's planner looks at it again.
@@ -321,17 +326,17 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
                 task.self_assigned && task.assignee.as_deref() == assignee
             }),
         };
-    // The hand-out transfers an active hands item with an open, explicit
-    // self-assignment in the recipient's name (so no automatic letter fires).
+    // Current offers are written by the holding hand-out; old journals
+    // instead record the offer as an open self-assignment by the recipient.
     let member_reservation = assignee.is_some_and(|to| {
         current.is_some_and(|task| {
-            (task.assignee.as_deref() == Some(to) && task.member_reservation)
+            (holder == Some(to) && task.member_reservation)
                 || (asked == Some(GoalState::Open)
-                    && line.assignee.is_some()
-                    && to == from.as_str()
+                    && assigned.is_some()
+                    && (holder == Some(from.as_str()) || to == from.as_str())
                     && task.goal.state == GoalState::Active
-                    && task.assignee.as_deref().is_some_and(super::super::hand_out::is_hands)
-                    && !super::super::hand_out::is_hands(to))
+                    && holder.is_some_and(hands)
+                    && !hands(to))
         })
     });
     let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
@@ -365,6 +370,10 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         member_reservation,
         tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
+        due_for_hand_out: match &line.due {
+            Some(_) => line.due_for_hand_out && given(&line.due).is_some(),
+            None => current.is_some_and(|task| task.due_for_hand_out),
+        },
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
@@ -413,18 +422,17 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
     let task = current.filter(|task| standing(channel, task, now_ms) != Standing::Free)?;
     let working = matches!(task.goal.state, GoalState::Active | GoalState::Blocked);
     let moves = matches!(line.goal.state, Some(GoalState::Active | GoalState::Open));
-    let self_assignment = line.assignee.as_ref() == Some(&line.goal.from)
-        && !super::super::hand_out::is_hands(&line.goal.from);
+    let is_hands = super::super::hand_out::is_hands;
+    let self_assignment = line.assignee.as_ref() == Some(&line.goal.from) && !is_hands(&line.goal.from);
     let implicit = line.assignee.is_none() || self_assignment;
-    let taking = moves && implicit
-        || (line.goal.state == Some(GoalState::Open)
-            && given(&line.assignee).is_some()
-            && super::super::hand_out::is_hands(&line.goal.from));
-    // A worker of the hand-out holds it for its run: a late answer of the one
-    // it was taken back from neither closes nor changes it.
+    let offering = line.goal.state == Some(GoalState::Open)
+        && is_hands(&line.goal.from)
+        && given(&line.assignee).is_some_and(|to| !is_hands(to));
+    let taking = (moves && implicit) || offering;
+    // Neither a late answer nor another hand-out offer can displace the holder.
     let says = line.goal.state.is_some() || line.goal.note.is_some();
-    let hands = |holder: &str| super::super::hand_out::is_hands(holder) && says && implicit;
-    let reserved = task.member_reservation && says && line.assignee.is_none();
+    let hands = |holder: &str| is_hands(holder) && says && implicit;
+    let reserved = task.member_reservation && says && (implicit || offering);
     task.assignee
         .as_deref()
         .filter(|holder| (reserved || (working && (taking || hands(holder)))) && *holder != line.goal.from)
@@ -502,6 +510,15 @@ fn check_letter(topic: &str, task: &Task, by: &str) -> String {
     )
 }
 
+/// An explicit release for new work drops only the hand-out's own timer.
+fn clears_hand_out_due(current: Option<&Task>, line: &TaskLine) -> bool {
+    current.is_some_and(|task| task.due_for_hand_out)
+        && line.goal.state == Some(GoalState::Open)
+        && line.assignee.is_some()
+        && given(&line.assignee).is_none()
+        && line.due.is_none()
+}
+
 /// Decides a change of a shared item. An item nobody holds is offered to the
 /// member of its area by a letter, which is what wakes that member.
 pub fn decide_task(
@@ -531,6 +548,10 @@ pub fn decide_task(
         && line.assignee.as_ref() == Some(&line.goal.from)
     {
         line.goal.state = Some(GoalState::Active);
+    }
+    if clears_hand_out_due(current, &line) {
+        // Record the clear explicitly so rereads do not reinterpret older lines.
+        line.due = Some(String::new());
     }
     let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.

@@ -21,6 +21,8 @@ mod goal;
 
 #[path = "role_recovery_e2e_tests.rs"]
 mod role_recovery;
+#[path = "session_restart_e2e_tests.rs"]
+mod restart;
 
 const INSTANCE: &str = "opencode-noticeplace-local";
 const WORK: &str = "session:2c0345c7dd3f313ffc34e5ebe0c09298";
