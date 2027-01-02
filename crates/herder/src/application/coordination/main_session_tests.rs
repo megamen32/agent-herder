@@ -216,9 +216,9 @@ fn pure_transaction_table_covers_keep_renew_and_assign_without_io() {
 
     let member = format!("main-{}", key_hash("session-a"));
     let live = fold(&format!(
-        r#"{{"type":"member","from":"{member}","session":"session-a","at":"test"}}
+        r#"{{"type":"join","from":"{member}","session":"session-a","at":"test"}}
 {{"type":"address","from":"{member}","name":"coordinator","kind":"role","holder":"{member}","untilMs":{},"atMs":{}}}"#,
-        NOW + TERM_MS,
+        NOW + 1000, // A live lease already inside its renewal window.
         NOW - 10
     ));
     let renewed = transaction(&live, "shop", &[candidate.clone()], NOW, "test", "id", true);
