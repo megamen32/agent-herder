@@ -1,6 +1,7 @@
 //! CI-mark advice is advisory. Run the scanner shipped with this binary, not
 //! a repository's working-copy executable, against its committed metadata.
-use serde_json::{json, Value};
+use super::ci_marks_prefilter::might_need_touch;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     io::{Read, Seek, SeekFrom},
@@ -169,6 +170,7 @@ fn scanner(cwd: &Path, mode: &[&str], paths: &[&str], deadline: Instant) -> Opti
         .env("GIT_CONFIG_KEY_1", "core.hooksPath")
         .env("GIT_CONFIG_VALUE_1", "/dev/null")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::from(file.try_clone().ok()?))
@@ -185,6 +187,7 @@ fn scanner(cwd: &Path, mode: &[&str], paths: &[&str], deadline: Instant) -> Opti
                         | "GIT_CONFIG_KEY_1"
                         | "GIT_CONFIG_VALUE_1"
                         | "GIT_NO_LAZY_FETCH"
+                        | "GIT_NO_REPLACE_OBJECTS"
                         | "GIT_TERMINAL_PROMPT"
                 )
             )
@@ -219,6 +222,9 @@ pub(super) fn hook(input: &Value, deadline: Instant) -> Value {
     let Some(cwd) = input["cwd"].as_str().map(Path::new) else {
         return json!({});
     };
+    if !cwd.is_absolute() || might_need_touch(cwd, &paths) == Some(false) {
+        return json!({});
+    }
     match scanner(cwd, &["touch"], &paths, deadline).filter(|text| !text.is_empty()) {
         Some(text) => json!({"hookSpecificOutput":{"additionalContext":text}}),
         None => json!({}),
