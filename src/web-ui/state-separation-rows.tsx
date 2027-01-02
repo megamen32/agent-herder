@@ -76,8 +76,8 @@ export function sessionStopText(held: HeldSessionList | null, failed: boolean): 
   if (sessions.length === 0) return complete ? "остановленных сессий в списке нет" : "данные неполные: состояние остановленных сессий неизвестно";
   const visible = sessions.slice(0, 5);
   const names = visible.flatMap(({ id, title, link }) => title && title !== id && title !== link?.label ? [title] : []);
-  const rest = sessions.length > visible.length ? \` и ещё \${sessions.length - visible.length}\` : "";
-  return \`\${complete ? "" : "данные неполные: в полученном списке "}остановлено сессий: \${sessions.length}\${names.length ? \` (\${names.join(", ")}\${rest})\` : ""}\`;
+  const rest = sessions.length > visible.length ? ` и ещё ${sessions.length - visible.length}` : "";
+  return `${complete ? "" : "данные неполные: в полученном списке "}остановлено сессий: ${sessions.length}${names.length ? ` (${names.join(", ")}${rest})` : ""}`;
 }
 
 /** The prohibitions of the hooks, as the owner reads them. */
