@@ -374,3 +374,20 @@ test("waiting on a standing branch of the plan is not a wait on a missing item",
   const seen = items([task("trunk", { standing: "branch" }), task("leaf", { standing: "after", after: ["trunk"] })]);
   assert.deepEqual(seen.map(i => [i.id, i.kind, i.said]), [["leaf", "open", ""]]);
 });
+
+test("callback titles and purposes keep the server's 120 Unicode scalar limit", () => {
+  const title = "Т".repeat(119) + "😀", purpose = "Ц".repeat(119) + "😀";
+  const tooLong = title + "x";
+  const edges = [
+    {waiter:"opaque:purpose",target:"opaque:child",queued:1,in_flight:0,waiter_label:{title:tooLong,purpose}},
+    {waiter:"opaque:invalid",target:"opaque:child",queued:1,in_flight:0,waiter_label:{title:tooLong,purpose:tooLong}},
+  ];
+  const rows = [{session_ref:"opaque:child",label:{title,purpose:"Fallback purpose",project:"example"},
+    callback_wait_graph:{scope:"authorized_child_instance",complete:true,edges}}];
+  const visible = page.waitItems([], [], new Set(), now, rows);
+  const byId = Object.fromEntries(visible.map(i => [i.id,i]));
+  assert.equal(byId["opaque:child"].title,title);
+  assert.equal(byId["opaque:purpose"].title,purpose);
+  assert.equal(byId["opaque:invalid"].title,"Сессия без названия");
+  assert.equal(page.waitMap(visible,"").waiting,2);
+});
