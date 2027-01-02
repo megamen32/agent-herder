@@ -23,6 +23,7 @@ impl WaitAutomationApplication {
         &self,
         identity: &ConnectionIdentity,
         now: u64,
+        next: &mut schedule::Next,
     ) -> Result<Vec<String>> {
         let principal = self.source.principal(identity)?;
         let instance = &self.source.instance;
@@ -47,29 +48,41 @@ impl WaitAutomationApplication {
         // Each look takes a few due chats, so one busy chat cannot starve the rest.
         watcher.idle_handoff.filter(&mut rows, now);
         let mut cursor = watcher.handoff.lock().map_err(|_| "scope_unavailable")?;
+        let count = rows.len();
         let selected = batch(rows, &cursor);
+        if count > selected.len() {
+            next.retry();
+        }
         if let Some(last) = selected.last() {
             *cursor = last.clone();
         }
         Ok(selected)
     }
 
-    pub(super) async fn tick_handoffs(&self, identity: &ConnectionIdentity) {
+    pub(super) async fn tick_handoffs(
+        &self,
+        identity: &ConnectionIdentity,
+        next: &mut schedule::Next,
+    ) {
         // Only an adapter that declares GenUI handoffs is looked at; a stall watchdog alone is not enough.
         if !caps(self.source.harness()).gen_ui_handoff || self.watchdog.is_none() {
             return;
         }
         let now = Utc::now().timestamp() as u64;
         let owner = &self.source.instance.instance_id;
-        match self.handoff_targets(identity, now).await {
+        match self.handoff_targets(identity, now, next).await {
             Ok(targets) => {
                 for session in targets {
-                    if let Err(code) = self.check_handoff(identity, &session).await {
+                    if let Err(code) = self.check_handoff(identity, &session, next).await {
+                        if matches!(code, "store_unavailable" | "scope_unavailable" | "scope_busy") {
+                            next.retry();
+                        }
                         crate::application::log_queue::line(format!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=target"));
                     }
                 }
             }
             Err(code) => {
+                next.retry();
                 crate::application::log_queue::line(format!("ChatGPT handoff watchdog: {code} owner={owner:?} stage=discovery"))
             }
         }
@@ -127,7 +140,12 @@ impl WaitAutomationApplication {
             .map_err(|_| "store_unavailable")
     }
 
-    async fn check_handoff(&self, identity: &ConnectionIdentity, session_ref: &str) -> Result<()> {
+    async fn check_handoff(
+        &self,
+        identity: &ConnectionIdentity,
+        session_ref: &str,
+        next: &mut schedule::Next,
+    ) -> Result<()> {
         let principal = self.source.principal(identity)?;
         let session = SessionRef(session_ref.to_owned());
         let now = Utc::now().timestamp() as u64;
@@ -137,6 +155,7 @@ impl WaitAutomationApplication {
             hex(&Sha256::digest(json!(["handoff", session.0]).to_string()))
         );
         let Some(_lock) = wake_lock(&self.authority, &lock)? else {
+            next.retry();
             return Ok(());
         };
         let Some(watcher) = &self.watchdog else {
