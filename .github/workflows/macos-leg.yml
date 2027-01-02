@@ -26,14 +26,16 @@ permissions:
 jobs:
   request:
     if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.id == github.event.repository.id) ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/integration' &&
+        inputs.macos_target == 'aarch64-apple-darwin')) &&
       !inputs.macos_archive &&
       ((inputs.macos_target == 'aarch64-apple-darwin' && vars.MAC_ARM64_SSH_RUNNER == '1') ||
        (inputs.macos_target == 'x86_64-apple-darwin' && vars.MAC_X64_SSH_RUNNER == '1'))
     # Keep launchd bootstrap tests out of the personal Mac's build sandbox.
     # The first boolean in the broker's existing request format is native_herder.
-    name: Mac request ${{ inputs.macos_target }} ${{ github.event.pull_request.number }} ${{ github.sha }} false ${{ inputs.native_watch }}
+    name: Mac request ${{ inputs.macos_target }} ${{ github.event.pull_request.number || 'batch' }} ${{ github.sha }} false ${{ inputs.native_watch }}
     runs-on: ubuntu-latest
     timeout-minutes: 130
     outputs:
@@ -43,7 +45,7 @@ jobs:
         id: wait
         env:
           GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TARGET: ${{ inputs.macos_target }}
         run: |
           context="mac-ci/$TARGET/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"

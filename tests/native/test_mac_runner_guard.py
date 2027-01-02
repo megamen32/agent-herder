@@ -1,4 +1,5 @@
 import copy
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ DEPLOY = ROOT / "deploy/mac-ci"
 sys.path.insert(0, str(DEPLOY))
 import worker
 import watch
+import provenance
 
 NOW = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
 ARM = "aarch64-apple-darwin"
@@ -97,6 +99,37 @@ class MacRunner(unittest.TestCase):
         self.assertIsNone(watch.candidate({**run, "head_branch": "random"}, job, proof, 4, NOW))
         self.assertIsNone(watch.candidate({**run, "path": ".github/workflows/arbitrary.yml"}, job, proof, 4, NOW))
         self.assertIsNone(watch.candidate(run, job, proof, 4, NOW + timedelta(seconds=91)))
+
+        # The installed worker has its own public GitHub reads, not broker-supplied facts.
+        responses = {"": {"id": 4, "owner": {"id": 12}},
+                     "actions/runs/71": run,
+                     "actions/runs/71/attempts/1/jobs?per_page=100": {"jobs": [job]},
+                     f"git/commits/{tip}": {"sha": tip, "tree": {"sha": tree},
+                                            "parents": [{"sha": joined}],
+                                            "message": provenance.MARKER + json.dumps(proof["manifest"])},
+                     f"commits/{tip}/statuses?per_page=100": [proof["receipt"]],
+                     "git/ref/heads/main": {"object": {"sha": base}},
+                     "git/ref/heads/integration": {"object": {"sha": tip}},
+                     "pulls/45": proof["pulls"][0],
+                     f"git/commits/{joined}": {"sha": joined, "tree": {"sha": tree},
+                                                "parents": [{"sha": base}, {"sha": head}]}}
+        api = responses.__getitem__
+        self.assertIsNotNone(provenance.verify_run(71, 1, tip, "false", api=api, fresh=True, now=NOW))
+        self.assertIsNone(provenance.verify_run(71, 2, tip, "false", api=api))
+        self.assertIsNone(provenance.verify_run(71, 1, tip, "true", api=api))
+        self.assertIsNone(provenance.verify_run(71, 1, tip, "false", api=api, fresh=True,
+                                                now=NOW + timedelta(seconds=91)))
+        responses[f"commits/{tip}/statuses?per_page=100"] = []
+        self.assertIsNone(provenance.verify_run(71, 1, tip, "false", api=api))
+
+
+    def test_batch_replay_checks_tree_not_just_parents(self):
+        base, head, merged, tree = (c * 40 for c in "abcd")
+        proof = {"manifest": {"base": base, "members": [
+            {"head": head, "merge": merged, "tree": tree}]}}
+        self.assertTrue(provenance.replay(proof, lambda a, b: tree if (a, b) == (base, head) else None))
+        self.assertFalse(provenance.replay(proof, lambda *_: "e" * 40))
+        self.assertFalse(provenance.replay(proof, lambda *_: None))
 
     def test_capacity_is_native_named_idle_with_disk_headroom(self):
         free = 32 * worker.GIB

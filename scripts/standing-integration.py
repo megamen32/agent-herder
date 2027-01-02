@@ -371,7 +371,23 @@ class GitHub:
 
     def publish(self, base, tip, group, rest, probe=None, urgent=False, failure_url=None):
         self.git("checkout", "--quiet", "--detach", base)
-        joined = [member for member in group if self.join(member)]
+        joined, mac_members = [], []
+        for member in group:
+            if not self.join(member):
+                continue
+            joined.append(member)
+            if self.repo == "megamen32/agent-herder":
+                number, sha = member
+                try:
+                    pr = self.api(f"pulls/{number}")
+                    repo = pr["head"].get("repo") or {}
+                    if pr["head"]["sha"] == sha and repo.get("full_name") == self.repo:
+                        mac_members.append(dict(number=number, head=sha, repository_id=repo["id"],
+                                                merge=self.git("rev-parse", "HEAD")[1],
+                                                tree=self.git("rev-parse", "HEAD^{tree}")[1]))
+                except (CommandError, KeyError, TypeError):
+                    # An ordinary hosted integration must not depend on Mac metadata.
+                    pass
         if not joined and not probe:
             # There may still be a sibling to check in this same look.
             if rest:
@@ -379,13 +395,28 @@ class GitHub:
             return False
         self.record_workflows()
         pending = joined + [p for part in rest for p in part] + ([probe] if probe else [])
-        message = MARKER + json.dumps(dict(base=base, group=joined, rest=rest, probe=probe, urgent=urgent, failure_url=failure_url,
-                                           unchecked=[p[0] for p in pending if p[0] in self.unchecked]))
+        manifest = dict(base=base, group=joined, rest=rest, probe=probe, urgent=urgent, failure_url=failure_url,
+                        unchecked=[p[0] for p in pending if p[0] in self.unchecked])
+        # Only attest manifest-only final commits. Ledger changes outside the
+        # joined trees stay on hosted runners rather than claiming extra proof.
+        if joined and not probe and len(joined) == len(mac_members):
+            tree = self.git("write-tree")[1]
+            if tree == mac_members[-1]["tree"]:
+                manifest.update(members=mac_members, tree=tree)
+        message = MARKER + json.dumps(manifest)
         self.git("commit", "--quiet", "--allow-empty", "-m", message)
         head = self.git("rev-parse", "HEAD")[1]
         # Exactly one writer can replace the observed tip, even across overlapping workflow ticks.
         if not self.push(head, "integration", tip):
             return False
+        if "members" in manifest:
+            try:
+                # The status endpoint binds this owner-authenticated receipt to
+                # the exact run SHA, which cannot be part of its own commit message.
+                self.api(f"statuses/{head}", "-f", "state=success", "-f",
+                         "context=mac-ci / batch-provenance", "-f", "description=" + manifest["tree"])
+            except CommandError:
+                print("Mac batch receipt unavailable; keep hosted fallback")
         return True
 
 
