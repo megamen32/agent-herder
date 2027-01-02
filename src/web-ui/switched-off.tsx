@@ -1,5 +1,5 @@
 import React from "react";
-import { noSwitchedOff, routedInstances, switchedName, toggled, type SwitchedOff, type SwitchedKind } from "./switched-off-model.mjs";
+import { noSwitchedOff, routedInstances, switchedName, toggled, type RoutedModels, type SwitchedOff, type SwitchedKind } from "./switched-off-model.mjs";
 
 const ENDPOINT = "/api/harness-runtime";
 const store: { off: SwitchedOff; at: number; tell: Set<() => void> } = { off: noSwitchedOff, at: 0, tell: new Set() };
@@ -64,11 +64,11 @@ export type SwitchedOffTitle = { id: string; title: string; account?: string | n
 /** The switched-off accounts and instances, to switch them on again; and every instance herder gives work to, to switch it off. */
 export function SwitchedOffLine({ titles = [] }: { titles?: readonly SwitchedOffTitle[] }) {
   const off = useSwitchedOff();
-  const [places, setPlaces] = React.useState<Record<string, { instance?: string }>>({});
+  const [models, setModels] = React.useState<RoutedModels>();
   React.useEffect(() => {
     void fetch("/api/settings/worker-models", { cache: "no-store" })
-      .then(async response => (await response.json() as { models?: { places?: Record<string, { instance?: string }> } }).models?.places)
-      .then(read => { if (read) setPlaces(read); })
+      .then(async response => response.ok ? (await response.json() as { models?: RoutedModels }).models : undefined)
+      .then(setModels)
       .catch(() => { /* Without the places only what is switched off is shown. */ });
   }, []);
   const known = new Map(titles.map(title => [title.id, [title.title, title.account].filter(Boolean).join(" · ")]));
@@ -76,7 +76,7 @@ export function SwitchedOffLine({ titles = [] }: { titles?: readonly SwitchedOff
     ...off.accounts.map(id => ({ kind: "account" as const, id, name: known.get(id) ?? switchedName(id) })),
     ...off.instances.map(id => ({ kind: "instance" as const, id, name: id })),
   ];
-  const routed = routedInstances(places).filter(id => !off.instances.includes(id));
+  const routed = routedInstances(models).filter(id => !off.instances.includes(id));
   if (gone.length === 0 && routed.length === 0) return null;
   const row = (label: string, items: typeof gone) => items.length > 0 && <div className="switched-off-list">
     <span className="qp-muted">{label}</span>
@@ -84,6 +84,6 @@ export function SwitchedOffLine({ titles = [] }: { titles?: readonly SwitchedOff
   </div>;
   return <div className="switched-off">
     {row("Выключенные:", gone)}
-    {row("Харнессы, которым пастух раздаёт дела:", routed.map(id => ({ kind: "instance" as const, id, name: id })))}
+    {row("Места, которым пастух раздаёт дела:", routed.map(id => ({ kind: "instance" as const, id, name: id })))}
   </div>;
 }

@@ -367,6 +367,31 @@ mod tests {
     }
 
     #[test]
+    fn router_places_respect_runtime_switches() {
+        let routes = |off| {
+            let set = super::super::tidy(serde_json::from_value(json!({
+                "accountPlaces": {"gpt/maha": ["codex", "maha-dot"]},
+                "router": {"models": [{"instance": "codex"}, {"instance": "claude-code"},
+                    {"members": ["maha-dot", "other-dot"]}]}
+            })).unwrap());
+            super::super::router_route(&WorkerModels {
+                switched_off: crate::application::switched_off::SwitchedOff::read(Some(&off)),
+                ..set
+            }, "app").into_iter().map(|place| {
+                if place.instance.is_empty() { place.members.join(",") } else { place.instance }
+            }).collect::<Vec<_>>()
+        };
+        for (off, expected) in [
+            (json!({}), vec!["codex", "claude-code", "maha-dot,other-dot"]),
+            (json!({"instances": ["claude-code"]}), vec!["codex", "maha-dot,other-dot"]),
+            (json!({"accounts": ["codex:maha"]}), vec!["claude-code", "other-dot"]),
+            (json!({"instances": ["maha-dot", "other-dot"]}), vec!["codex", "claude-code"]),
+        ] {
+            assert_eq!(routes(off), expected);
+        }
+    }
+
+    #[test]
     fn the_origin_names_a_clone_in_any_folder() {
         for (url, expected) in [
             ("git@github.com:o/Films.git", Some("Films")),

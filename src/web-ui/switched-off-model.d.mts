@@ -5,4 +5,10 @@ export type SwitchedKind = "account" | "instance";
 export const noSwitchedOff: SwitchedOff;
 export function toggled(off: SwitchedOff | null | undefined, kind: SwitchedKind, id: string): SwitchedOff;
 export function switchedName(id: string): string;
-export function routedInstances(places: Record<string, { instance?: string }> | null | undefined): string[];
+type RoutePlace = { instance?: string; model?: string; members?: readonly string[] };
+export type RoutedModels = {
+  places?: Record<string, RoutePlace>;
+  accountPlaces?: Record<string, readonly string[]>;
+  router?: { models?: readonly (string | RoutePlace)[] };
+};
+export function routedInstances(models: RoutedModels | null | undefined): string[];

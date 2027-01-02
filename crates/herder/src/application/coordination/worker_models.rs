@@ -456,7 +456,15 @@ pub fn router_route(models: &WorkerModels, topic: &str) -> Vec<Place> {
     let Some(router) = &models.router else { return vec![]; };
     router.models.iter().flat_map(|model| match model {
         RouterModel::Name(name) => project_route(models, topic, std::slice::from_ref(name)),
-        RouterModel::Place(place) => vec![place.clone()],
+        RouterModel::Place(place) if !place.instance.is_empty() => {
+            allowed::takes(models, topic, &place.instance, place.model.as_deref())
+                .then(|| place.clone()).into_iter().collect()
+        }
+        RouterModel::Place(place) => {
+            let mut place = place.clone();
+            place.members.retain(|member| allowed::takes(models, topic, member, None));
+            if place.members.is_empty() { vec![] } else { vec![place] }
+        }
     }).collect()
 }
 

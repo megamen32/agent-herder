@@ -28,7 +28,13 @@ describe("switched off on the site", () => {
       "GLM 5.4": { instance: "opencode-noticeplace-local", model: "y" },
       "GLM 5.3": { instance: "opencode-noticeplace-local" },
     };
-    expect(routedInstances(places)).toEqual(["claude-code-local", "fast-agent-local", "opencode-noticeplace-local"]);
-    expect(routedInstances(undefined)).toEqual([]);
+    const named = ["claude-code-local", "fast-agent-local", "opencode-noticeplace-local"];
+    const cases = [
+      [{ accountPlaces: { "claude/work": ["claude-code-local/work", "claude-work-local/opus", "claude-work-local"] } }, ["claude-code-local", "claude-work-local"]],
+      [{ places }, named],
+      [{ places, router: { models: ["Claude Opus", { instance: "router-only" }, { members: ["maha-dot"] }] } }, [...named, "router-only"]],
+      [undefined, []],
+    ] as const;
+    for (const [models, expected] of cases) expect(routedInstances(models)).toEqual(expected);
   });
 });

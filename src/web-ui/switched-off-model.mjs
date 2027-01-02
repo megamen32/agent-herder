@@ -24,5 +24,13 @@ export function toggled(off, kind, id) {
 /** The name the site shows a switched-off account by: `claude:.claude-web` is the Claude profile `claude-web`; any other id is shown as it is. */
 export const switchedName = id => (id.startsWith("claude:") ? `Claude (${id.slice("claude:".length).replace(/^\./u, "")})` : id);
 
-/** The instances that take work, from the places of the models: each once, in order. */
-export const routedInstances = places => [...new Set(Object.values(places ?? {}).map(place => place?.instance).filter(instance => typeof instance === "string" && instance !== ""))].sort();
+/** The instances that take work, including routes configured only for an account or the router. */
+export function routedInstances(models) {
+  const direct = [...Object.values(models?.places ?? {}), ...(models?.router?.models ?? [])];
+  const account = Object.values(models?.accountPlaces ?? {}).flat();
+  const ids = [
+    ...direct.map(place => place?.instance),
+    ...account.map(place => typeof place === "string" ? place.split("/", 1)[0] : undefined),
+  ];
+  return [...new Set(ids.filter(id => typeof id === "string" && id !== ""))].sort();
+}
