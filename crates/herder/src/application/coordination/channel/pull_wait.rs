@@ -64,43 +64,49 @@ fn one_pull(text: &str) -> Option<String> {
     urls.all(|url| url == first).then_some(first)
 }
 
+/// Only complete, known conditions can be cleared automatically. Extra
+/// requirements (even if they mention the same PR) belong to the planner.
 fn dependency(until: &str) -> Option<PullWait> {
-    let words = until.to_lowercase();
-    let rollout = [
-        "rolled out",
-        "rollout",
-        "deployed",
-        "is live",
-        "выклад",
-        "выкачен",
-    ]
-    .iter()
-    .any(|w| words.contains(*w));
-    if !rollout
-        && !["merge", "слиян", "влит"]
-            .iter()
-            .any(|w| words.contains(*w))
-    {
-        return None;
-    }
-    // Older notes about the server-100 Herder release also use a local PR number.
-    let url = one_pull(until).or_else(|| {
-        if until.contains("https://") || !rollout || !words.contains("server-100") {
-            return None;
+    let words = until
+        .trim()
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let condition = match words.as_slice() {
+        [prefix, rest @ ..] if prefix.eq_ignore_ascii_case("pr") => rest,
+        _ => words.as_slice(),
+    };
+    if let Some((address, rest)) = condition.split_first() {
+        if let Some(url) =
+            crate::workflows::autopilot::pull_url(address).filter(|url| url.as_str() == *address)
+        {
+            let rollout = match rest.join(" ").to_lowercase().as_str() {
+                "merged" | "is merged" | "слит" | "влит" => false,
+                "rolled out"
+                | "is rolled out"
+                | "deployed"
+                | "is deployed"
+                | "is live"
+                | "merged and rolled out"
+                | "is merged and rolled out"
+                | "merged and rolled out on server-100"
+                | "is merged and rolled out on server-100"
+                | "выкачен на server-100" => true,
+                _ => return None,
+            };
+            // Only this repository has an installed build we can verify here.
+            return (!rollout || url.starts_with(HERDER_REPO))
+                .then(|| PullWait::new(url, true, rollout));
         }
-        let digits: String = words
-            .split_once("pr #")?
-            .1
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        (digits.parse::<u64>().ok()? > 0).then(|| format!("{HERDER_REPO}{digits}"))
-    })?;
-    // Only this repository has an installed build we can verify here.
-    if rollout && !url.starts_with(HERDER_REPO) {
-        return None;
     }
-    Some(PullWait::new(url, true, rollout))
+
+    // One older Herder release condition names a local PR number instead.
+    let legacy = words.join(" ").to_ascii_lowercase();
+    let number = legacy
+        .strip_prefix("the release with pr #")?
+        .strip_suffix(" is live on server-100")?;
+    let number = number.parse::<u64>().ok().filter(|n| *n > 0)?;
+    Some(PullWait::new(format!("{HERDER_REPO}{number}"), true, true))
 }
 
 /// The still-running workflow compiles its own unchecked draft and can mark
@@ -144,16 +150,22 @@ pub(crate) fn current(task: &Task, now_ms: i64) -> Option<PullWait> {
         .as_deref()
         .and_then(super::parse_due)
         .is_some_and(|at| at > now_ms);
+    if let Some(until) = &task.until {
+        let mut wait = dependency(until)?;
+        if let Some(saved) = &task.pull_wait {
+            if saved.start && saved.url == wait.url && saved.rollout == wait.rollout {
+                wait.stage = saved.stage;
+            }
+        }
+        return Some(wait);
+    }
     if let Some(wait) = &task.pull_wait {
-        if wait.start && task.until.is_none() && !timed_pause {
+        if wait.start && !timed_pause {
             return None;
         }
         if crate::workflows::autopilot::pull_url(&wait.url).as_ref() == Some(&wait.url) {
             return Some(wait.clone());
         }
-    }
-    if let Some(until) = &task.until {
-        return dependency(until);
     }
     // A successful delivery is recorded explicitly. Failure reports and
     // blocked notes may link a PR but do not prove that the work is finished.
@@ -175,6 +187,7 @@ pub(crate) enum Reading {
     Waiting(Stage),
     Merged,
     Repair(&'static str),
+    ReviewUnavailable,
 }
 
 /// The shared head-check reader deduplicates reruns and treats cancelled
@@ -212,6 +225,21 @@ pub(crate) fn reading(pull: &Value, rolled_out: bool, wait: &PullWait) -> Option
         }
         _ => None,
     }
+}
+
+/// Retry unreadable PRs during the ordinary review window. Named dependencies
+/// and dated pauses already have review paths; only a delivery needs this one.
+pub(crate) fn unreadable_delivery(task: &Task, wait: &PullWait, now_ms: i64) -> Option<Reading> {
+    let changed = task
+        .goal
+        .at
+        .as_deref()
+        .and_then(super::parse_due)
+        .unwrap_or_default();
+    (!wait.start
+        && task.until.is_none()
+        && now_ms >= changed.saturating_add(super::deferred::LOOK_AGAIN_MS))
+    .then_some(Reading::ReviewUnavailable)
 }
 
 /// A resolved wait changes the item and releases it through the ordinary
@@ -266,6 +294,17 @@ pub(crate) fn update(
             } else {
                 String::new()
             });
+        }
+        Reading::ReviewUnavailable => {
+            line.goal.note = Some(format!(
+                "GitHub did not provide the status of {}. Verify the existing PR before retrying or closing.\n{result}",
+                wait.url
+            ));
+            // The ordinary blocked handler asks an agent to decide; no worker
+            // is offered the item and no merge or failure is inferred.
+            line.goal.state = Some(GoalState::Blocked);
+            line.assignee = Some(String::new());
+            line.tries = Some(task.tries);
         }
         Reading::Repair(reason) => {
             line.goal.via = Some("pull-repair".into());

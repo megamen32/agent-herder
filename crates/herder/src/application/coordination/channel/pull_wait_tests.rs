@@ -28,6 +28,18 @@ fn detect_delivery_and_dependency_without_taking_over_other_conditions() {
             format!("{PR} merged and https://github.com/a/b/pull/2 merged"),
             None,
         ),
+        (String::new(), None),
+        (
+            format!("{PR} is merged and the owner approves the release"),
+            None,
+        ),
+        (format!("{PR} is not merged"), None),
+        (format!("{PR} is merged or someone approves"), None),
+        (format!("{PR}/files is merged"), None),
+        (
+            "the release with PR #42 is live on server-100 and has approval".into(),
+            None,
+        ),
         (format!("the author explains the decision in {PR}"), None),
     ] {
         assert_eq!(
@@ -60,6 +72,25 @@ fn detect_delivery_and_dependency_without_taking_over_other_conditions() {
         let c = fold(&json!({"type":"task","id":"a","from":"agent","text":"do it","state":status,"note":note}).to_string());
         assert_eq!(current(&c.tasks["a"], NOW).is_some(), expected, "{status}");
     }
+}
+
+#[test]
+fn a_saved_stage_cannot_take_over_a_compound_condition() {
+    let condition = format!("{PR} is merged and the owner approves the release");
+    let mut saved = dependency(&format!("{PR} is merged")).unwrap();
+    saved.stage = Stage::Merge;
+    let input = json!({
+        "type":"task", "id":"a", "text":"wait for both", "from":"planner",
+        "at":AT, "due":"2027-01-06", "until":condition, "pullWait":saved
+    });
+    let channel = fold(&input.to_string());
+    let task = &channel.tasks["a"];
+    assert_eq!(task.until.as_deref(), Some(condition.as_str()));
+    assert!(task.pull_wait.is_some());
+    assert!(current(task, NOW).is_none());
+    assert_eq!(standing(&channel, task, NOW), Standing::Later);
+    let due = super::super::parse_due("2027-01-06").unwrap();
+    assert_eq!(standing(&channel, task, due), Standing::Decide);
 }
 
 #[test]
@@ -377,6 +408,7 @@ fn a_closed_dependency_is_reviewed_at_the_fallback_without_offering_the_work() {
         assert_eq!(current(task, NOW).unwrap().stage, Stage::Repair);
         assert_eq!(standing(&c, task, now - 1), Standing::Pull);
         assert_eq!(standing(&c, task, now), Standing::Decide);
+        assert!(unreadable_delivery(task, &wait, now).is_none());
         assert!(matches!(
             super::super::tree::need(&c, task, now),
             super::super::tree::Need::Decide { .. }
