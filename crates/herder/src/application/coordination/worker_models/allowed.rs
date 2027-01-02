@@ -47,6 +47,22 @@ pub(in crate::application::coordination) fn account(models: &WorkerModels, insta
     Some(named.map_or(found.clone(), |alias| format!("{}/{alias}", service(found))))
 }
 
+/// A remote question has no independent local account record. Conflicting
+/// equally specific configured places are not an authenticated identity.
+pub(in crate::application::coordination) fn unambiguous_account(
+    models: &WorkerModels, instance: &str, model: &str,
+) -> Option<String> {
+    let place = format!("{instance}/{model}");
+    let candidates = || models.account_places.iter()
+        .flat_map(|(account, places)| places.iter().map(move |known| (known, account)))
+        .filter(|(known, _)| begins(&place, known));
+    let (known, found) = candidates().max_by_key(|(known, _)| known.len())?;
+    if candidates().any(|(other, account)| other.len() == known.len() && account != found) {
+        return None;
+    }
+    account(models, instance, Some(model))
+}
+
 pub(in crate::application::coordination) fn service(account: &str) -> &str {
     account.split_once('/').map_or(account, |(service, _)| service)
 }

@@ -12,11 +12,15 @@ fn remote_question_reply_uses_only_the_same_turns_observed_model() {
     for case in [
         "allowed", "banned-account", "banned-model", "unknown-account",
         "requested-only", "unbound-model", "stale-message", "stale-turn",
-        "stale-session", "stale-instance", "not-pending", "forged", "other-topic",
+        "stale-session", "stale-instance", "stale-delivery", "receipt-model",
+        "ambiguous-account", "settled", "not-pending", "forged", "other-topic",
     ] {
         let mut config = settings();
         config["accountPlaces"]["gpt/pro100"] = json!(["astra-pro100","fixture-oc"]);
         config["accountPlaces"]["gpt/maha"] = json!(["astra-maha","fixture-ban"]);
+        if case == "ambiguous-account" {
+            config["accountPlaces"]["gpt/maha"] = json!(["fixture-oc"]);
+        }
         let mail = mail(config);
         let topic = if case == "other-topic" { "free" } else { "films" };
         direct(&mail.store, "mailbox_join", json!({
@@ -66,15 +70,18 @@ fn remote_question_reply_uses_only_the_same_turns_observed_model() {
             }
             "unbound-model" => { dispatch.as_object_mut().unwrap().remove("actual_model_receipt"); }
             "stale-message" => dispatch["actual_model_receipt"]["message_id"] = json!("assistant-old"),
+            "receipt-model" => dispatch["actual_model_receipt"]["model"] = json!(BANNED_MODEL),
+            "stale-delivery" => dispatch["actual_model_receipt"]["delivery_key"] = json!("delivery-old"),
             "stale-turn" => dispatch["actual_model_receipt"]["turn_id"] = json!("turn-old"),
             "stale-session" => dispatch["actual_model_receipt"]["native_session_id"] = json!("other-native"),
             "stale-instance" => dispatch["actual_model_receipt"]["instance"] = json!("other-instance"),
             _ => {}
         }
         let pending = if case == "not-pending" { json!([]) } else { json!([{"key":"ask-key"}]) };
+        let journal = if case == "settled" { json!({"ask-key":{"ok":true}}) } else { json!({}) };
         jobs.update(&job.id, |job| {
             job.state = JobState::Waiting;
-            job.result = Some(json!({"pending":pending,"dispatch":{"ask-key":dispatch}}));
+            job.result = Some(json!({"pending":pending,"journal":journal,"dispatch":{"ask-key":dispatch}}));
         }).unwrap().unwrap();
         // Exactly the replyTo API the generated question instructs the coordinator to use.
         let actual = call_with_jobs(&mail.store, Some(jobs.clone()), "mailbox_post", json!({
