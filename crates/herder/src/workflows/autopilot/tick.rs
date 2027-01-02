@@ -31,6 +31,9 @@ pub struct Runtime {
     pub pending: Vec<Intent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_recovery: Option<Recovery>,
+    /// Last workflow-owner recovery incorporated into the executor clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_recovery_epoch: Option<u64>,
     pub own_ids: HashSet<String>,
     pub backoff: backoff::Backoff,
     /// Callbacks owed to the Claude thread. Kept apart from `pending`, so a run that ends with one
@@ -373,6 +376,7 @@ fn reserve(
         });
     }
     let start = &chat.active.as_ref().unwrap().start;
+    chat.runtime.owner_recovery_epoch = None;
     chat.runtime.run = Some(Run {
         state: State::new(start.manual_key.clone(), at),
         cursor: start.command_id.clone(),

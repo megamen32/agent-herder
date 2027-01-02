@@ -499,7 +499,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       if (answer?.outcome === "done" && answer.pr && answer.checked === "nothing") {
         const rest = `${answer.result}\n${answer.pr}`;
         // Nobody holds the item meanwhile; if this run dies, it falls due by itself.
-        await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + longestLook + 3600000), note: `GitHub compiles its draft PR: ${rest}` });
+        await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + longestLook + 3600000), dueForHandOut: true, note: `GitHub compiles its draft PR: ${rest}` });
         const { outcome, note } = await compiled(answer.pr);
         const back = await call("goal_set", { ...item, state: "active", assignee: start.me });
         if (back.heldBy) return { id: start.id, heldBy: back.heldBy };
@@ -514,7 +514,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       answer = quotaAnswer(error, refused ? start.away ?? [] : route, answer) ?? { outcome: busy ? "unsent" : "lost", result: failure(error) };
     }
     if (answer.outcome === "waits") {
-      await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), note: `Waits, nothing to do until then: ${answer.result}` });
+      await call("goal_set", { ...item, state: "open", assignee: "", due: isoTime(await now() + waitsMs), dueForHandOut: true, note: `Waits, nothing to do until then: ${answer.result}` });
       return { id: start.id, outcome: "waits" };
     }
     const told = { outcome: answer.outcome, result: answer.result, ...(answer.checked ? { checked: answer.checked } : {}), again: Math.max(0, asked - 1), ...(refused ? { gptRefused: true } : {}), ...(answer.until ? { until: answer.until } : {}) };

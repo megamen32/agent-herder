@@ -298,6 +298,75 @@ fn personal_goals_are_owned_by_the_calling_threads_not_just_the_name() {
     assert_eq!(list(16)["goals"], json!([]));
 }
 
+#[cfg(unix)]
+#[test]
+fn reopening_frees_a_hand_out_wait_but_keeps_an_explicit_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(dir.path().join("channels"));
+    let invoke = |tool, mut args: Value, step: i64| {
+        let ctx = Context {
+            now_ms: step, at: format!("1970-01-01T00:00:0{step}Z"),
+            new_id: format!("m-{step}"), new_key: "test".into(),
+            via: "test".into(), session: None, mark: None,
+            public_base: "https://herder.example".into(), harnesses: Default::default,
+        };
+        args["topic"] = json!("p");
+        super::super::mailbox::call(&store, tool, args, &ctx).unwrap()
+    };
+    let due = "1970-01-01T06:00:00Z";
+    for (id, automatic, replace, expected) in [
+        ("automatic", true, false, "free"),
+        ("explicit", false, false, "later"),
+        ("replaced", true, true, "later"),
+    ] {
+        invoke("goal_set", json!({
+            "id": id, "me": "herder-hands-job", "text": "Finish the fix", "state": "active",
+        }), 1);
+        let mut wait = json!({
+            "id": id, "me": "herder-hands-job", "state": "open", "assignee": "", "due": due,
+            "note": "Waits, nothing to do until then: checks",
+        });
+        if automatic {
+            wait["dueForHandOut"] = json!(true);
+        }
+        let waiting = invoke("goal_set", wait, 2);
+        assert_eq!(waiting["task"]["standing"], "later", "{waiting}");
+        if replace {
+            invoke("goal_set", json!({"id": id, "me": "dot", "due": due}), 3);
+        }
+
+        let reopened = invoke("goal_set", json!({
+            "id": id, "me": "dot", "state": "open", "assignee": "", "note": "New work",
+        }), 4);
+        assert_eq!(reopened["task"]["standing"], expected, "{reopened}");
+        let reread = invoke("goal_list", json!({"me": "dot"}), 5);
+        let item = reread["tasks"].as_array().unwrap().iter().find(|row| row["id"] == id).expect("reopened item is visible on the board");
+        assert_eq!(item["standing"], expected, "{reread}");
+        assert_eq!(item["due"].as_str(), (expected == "later").then_some(due));
+    }
+    // Server-calculated draft recheck times have the same provenance as the
+    // workflow's check wait. Lost workers and provider quota are different holds.
+    for (outcome, expected) in [("unchecked", "free"), ("lost", "later"), ("quota", "later")] {
+        invoke("goal_set", json!({
+            "id": outcome, "me": "herder-hands-job", "text": "Finish the draft",
+            "state": "active", "size": "S",
+        }), 1);
+        let answer = json!({"outcome":outcome,"result":"Worker receipt","until":21_600_000});
+        let waiting = invoke("goal_set", json!({
+            "id": outcome, "me": "herder-hands-job", "answer":answer,
+        }), 2);
+        assert_eq!(waiting["task"]["standing"], "later", "{waiting}");
+        assert_eq!(waiting["task"]["dueForHandOut"].as_bool().unwrap_or(false), outcome == "unchecked");
+        let reopened = invoke("goal_set", json!({
+            "id": outcome, "me": "dot", "state": "open", "assignee": "", "note": "New work",
+        }), 3);
+        assert_eq!(reopened["task"]["standing"], expected, "{reopened}");
+        let reread = invoke("goal_list", json!({"me":"dot"}), 4);
+        let item = reread["tasks"].as_array().unwrap().iter().find(|row| row["id"] == outcome).expect("reopened item is visible on the board");
+        assert_eq!(item["standing"], expected, "{reread}");
+        assert_eq!(item["due"].is_null(), expected == "free");
+    }
+}
 
 #[cfg(unix)]
 #[test]
