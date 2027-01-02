@@ -53,6 +53,13 @@ def abandoned_runner(jobs):
                     ("success", "neutral", "skipped", "cancelled", "failure") for job in jobs))
 
 
+def abandoned_rerun_is_current(refs, run, base, tip):
+    """Only rerun the original red attempt while both refs still match."""
+    return (refs == {"main": base, "integration": tip}
+            and run.get("head_sha") == tip and run.get("status") == "completed"
+            and run.get("conclusion") == "failure" and run.get("run_attempt") == 1)
+
+
 def orphaned(batch, base, candidates, age):
     """A published batch with no run at all is dropped once it is old and no longer what would be published."""
     members = batch["group"] + ([batch["probe"]] if batch["probe"] else [])
@@ -249,11 +256,9 @@ class GitHub:
 
     def rerun_failed(self, run, base, tip):
         # A concurrent/manual rerun or a changed ref wins.
-        if self.refs("main", "integration") != {"main": base, "integration": tip}:
-            return False
+        refs = self.refs("main", "integration")
         current = self.api(f"actions/runs/{run['id']}")
-        if (current.get("head_sha") == tip and current.get("status") == "completed"
-                and current.get("conclusion") == "failure" and current.get("run_attempt") == 1):
+        if abandoned_rerun_is_current(refs, current, base, tip):
             self.api(f"actions/runs/{run['id']}/rerun-failed-jobs", "-X", "POST")
             return True
         return False

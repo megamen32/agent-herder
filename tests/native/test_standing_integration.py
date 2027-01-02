@@ -281,6 +281,25 @@ class StandingIntegrationTest(unittest.TestCase):
         with self.assertRaisesRegex(queue.CommandError, "incomplete"):
             gh.run_jobs(run)
 
+    def test_abandoned_rerun_is_current(self):
+        refs = {"main": "base", "integration": "tip"}
+        run = dict(head_sha="tip", status="completed", conclusion="failure", run_attempt=1)
+        for observed_refs, observed_run, expected in [
+            (refs, run, True),
+            (dict(refs, main="moved"), run, False),
+            (dict(refs, integration="moved"), run, False),
+            ({"main": "base"}, run, False),
+            (refs, dict(run, head_sha="different"), False),
+            (refs, dict(run, status="queued"), False),
+            (refs, dict(run, conclusion="success"), False),
+            (refs, dict(run, run_attempt=2), False),
+        ]:
+            with self.subTest(refs=observed_refs, run=observed_run):
+                self.assertEqual(
+                    queue.abandoned_rerun_is_current(observed_refs, observed_run, "base", "tip"),
+                    expected,
+                )
+
     def test_rerun_boundary_checks_both_refs_and_current_attempt(self):
         gh = object.__new__(queue.GitHub)
         run = dict(id=17, run_attempt=1)
