@@ -385,7 +385,7 @@ class GitHub:
                         mac_members.append(dict(number=number, head=sha, repository_id=repo["id"],
                                                 merge=self.git("rev-parse", "HEAD")[1],
                                                 tree=self.git("rev-parse", "HEAD^{tree}")[1]))
-                except (CommandError, KeyError, TypeError):
+                except (CommandError, KeyError, TypeError, ValueError, AttributeError):
                     # An ordinary hosted integration must not depend on Mac metadata.
                     pass
         if not joined and not probe:
@@ -415,7 +415,7 @@ class GitHub:
                 # the exact run SHA, which cannot be part of its own commit message.
                 self.api(f"statuses/{head}", "-f", "state=success", "-f",
                          "context=mac-ci / batch-provenance", "-f", "description=" + manifest["tree"])
-            except CommandError:
+            except (CommandError, ValueError):
                 print("Mac batch receipt unavailable; keep hosted fallback")
         return True
 

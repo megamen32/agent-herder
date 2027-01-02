@@ -93,8 +93,12 @@ def public_api(path=""):
     # and falls back on rate limits or unavailable evidence.
     url = f"https://api.github.com/repos/{PUBLIC}" + (f"/{path}" if path else "")
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "herder-mac-ci"})
-    with urllib.request.urlopen(request, timeout=5) as response:
-        return json.load(response)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=5) as response:
+        data = response.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
+            raise ValueError("GitHub provenance response too large")
+        return json.loads(data)
 
 
 def verify_run(run_id, attempt, source, watch, *, api=public_api, fresh=False, now=None):
