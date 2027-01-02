@@ -1,4 +1,6 @@
 use super::*;
+use super::super::owner_callback_turns::ObservedTurn;
+use std::sync::Arc;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct RegistrationKey {
@@ -62,6 +64,7 @@ pub(super) struct ScanState {
     follow: HashMap<RegistrationKey, u8>,
     /// Event generation for each registration; stale reads must not settle a newer event.
     event_generation: HashMap<RegistrationKey, u64>,
+    legacy_admissions: HashMap<RegistrationKey, LegacyAdmission>,
 }
 #[cfg(test)]
 impl ScanState {
@@ -75,7 +78,9 @@ struct Work {
     key: RegistrationKey,
     child: TrackedChild,
     native: bool,
+    legacy_admission: Option<LegacyAdmission>,
     stamp: Option<i64>,
+    sent: Option<u64>,
     previous: Option<CallbackStamp>,
     explicit: std::sync::Arc<HashSet<(String,String)>>,
     /// Read for an end-of-turn event or its follow-up.
@@ -202,6 +207,11 @@ fn plan_observed(
         reconcile_seen(&mut state.seen,&current);
         state.follow.retain(|key,_|current.contains(key));
         state.event_generation.retain(|key,_|current.contains(key));
+        // An unavailable inventory is not evidence that a registration vanished.
+        let observed: HashSet<_> = groups.iter().map(|owner| &owner.instance).collect();
+        state.legacy_admissions.retain(|key, retry| {
+            current.contains(key) || !observed.contains(&retry.instance)
+        });
     }
     let mut rows=Vec::new();
     let mut work=HashMap::new();
@@ -236,15 +246,21 @@ fn plan_observed(
                 },event),
                 readiness,new_send:read_backoff::sent_after(backoff,sent)||event,
             };
-            let Some(choice)=schedule::choose(facts) else {
-                continue;
+            let legacy_admission = state.legacy_admissions.get(&key).cloned();
+            let choice = if let Some(retry) = &legacy_admission {
+                // Retry the exact outcome, not the browser read; the silent watch's
+                // cutoff and the source's recent-history window no longer apply.
+                (at >= retry.retry_at).then_some(schedule::Choice { native: false, urgent: false })
+            } else {
+                schedule::choose(facts)
             };
+            let Some(choice) = choice else { continue; };
             let event=event&&choice.native;
-            if !event { state.follow.remove(&key); }
+            if !event && legacy_admission.is_none() { state.follow.remove(&key); }
             rows.push((key.clone(),owner.index,choice.urgent));
             work.insert(key.clone(),Work {
                 owner:owner.index,previous:state.seen.get(&key).copied(),key,child,
-                native:choice.native,stamp,explicit:explicit.clone(),event,
+                native:choice.native,legacy_admission,stamp,sent,explicit:explicit.clone(),event,
                 event_generation,
             });
         }
@@ -260,64 +276,183 @@ fn plan_observed(
     ScanPlan{registered,pending,work}
 }
 
+/// Observed terminal turns whose outbox write still needs a local retry.
+#[derive(Clone)]
+struct LegacyAdmission {
+    turns: Arc<Vec<ObservedTurn>>,
+    instance: InstanceRef,
+    child: herder::domain::address::SessionRef,
+    native_id: String,
+    observed_at: u64,
+    running: bool,
+    sent: Option<u64>,
+    retry_at: u64,
+}
+
 #[derive(Default)]
 struct WorkResult {
     reads: usize,
     stamp: Option<CallbackStamp>,
     retry: bool,
+    legacy_admission: Option<LegacyAdmission>,
     /// The read still saw the newest turn open.
     open: bool,
 }
 
-fn admission_needs_retry(admission: &Result<Result<completion::Admission,completion::OutboxError>,&'static str>) -> bool {
+type AdmissionResult = Result<Result<completion::Admission, completion::OutboxError>, &'static str>;
+
+fn admission_needs_retry(admission: &AdmissionResult) -> bool {
     // Only a local store failure is retried at the discovery edge. A
     // duplicate/conflict/invalid admission is not another send attempt.
     matches!(admission,Err(_) | Ok(Err(completion::OutboxError::StoreUnavailable|completion::OutboxError::InvalidRecord)))
+}
+
+enum AdmissionTransition {
+    Retry(LegacyAdmission),
+    Settle(read_backoff::Read),
+}
+
+/// Interpret the results of one retry. A gate veto means the turn is no
+/// longer eligible; only unresolved writes retain their exact outcome.
+fn after_admission_retry(
+    mut retry: LegacyAdmission,
+    attempts: Vec<(ObservedTurn, Option<AdmissionResult>)>,
+) -> AdmissionTransition {
+    let pending: Vec<_> = attempts.into_iter().filter_map(|(turn, attempt)| {
+        attempt.as_ref().is_some_and(admission_needs_retry).then_some(turn)
+    }).collect();
+    if pending.is_empty() {
+        AdmissionTransition::Settle(read_backoff::legacy_chat_read(retry.running, true))
+    } else {
+        retry.turns = Arc::new(pending);
+        AdmissionTransition::Retry(retry)
+    }
+}
+
+/// Admit an observed turn; only the durable outbox may deliver it.
+fn admit_turn(
+    authority: &ScopedAuthority,
+    gate: &readiness::Gate,
+    registration: &TrackedChild,
+    child: &herder::domain::address::SessionRef,
+    native_id: &str,
+    turn: &ObservedTurn,
+) -> AdmissionResult {
+    let TrackedChild { target, parent, completion, .. } = registration;
+    let prefix = completion::callback_message_prefix();
+    let body = if gate.cloud {
+        let name = completion
+            .as_ref()
+            .and_then(|item| item.name.as_deref())
+            .or(turn.title.as_deref())
+            .unwrap_or("session");
+        readiness::cloud_message(&target.harness, name, native_id, turn)
+    } else if turn.failure.is_some() || turn.status == "retrying" {
+        format!(
+            "[Herder] Child {} {}",
+            child.0,
+            readiness::cloud_message(
+                &target.harness,
+                "session",
+                native_id,
+                turn,
+            )
+        )
+    } else {
+        render(
+            &child.0,
+            native_id,
+            turn.title.as_deref(),
+            &turn.status,
+            turn.last_assistant.as_deref(),
+            turn.cause.as_deref(),
+        )
+    };
+    let event = ChildCompletion {
+        event_id: turn.turn_id.clone(),
+        child: child.clone(),
+        parent: Some(gate.parent_ref.clone()),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    // The row exists before any send. A rediscovered turn finds it
+    // and changes nothing.
+    authority.callback_store(|writer| {
+        let mut core = CompletionCore::new(writer, now);
+        core.accept_payload(
+            &event,
+            json!({
+                "message": format!("{prefix}{body}"),
+                "parent_peer": parent,
+                "title": turn.title,
+            }),
+        )
+    })
 }
 
 /// One scheduled observation. The delivery worker still owns sending, receipt
 /// settlement and uncertain outcomes; this edge only admits durable rows.
 fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
     let mut result = WorkResult::default();
+    let Work { key,child:registration,native,legacy_admission,stamp,sent,previous,explicit,.. } = work;
+    result.legacy_admission = legacy_admission.map(|mut retry| {
+        retry.retry_at = now().saturating_add(read_backoff::gap_ms(1));
+        retry
+    });
     if stopping::requested() { return result; }
-    let Work { key,child,native,stamp,previous,explicit,.. } = work;
     let event_feed = child_owner.callback_events.is_some();
     let policy = &child_owner.policy;
     let Ok(authority) = ScopedAuthority::new(policy.db.clone(),policy.gate.clone(),policy.generation.clone())
         else { return result; };
-    let TrackedChild { reference,parent,target,completion } = child;
+    let TrackedChild { reference,parent,target,completion } = &registration;
     // Only selected pending work reaches this gate, never the whole inventory.
-    let gate = readiness::gate(child_owner,&reference,&parent);
-    readiness::emit(child_owner,&authority,&reference,&target.native_session_id,&parent,&gate);
+    let gate = readiness::gate(child_owner,reference,parent);
+    if let Some(retry) = &result.legacy_admission {
+        let Ok((child, address, _)) = authorize_reference(&child_owner.identity, policy, &child_owner.instance, reference)
+            else { return result; };
+        if child != retry.child || address.native_session_id != retry.native_id {
+            // The grant now names a different child; never apply old evidence to it.
+            result.legacy_admission = None;
+            return result;
+        }
+        let attempts = retry.turns.iter().map(|turn| {
+            let admission = gate.admits(turn, None, &explicit, reference).then(|| {
+                admit_turn(&authority, &gate, &registration, &child, &address.native_session_id, turn)
+            });
+            (turn.clone(), admission)
+        }).collect();
+        match after_admission_retry(retry.clone(), attempts) {
+            AdmissionTransition::Retry(pending) => result.legacy_admission = Some(pending),
+            AdmissionTransition::Settle(read) => {
+                read_backoff::settle_legacy(&key, read, retry.observed_at, retry.sent);
+                result.legacy_admission = None;
+            }
+        }
+        return result;
+    }
+    readiness::emit(child_owner,&authority,reference,&target.native_session_id,parent,&gate);
     let controlled = child_owner.callback_control.is_some();
-    let Some(((child,address),Ok(observation))) = scan_work(
+    let callback_inputs = profiles::profile(&child_owner.harness).callback_inputs;
+    let legacy = callback_inputs && completion.is_none();
+    let Some(((child,address),(Ok(observation),read_started))) = scan_work(
         native,controlled,
-        || authorize_reference(&child_owner.identity,policy,&child_owner.instance,&reference)
+        || authorize_reference(&child_owner.identity,policy,&child_owner.instance,reference)
             .ok().map(|(child,address,_)|(child,address)),
         |_| !controlled && completion.as_ref().is_some_and(|callback| {
-            skip_recorded_before_native_read(true,callback_recorded(child_owner,&reference,&callback.turn_id))
+            skip_recorded_before_native_read(true,callback_recorded(child_owner,reference,&callback.turn_id))
         }),
         |(_,address)| child_owner.callback_running(address),
         |(child,address)| {
             result.reads += 1;
+            let read_started = now();
             let stamp = stamp.filter(|_| controlled && address.native_session_id == target.native_session_id);
             let observation = child_owner.callback_turns(address,child,completion.as_ref().map(|callback|callback.turn_id.as_str()));
             result.open = observation.as_ref().is_ok_and(|observed| observed.open);
-            if profiles::profile(&child_owner.harness).callback_inputs {
-                if completion.is_some() {
+            if callback_inputs {
+                if !legacy {
                     read_backoff::settle_callback_input(&key, now());
-                } else {
-                    let observed = observation.as_ref().ok();
-                    let recorded: Vec<bool> = observed.filter(|o| !o.turns.is_empty()).map(|o| {
-                        let db = read_store(policy).ok();
-                        o.turns.iter().map(|turn| db.as_ref().is_some_and(|db| {
-                            callback_recorded_in(db, &reference, &turn.turn_id)
-                        })).collect()
-                    }).unwrap_or_default();
-                    let read = read_backoff::legacy_chat_read(
-                        observed.is_some_and(|o| o.open), &recorded,
-                    );
-                    read_backoff::settle(&key, read, now());
+                } else if observation.is_err() {
+                    read_backoff::settle_legacy(&key, read_backoff::Read::Failed, read_started, sent);
                 }
             } else if turn_end::books_reads(read_backoff::polled(child_owner),event_feed,controlled)
                 || (event_feed && controlled && observation.is_err())
@@ -325,7 +460,7 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
                 let recorded:Vec<bool> = observation.as_ref().map(|observed| {
                     let db = read_store(policy).ok();
                     observed.turns.iter().map(|turn| db.as_ref().is_some_and(|db|
-                        callback_recorded_in(db,&reference,&turn.turn_id))).collect()
+                        callback_recorded_in(db,reference,&turn.turn_id))).collect()
                 }).unwrap_or_default();
                 let read = if event_feed && controlled && observation.is_err() {
                     read_backoff::Read::Failed
@@ -339,70 +474,46 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
                 Err("observation_busy") => busy_stamp(previous,stamp),
                 Err(_) => CallbackStamp::settled(stamp),
             });
-            observation
+            (observation,read_started)
         },
     ) else { return result; };
-    let prefix = completion::callback_message_prefix();
+    let running = observation.running;
+    let terminal_seen = !observation.turns.is_empty();
+    let mut pending = Vec::new();
     let wanted = observation.turns.into_iter().filter(|turn| {
-        gate.admits(turn, completion.as_ref(), &explicit, &reference)
+        gate.admits(turn, completion.as_ref(), &explicit, reference)
     });
     for turn in reportable(wanted, gate.cloud) {
-        let body = if gate.cloud {
-            let name = completion
-                .as_ref()
-                .and_then(|item| item.name.as_deref())
-                .or(turn.title.as_deref())
-                .unwrap_or("session");
-            readiness::cloud_message(&target.harness, name, &address.native_session_id, &turn)
-        } else if turn.failure.is_some() || turn.status == "retrying" {
-            format!(
-                "[Herder] Child {} {}",
-                child.0,
-                readiness::cloud_message(
-                    &target.harness,
-                    "session",
-                    &address.native_session_id,
-                    &turn,
-                )
-            )
-        } else {
-            render(
-                &child.0,
-                &address.native_session_id,
-                turn.title.as_deref(),
-                &turn.status,
-                turn.last_assistant.as_deref(),
-                turn.cause.as_deref(),
-            )
-        };
-        let event = ChildCompletion {
-            event_id: turn.turn_id.clone(),
-            child: child.clone(),
-            parent: Some(gate.parent_ref.clone()),
-            confirmed: true,
-            parent_stopped: false,
-        };
-        // The row exists before any send. A rediscovered turn finds it
-        // and changes nothing.
-        let admission = authority.callback_store(|writer| {
-            let mut core = CompletionCore::new(writer, now);
-            core.accept_payload(
-                &event,
-                json!({
-                    "message": format!("{prefix}{body}"),
-                    "parent_peer": parent,
-                    "title": turn.title,
-                }),
-            )
-        });
+        let admission = admit_turn(&authority, &gate, &registration, &child, &address.native_session_id, &turn);
         if matches!(&admission,Ok(Err(completion::OutboxError::InvalidRecord))) {
             // The record is retained, explicitly unknown, and cannot be
             // overwritten or leased. Re-observe after backoff in case an
             // operator repairs the evidence, not in a hot loop.
             herder::application::log_queue::line("parent callback discovery: unresolved outbox identity");
-            read_backoff::settle(&key,read_backoff::Read::Failed,now());
+            if !legacy {
+                read_backoff::settle(&key,read_backoff::Read::Failed,now());
+            }
         }
-        result.retry |= admission_needs_retry(&admission);
+        if admission_needs_retry(&admission) {
+            if legacy {
+                pending.push(turn);
+            } else {
+                result.retry = true;
+            }
+        }
+    }
+    if legacy {
+        if pending.is_empty() {
+            let read = read_backoff::legacy_chat_read(running, terminal_seen);
+            read_backoff::settle_legacy(&key, read, read_started, sent);
+        } else {
+            result.legacy_admission = Some(LegacyAdmission {
+                turns: Arc::new(pending), instance: child_owner.instance.clone(),
+                child, native_id: address.native_session_id, observed_at: read_started,
+                running, sent,
+                retry_at: now().saturating_add(read_backoff::gap_ms(1)),
+            });
+        }
     }
     if result.retry {
         // Another owner's short commit can temporarily own the same gate.
@@ -416,6 +527,9 @@ fn execute_work(child_owner: &BoundOwner, work: Work) -> WorkResult {
 /// Records one finished observation: its stamp, a local retry, and the
 /// follow-up of an end-of-turn event whose read still saw the turn open.
 fn record_result(state: &mut ScanState, key: &RegistrationKey, event: bool, event_generation: Option<u64>, result: WorkResult) {
+    let retrying_admission = state.legacy_admissions.remove(key).is_some();
+    if let Some(retry) = result.legacy_admission { state.legacy_admissions.insert(key.clone(), retry); }
+    if retrying_admission { return; }
     if let Some(stamp) = result.stamp { state.seen.insert(key.clone(),stamp); }
     let current_generation = state.event_generation.get(key).copied();
     if event && event_generation != current_generation {

@@ -394,3 +394,4 @@ mod recent_tabs;
 mod read_labels;
 mod foreign_tabs;
 mod blank_tabs;
+mod router_read;

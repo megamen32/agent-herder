@@ -140,7 +140,17 @@ impl Sessions {
         if !matches!(read, Err(RpcError::RateLimited(_) | RpcError::Paused(..) | RpcError::Unavailable)) || config.provider != Provider::ChatGpt {
             return read;
         }
-        super::super::stream_rows::or_stream(read, super::super::stream_rows::of(config, remote, session, limit).await)
+        let read = super::super::stream_rows::or_stream(read, super::super::stream_rows::of(config, remote, session, limit).await);
+        // The page read failed, but the stream may have returned the final
+        // answer. Keep the same exact binding and page-probe safety here.
+        if let Ok(rows) = &read
+            && final_answer(rows).is_some()
+            && !self.text_running(remote)
+            && let Ok(Some(draft)) = self.saved_draft(config, remote)
+        {
+            Box::pin(router_tab::close_after_answer(config, &draft, rows)).await;
+        }
+        read
     }
 
     /// The chat is not read on the anchor but through its own tab (see `own_tab`).
@@ -190,7 +200,8 @@ impl Sessions {
             && config.bezbrowser.is_some()
             && !works
             && let Some(answer) = final_answer(&rows)
-            && let Ok(Some(target)) = self.saved_target(config, remote)
+            && let Ok(Some(draft)) = self.saved_draft(config, remote)
+            && let Some(target) = draft.target_id.as_deref()
             && let Ok(memory) = tab_open::memory(config)
         {
             let now = chrono::Utc::now().timestamp_millis() as u64;
@@ -212,6 +223,12 @@ impl Sessions {
                     }
                 }
                 policy::Release::Keep => (),
+            }
+            // The reader has now given up its writer lease. A canonical chat
+            // id and its admitted draft id reach this same final-read boundary.
+            // Reuse the binding we already looked up instead of listing drafts again.
+            if remote == place && !self.text_running(remote) {
+                Box::pin(router_tab::close_after_answer(config, &draft, &rows)).await;
             }
         }
         Ok(rows)

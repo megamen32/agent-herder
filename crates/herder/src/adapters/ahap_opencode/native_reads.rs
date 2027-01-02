@@ -5,6 +5,46 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
         target: &SessionAddress,
     ) -> Result<Option<crate::application::scoped_stop::wait_automation::NativeTurn>, ReadError>
     {
+        self.read_current_turn(target, false)
+    }
+
+    fn recent_turns(
+        &self,
+        target: &SessionAddress,
+        _since_ms: u64,
+    ) -> Result<Vec<crate::application::scoped_stop::wait_automation::NativeTurn>, ReadError> {
+        self.read_current_turn(target, self.policy.harness == "chatgpt")
+            .map(|turn| turn.into_iter().collect())
+    }
+
+    fn observed_turn(
+        &self,
+        target: &SessionAddress,
+        turn_id: &str,
+    ) -> Result<Option<crate::application::scoped_stop::wait_automation::NativeTurn>, ReadError>
+    {
+        if !self.matches(target) || !valid_native_id(turn_id) {
+            return Ok(None);
+        }
+        if self.policy.harness == "chatgpt" {
+            return chatgpt_callback::read(self, &target.native_session_id, turn_id);
+        }
+        let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
+        Ok(self.with_answer(
+            target,
+            exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
+                .filter(|t| t.turn_id == turn_id),
+            false,
+        ))
+    }
+}
+
+impl AhapOpenCode {
+    fn read_current_turn(
+        &self,
+        target: &SessionAddress,
+        background: bool,
+    ) -> Result<Option<crate::application::scoped_stop::wait_automation::NativeTurn>, ReadError> {
         use crate::application::scoped_stop::wait_automation::{NativeTurnStatus, native_turn};
         if !self.matches(target) {
             return Err(ReadError("wrong instance".into()));
@@ -31,46 +71,40 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
             } else {
                 turn.status.terminal()
             }
-        })))
+        }), background))
     }
-    fn observed_turn(
-        &self,
-        target: &SessionAddress,
-        turn_id: &str,
-    ) -> Result<Option<crate::application::scoped_stop::wait_automation::NativeTurn>, ReadError>
-    {
-        if !self.matches(target) || !valid_native_id(turn_id) {
-            return Ok(None);
-        }
-        if self.policy.harness == "chatgpt" {
-            return chatgpt_callback::read(self, &target.native_session_id, turn_id);
-        }
-        let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
-        Ok(self.with_answer(
-            target,
-            exact_native_turn(&session, &target.native_session_id, &self.policy.harness)
-                .filter(|t| t.turn_id == turn_id),
-        ))
-    }
-}
-
-impl AhapOpenCode {
     /// A finished turn carries the answer it ended with, so its callback can quote it. The session
     /// row of ZCode has no assistant text (live 29.12), so the answer is read from the messages.
     fn with_answer(
         &self,
         target: &SessionAddress,
         turn: Option<crate::application::scoped_stop::wait_automation::NativeTurn>,
+        background: bool,
     ) -> Option<crate::application::scoped_stop::wait_automation::NativeTurn> {
         let mut turn = turn?;
         if turn.status.terminal() && turn.last_assistant.is_none() {
             turn.last_assistant = self
-                .raw_call("getSessionMessages", json!({"id":target.native_session_id,"limit":50}))
+                .raw_call("getSessionMessages", answer_request(&target.native_session_id, background))
                 .ok()
                 .and_then(|rows| turn_answer(&rows));
         }
         Some(turn)
     }
+}
+
+/// History hydration for ChatGPT callback discovery must not refresh idle time.
+fn answer_request(session: &str, background: bool) -> Value {
+    let mut params = json!({"id":session,"limit":50});
+    if background {
+        params["background"] = json!(true);
+    }
+    params
+}
+
+#[test]
+fn callback_answer_hydration_is_background_but_an_ordinary_read_is_unchanged() {
+    assert_eq!(answer_request("s", true), json!({"id":"s","limit":50,"background":true}));
+    assert_eq!(answer_request("s", false), json!({"id":"s","limit":50}));
 }
 
 /// Pure: the answer that ended the last turn: the last assistant text after the last user message.
