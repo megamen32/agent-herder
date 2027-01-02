@@ -310,7 +310,7 @@ fn rpc(
             }
             if method == "initialize" && object["error"]["code"] == -32012 {
                 use crate::wire_versions::{AHAP, compatibility};
-                return Err(compatibility(AHAP, object.pointer("/error/data/ahapVersion").and_then(Value::as_str))
+                return Err(compatibility(AHAP, object["error"].pointer("/data/ahapVersion").and_then(Value::as_str))
                     .error("AHAP major differs: update Herder on this machine",
                            "AHAP major differs: update this adapter")
                     .map_or(AhapError::Remote, AhapError::VersionMismatch));
