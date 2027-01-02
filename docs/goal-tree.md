@@ -68,6 +68,8 @@ Only an explicit \`needsOwner\` question with options goes on the board as a dec
 
 **What an agent put off** with `until` is **Later** and nobody is offered it until its `due`. Then it needs a decision, like a branch: its lead gets one letter, or a planner starts. The planner's prompt names the condition and the reason; it starts the work (`until: ""`, state open, no assignee), puts it off again with a fresh reason (a week later, or on the new `due`), or asks the owner if only the owner can know. An older item without a date is looked at 7 days after its last change. The planner's answer on such an item is a decision, never its proof of work. Put-off items under a branch are listed in each decision prompt of that branch with their conditions (`Put off … until: …`).
 
+A direction put off with just `due` also needs a decision when the date arrives, even if its children are moving. A decision recorded on or after that date returns the direction to ordinary planning.
+
 An agent that joins a topic with a goal (`mailbox_join`), or calls `goal_list {topic, me}` there first, gets `tree`: two lines, the goal and the direction its own items serve, or the ids of the open directions when it has none. Once per agent and topic (marked in `tree-told.jsonl` beside the topics).
 
 At the end of a turn the Stop hook keeps its question about unfinished items and adds one line only when the session holds an open item without a parent in a topic that has a goal. Still one question per session end, never two turns. Whether the owner told the session to put something off and it filed nothing cannot be seen without a model, so herder does not ask about it.

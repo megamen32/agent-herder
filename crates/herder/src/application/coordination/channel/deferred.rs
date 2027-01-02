@@ -91,6 +91,7 @@ pub fn standing(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
     if super::tree::branch(channel, task) {
         return match super::tree::need(channel, task, now_ms) {
             super::tree::Need::Decide { .. } => Standing::Decide,
+            super::tree::Need::Later => Standing::Later,
             _ => Standing::Branch,
         };
     }
