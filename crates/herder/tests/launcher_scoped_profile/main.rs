@@ -22,6 +22,7 @@ use std::{
 mod ahap_isolation;
 mod ahap_public;
 mod authority_store;
+mod authority_wal_recovery;
 mod chatgpt_vibe;
 mod claude_web_listing;
 mod codex_cloud;
