@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Синхронизация правил агентов
+ConditionPathExists=%E/agent-herder/helpers/fleet-agent-rules-sync.env
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/fleet-agent-rules-sync.env
+ExecStart=/usr/bin/python3 "%E/agent-herder/helpers/release/deploy/fleet-agent-rules-sync/fleet-agent-rules-sync.py" $ARGS
+TimeoutStartSec=5min

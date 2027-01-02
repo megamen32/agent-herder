@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Сбор показаний лимитов
+ConditionPathExists=%E/agent-herder/helpers/limit-readings.env
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

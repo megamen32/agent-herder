@@ -20,6 +20,8 @@ mod cleanup_paths;
 mod cron_watch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod drain;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod helper_units;
 mod hooks;
 mod oauth;
 mod oidc;
@@ -511,12 +513,19 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
+    let helpers = helper_units::routes(helper_units::Units::for_home(&home));
+    let helpers = if let Some(oauth) = workflow_sso.clone() {
+        helpers.route_layer(middleware::from_fn_with_state(oauth, panel::human_question_owner))
+    } else {
+        helpers
+    };
     if let Some(store) = herder::application::coordination::channel_store::ChannelStore::from_env() {
         tokio::spawn(herder::application::coordination::worker_models::coding_rating::maintain(
             store.root().to_owned(),
         ));
     }
     let mut routes = Router::new()
+        .merge(helpers)
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
         .nest_service("/mcp", service)

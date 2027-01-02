@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Проверка старых кэшей сборки
+ConditionPathExists=%E/agent-herder/helpers/cargo-target-sweep.env
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1d
+
+[Install]
+WantedBy=timers.target

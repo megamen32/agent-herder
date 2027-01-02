@@ -69,7 +69,9 @@ class LocalInstall(unittest.TestCase):
                  'AGENT_HERDER_MESHD_SERVICE_SOCKET':str(receipt),
                  'AGENT_HERDER_MESHD_ALLOWED_PEERS':'a'*64,
                  'AGENT_HERDER_MAIL_HOME':'b'*64,
-                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(root/'fixture-codex')}
+                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(root/'fixture-codex'),
+                 'HOME':str(root),'XDG_CONFIG_HOME':str(root/'config'),'XDG_RUNTIME_DIR':str(root/'runtime'),
+                 'DBUS_SESSION_BUS_ADDRESS':f'unix:path={root}/fixture-bus'}
             cmd=['sh',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local']
             snapshots=[]
             for iteration in range(2):
@@ -92,9 +94,9 @@ class LocalInstall(unittest.TestCase):
                     self.assertIn('Healthy local cabinet:', ''.join(lines))
                     # Read the next line, exactly as an owner would copy it.
                     login=proc.stdout.readline().strip()
-                    self.assertEqual(login,f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(Path.home()/".codex"))} codex login')
+                    self.assertEqual(login,f'For first Codex sign-in: CODEX_HOME={shlex.quote(str(root/".codex"))} codex login')
                     self.assertEqual(shlex.split(login.split('For first Codex sign-in: ',1)[1]),
-                                      [f'CODEX_HOME={Path.home()}/.codex','codex','login'])
+                                      [f'CODEX_HOME={root}/.codex','codex','login'])
 
                     auth=home/'local/herder-owner-home/authority'
                     snapshots.append({p.name:p.read_bytes() for p in auth.iterdir() if p.is_file()})
@@ -110,11 +112,11 @@ class LocalInstall(unittest.TestCase):
             self.assertEqual((home/'current/VERSION').read_text().strip(),'dev-fixture-2')
             self.assertEqual(os.readlink(home/'previous'),'releases/dev-fixture')
             profile=json.loads((home/'local/herder-owner-home/authority/profile.json').read_text())
-            self.assertEqual(profile['owner']['code_home'],str(Path.home()/'.codex'))
+            self.assertEqual(profile['owner']['code_home'],str(root/'.codex'))
             self.assertFalse(profile['owner']['restrict_cwd'])
             self.assertTrue(profile['owner']['codex_metadata_inventory'])
             self.assertEqual(json.loads(receipt.read_text()), {
-                'CODEX_HOME':str(Path.home()/'.codex'),
+                'CODEX_HOME':str(root/'.codex'),
                 'AGENT_HERDER_MESHD_SOCKET':'/tmp/mesh.sock',
                 'AGENT_HERDER_MESHD_SERVICE_SOCKET':str(receipt),
                 'AGENT_HERDER_MESHD_ALLOWED_PEERS':'a'*64,
@@ -144,7 +146,9 @@ class LocalInstall(unittest.TestCase):
                  'AGENT_HERDER_MESHD_SERVICE_SOCKET':str(root/'herder-env.json'),
                  'AGENT_HERDER_MESHD_ALLOWED_PEERS':'a'*64,
                  'AGENT_HERDER_MAIL_HOME':'b'*64,
-                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(root/'fixture-codex')}
+                 'AGENT_HERDER_LOCAL_PORT':str(port),'AGENT_HERDER_CODEX_EXECUTABLE':str(root/'fixture-codex'),
+                 'HOME':str(root),'XDG_CONFIG_HOME':str(root/'config'),'XDG_RUNTIME_DIR':str(root/'runtime'),
+                 'DBUS_SESSION_BUS_ADDRESS':f'unix:path={root}/fixture-bus'}
             cmd=['sh','-c','umask 0002; exec "$0" "$@"',str(ROOT/'scripts/install.sh'),'--channel','dev','--start-local']
             def start():
                 proc=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -283,7 +287,9 @@ print('herder-http: listening on '+addr,flush=True);server.serve_forever()
             sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close()
             env={**os.environ,'PATH':'/usr/bin:/bin','AGENT_HERDER_HOME':str(home),
                  'AGENT_HERDER_RELEASES_URL':f'file://{root}/releases',
-                 'AGENT_HERDER_LOCAL_PORT':str(port)}
+                 'AGENT_HERDER_LOCAL_PORT':str(port),
+                 'HOME':str(root),'XDG_CONFIG_HOME':str(root/'config'),'XDG_RUNTIME_DIR':str(root/'runtime'),
+                 'DBUS_SESSION_BUS_ADDRESS':f'unix:path={root}/fixture-bus'}
             env.pop('AGENT_HERDER_CODEX_EXECUTABLE',None)
             env.pop('AGENT_HERDER_HARNESS',None)
             env.pop('AGENT_HERDER_HARNESS_EXECUTABLE',None)

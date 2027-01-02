@@ -1,0 +1,11 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Копирование настроек защиты аккаунтов
+ConditionPathExists=%E/agent-herder/helpers/account-guard-copy.env
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=30min
+
+[Install]
+WantedBy=timers.target

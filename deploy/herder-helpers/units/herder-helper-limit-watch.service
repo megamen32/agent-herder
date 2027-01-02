@@ -1,0 +1,15 @@
+# Managed by Agent Herder: helper unit
+[Unit]
+Description=Запись событий переключения лимитов
+ConditionPathExists=%E/agent-herder/helpers/limit-watch.env
+
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=%E/agent-herder/helpers/limit-watch.env
+ExecStart=/usr/bin/python3 "%E/agent-herder/helpers/release/deploy/limit-watch/watch.py"
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

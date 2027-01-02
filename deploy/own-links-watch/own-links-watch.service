@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch account links using the locally configured integration
+ConditionPathExists=%h/.local/share/agent-herder/helpers/own-links-watch/watch.py
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/agent-herder/helpers/own-links-watch
+ExecStart=/usr/bin/python3 %h/.local/share/agent-herder/helpers/own-links-watch/watch.py
+StandardOutput=append:%h/.local/share/agent-herder/helpers/own-links-watch/watch.log
+StandardError=inherit
+UMask=0077
