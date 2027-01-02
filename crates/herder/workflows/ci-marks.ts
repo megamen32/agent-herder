@@ -382,4 +382,3 @@ export default async function main(event: { source?: string; event?: string; pay
   // result without asking an AI. No notifications are sent by this recipe.
   return result;
 }
-

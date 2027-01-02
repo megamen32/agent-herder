@@ -14,4 +14,3 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/ci-marks-report
-
