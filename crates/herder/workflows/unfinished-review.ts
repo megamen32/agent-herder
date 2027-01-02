@@ -119,6 +119,7 @@ export default async function main(args: { instance_ref?: string; parent?: strin
     .sort((left, right) => (right.lastActivity ?? 0) - (left.lastActivity ?? 0))
     .slice(0, args.limit ?? 100);
   const stalled: Stalled[] = [], unreadable: Array<{ session_ref: string; error: string }> = [];
+  const seen = new Set<string>();
   for (const row of rows) {
     let status: SessionStatus;
     try {
@@ -128,6 +129,7 @@ export default async function main(args: { instance_ref?: string; parent?: strin
       unreadable.push({ session_ref: row.session_ref, error: said(error) });
       continue;
     }
+    seen.add(row.session_ref);
     const found = stalledOf(row, status, time, args.stalled_minutes ?? 30);
     if (found) stalled.push(found);
   }
@@ -143,7 +145,6 @@ export default async function main(args: { instance_ref?: string; parent?: strin
   // The one list: a row reviewed again now replaces its old self, and a row whose session this
   // scan saw healthy again leaves — it is no longer unfinished. Rows beyond this scan stay.
   const fresh = new Set(left.map(row => row.ref));
-  const seen = new Set(rows.map(row => row.session_ref));
   const still = new Set(stalled.map(one => one.session_ref));
   const kept: Left[] = await state.get("left") ?? [];
   const one = [...kept.filter(row => !fresh.has(row.ref) && (!seen.has(row.ref) || still.has(row.ref))), ...left];
@@ -153,7 +154,7 @@ export default async function main(args: { instance_ref?: string; parent?: strin
       for (const row of left) covers[row.ref] = batch.find(b => b.session_ref === row.ref)?.last_activity_ms ?? covers[row.ref];
       await state.set("read", covers);
     }
-    if (one.length) await state.set("left", one);
+    await state.set("left", one);
   }
   await report({ left: one });
   return {

@@ -399,6 +399,7 @@ fn recovery_handoff_rereads_owner_disarm_in_native_permit() {
         session: &SessionRef("test-session-ref".into()),
         settings_path,
         profile: &profile,
+        age_gate: &AgeGate::default(),
     };
     let plan = DispatchPlan {
         target: address.clone(),

@@ -32,6 +32,29 @@ pub const MAX_RECOVER_WITHIN_MINUTES: u64 = 48 * 60;
 /// There is no fourth one.
 const ATTEMPT_PAUSES_MS: [u64; 3] = [0, 2 * 60_000, 10 * 60_000];
 
+/// The oldest eligible work timestamp, carried between live settings reads.
+/// A larger window can retain newer work longer without bringing expired work back.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RecoveryWindow {
+    oldest_work_ms: u64,
+}
+
+impl RecoveryWindow {
+    pub(crate) fn observe(self, minutes: u64, now_ms: u64) -> Self {
+        Self {
+            oldest_work_ms: self
+                .oldest_work_ms
+                .max(now_ms.saturating_sub(minutes.saturating_mul(60_000))),
+        }
+    }
+
+    pub(crate) fn admits(self, boundary: &RecoveryBoundary) -> bool {
+        boundary
+            .last_work_at_ms
+            .is_some_and(|at| at >= self.oldest_work_ms)
+    }
+}
+
 impl RecoveryBoundary {
     /// Whether one more attempt is due after those sent at `sent_at_ms`.
     /// A human message or agent output starts a new count. An overloaded service
@@ -49,12 +72,6 @@ impl RecoveryBoundary {
         ATTEMPT_PAUSES_MS
             .get(since_work.count())
             .is_some_and(|pause| last.saturating_add(*pause) <= now_ms)
-    }
-
-    /// An old session is left to its owner: its context is stale.
-    pub(crate) fn worked_within(&self, minutes: u64, now_ms: u64) -> bool {
-        self.last_work_at_ms
-            .is_some_and(|at| now_ms.saturating_sub(at) <= minutes.saturating_mul(60_000))
     }
 
     /// Codex starts turns directly. Queued native recovery receipts identify the input.
@@ -242,8 +259,27 @@ mod tests {
             (Some(now + 5), 60, true),
             (None, 60, false),
         ] {
-            let got = boundary(last_work).worked_within(minutes, now);
+            let got = RecoveryWindow::default()
+                .observe(minutes, now)
+                .admits(&boundary(last_work));
             assert_eq!(got, expected, "{last_work:?} within {minutes} min");
+        }
+
+        let initial = RecoveryWindow::default().observe(60, now);
+        let expanded = initial.observe(90, now + 60_000);
+        let later = expanded.observe(90, now + hour);
+        let narrowed = expanded.observe(30, now + 60_000);
+        for (window, expected) in [
+            (initial, [false, true, true, true]),
+            (expanded, [false, true, true, true]),
+            (later, [false, false, true, true]),
+            (narrowed, [false, false, true, true]),
+        ] {
+            // At the later observation, the third row is 75 min old: the new
+            // 90 min window keeps it, whereas a 60 min window would drop it.
+            let work = [now - hour - 1, now - hour, now - hour / 4, now]
+                .map(|at| boundary(Some(at)));
+            assert_eq!(work.map(|boundary| window.admits(&boundary)), expected);
         }
     }
 }

@@ -31,6 +31,7 @@ pub(super) struct RecoveryHandoff<'a> {
     pub(super) session: &'a SessionRef,
     pub(super) settings_path: PathBuf,
     pub(super) profile: &'a RecoveryProfile,
+    pub(super) age_gate: &'a AgeGate,
 }
 
 impl BoundedNativeHandoff for RecoveryHandoff<'_> {
@@ -91,7 +92,8 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
             .ok()
             .map(|settings| (settings, quota_policy(self.profile, harness)))
             .filter(|(settings, _)| {
-                settings.admits(harness, &plan.target.native_session_id, &self.boundary, now_ms())
+                let window = self.age_gate.observe(settings, now_ms());
+                settings.admits(harness, &plan.target.native_session_id, &self.boundary, window)
             })
             .and_then(|(settings, policy)| {
                 select_route(
@@ -183,7 +185,8 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
                             model: self.boundary.model.clone(),
                         };
                         let alternate = self.route != saved_route;
-                        settings.admits(harness, &plan.target.native_session_id, &self.boundary, now_ms())
+                        let window = self.age_gate.observe(&settings, now_ms());
+                        settings.admits(harness, &plan.target.native_session_id, &self.boundary, window)
                             && (alternate
                                 || self.boundary.failure != RecoveryFailure::Quota
                                 || wait

@@ -23,6 +23,7 @@ impl SessionRecovery {
             profile,
             discovery,
             scan: Arc::default(),
+            age_gate: Arc::default(),
         }
     }
 
@@ -102,6 +103,7 @@ impl SessionRecovery {
             .control
             .read_boundary(address)
             .map_err(|_| GateError::Unavailable)?;
+        let window = self.age_gate.observe(&settings, now_ms());
         Ok(boundary
             .filter(|b| {
                 !b.turn_id.trim().is_empty()
@@ -111,7 +113,7 @@ impl SessionRecovery {
                         .recovery_held(harness, &address.native_session_id)
                     && self.profile.owns_target(harness, address, b)
                     && self.profile.owns_ancestors(harness, address, b)
-                    && settings.admits(harness, &address.native_session_id, b, now_ms())
+                    && settings.admits(harness, &address.native_session_id, b, window)
                     && !self.profile.automation_disarmed(harness, b)
             })
             .map(|b| (settings, b)))
@@ -263,6 +265,7 @@ impl SessionRecovery {
                 .autopilot_state_dir
                 .join("session-autostart.json"),
             profile: &self.profile,
+            age_gate: &self.age_gate,
         };
         let outcome = self.authority.handoff(
             identity, &grants, &binding, &scope, plan, message, &now, &handoff,
