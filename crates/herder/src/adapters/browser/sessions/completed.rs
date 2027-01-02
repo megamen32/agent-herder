@@ -143,10 +143,18 @@ impl Sessions {
         super::super::stream_rows::or_stream(read, super::super::stream_rows::of(config, remote, session, limit).await)
     }
 
-    /// The chat is not read on the anchor but through its own tab (see `own_tab`).
-    fn shown_elsewhere(&self, config: &Config, remote: &str) -> Result<bool, RpcError> {
-        let target = self.saved_target(config, remote).map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=saved_target error={e:?}")); e })?;
-        Ok(super::read_step::own_tab(target.as_deref(), self.anchor.target(), config.provider == Provider::ChatGpt && config.bezbrowser.is_some()))
+    /// The saved target is a binding, not evidence that the runner's anchor still shows this chat.
+    async fn shown_elsewhere(&mut self, config: &Config, remote: &str) -> Result<bool, RpcError> {
+        if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
+            return Ok(false);
+        }
+        // Keep the existing binding check: two drafts claiming the same remote are an identity error.
+        let _ = self.saved_target(config, remote).map_err(|error| {
+            crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=saved_target error={error:?}"));
+            error
+        })?;
+        // A closed or navigated anchor cannot serve the read. The other tab must prove its own route and account.
+        Ok(self.anchor.on_route(config.provider, remote).await != Ok(true))
     }
 
     /// `place`: what is read on the tab of `remote`, the chat itself or a task of the Dot.
@@ -168,10 +176,7 @@ impl Sessions {
                 .1
                 .messages_except(place, session, limit, &roots)
                 .await?
-        } else if self.shown_elsewhere(config, remote)?
-            // Chrome can restore the same conversation under a new tab id.
-            && !self.anchor.on_route(config.provider, remote).await.unwrap_or(false) // a vanished anchor shows nothing: the chat is read through its own tab
-        {
+        } else if self.shown_elsewhere(config, remote).await? {
             // The page cache belongs to the mounted conversation, not the owner's anchor.
             match mounted_page(config, remote).await.map_err(|e| { crate::adapters::chatgpt::diag_emit(&format!("chatgpt read step=mounted_page error={e:?}")); e })? {
                 Some(mut page) => {

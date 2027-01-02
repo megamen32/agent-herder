@@ -59,8 +59,10 @@ browser fallback when the CLI reports `cloud_session_not_found` or
 
 ## Channels, threads and Duet
 
-The `claude-web` instance registers everything the connected accounts hold by
-itself; `session_register` is only a fallback.
+The `claude-web` instance registers the chats and threads discovered in its
+connected accounts; `session_register` is a fallback. Background registration
+walks one inventory snapshot per sweep and skips stale entries without
+delaying other chats until the next sweep.
 
 - A channel (a project or a Duet room) is the session `chan_…`. It outlives the
   sessions that answer in it: reads take the channel's timeline, and a message
@@ -69,12 +71,17 @@ itself; `session_register` is only a fallback.
 - A thread is its own `session_…`. Without one, as in Duet, it is the message
   `cmsg_…` and the channel's session answers for it. The channel is its parent:
   `session_list parent=chan_…`.
-- claude.ai lists projects but no Duet rooms. Rooms are found by their mentions
-  in known channels and kept in `$HOME/claude-channels.json` of the runner. A
-  room nobody mentions takes one `session_register` with its `chan_…`.
-- The list is served from memory and renewed behind the answer, at most every
-  90 seconds, so something new shows up in the next `session_list`. One failing
-  account does not affect the others.
+- claude.ai lists projects but no Duet rooms. Herder looks for room links in
+  the connected account's native session list, known channel timelines and
+  threads. It verifies each room in that same account and remembers it in the
+  runner's `$HOME/claude-channels.json`. A room without a discoverable link
+  still takes one `session_register` with its `chan_…`. A project thread also
+  listed as a standalone session appears once, under its channel.
+- The channel list is served from memory and renewed behind the answer, at most
+  every 90 seconds, with at most one renewal per account in flight. The account
+  catalog walks native chats, joined channels, project thread sections and Duet
+  timelines through their last page. Individual transcripts keep their separate
+  page budget. One failing account does not affect the others.
 
 ## Export by link
 

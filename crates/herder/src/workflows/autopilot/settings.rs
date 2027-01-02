@@ -89,7 +89,7 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
         None | Some(Value::Null) => None,
         Some(_) => Some(text("instance")?),
     };
-    let (mention, mention_warning) = mention(object.get("mention"), label);
+    let (mention, mention_warning) = mention(object.get("mention"), instance.is_none(), label);
     let (model, model_warning) = model(object.get("model"), label);
     // A session-transport account (`instance`) reads herder sessions: its chats are the session refs and
     // its worker is the chat itself, so `account` and `worker` are not needed there.
@@ -119,10 +119,12 @@ fn account(entry: &Value, label: &str) -> Result<(Account, Vec<String>), String>
     Ok((account, warnings))
 }
 
-/// Pure: the app name a correction names, without its `@`. A name that is not one line of text is ignored with a
-/// warning: the corrections then go out without it and the account stays.
-fn mention(value: Option<&Value>, label: &str) -> (Option<String>, Option<String>) {
-    let value = value.unwrap_or(&Value::Null);
+/// Pure: an omitted app name defaults to GPT Admin for browser accounts only. An explicit null opts out.
+/// Invalid names warn without discarding the account.
+fn mention(value: Option<&Value>, browser_account: bool, label: &str) -> (Option<String>, Option<String>) {
+    let Some(value) = value else {
+        return (browser_account.then(|| "GPT Admin".to_owned()), None);
+    };
     let name = value.as_str().map(|name| name.trim().trim_start_matches('@').trim());
     match name {
         Some(name) if !name.is_empty() && !name.contains(char::is_control) => (Some(name.to_owned()), None),
@@ -224,6 +226,17 @@ mod tests {
         let parsed = parse(&blank);
         assert!(parsed.accounts.is_empty());
         assert_eq!(parsed.warnings.len(), 1);
+    }
+
+    #[test]
+    fn omitted_mention_defaults_only_for_chatgpt_browser_accounts() {
+        let browser = account_json("browser");
+        let mut session = account_json("session");
+        session["instance"] = json!("claude");
+        let parsed = parse(&json!({"enabled": true, "accounts": [browser, session]}));
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.accounts[0].mention.as_deref(), Some("GPT Admin"));
+        assert_eq!(parsed.accounts[1].mention, None);
     }
 
     #[test]

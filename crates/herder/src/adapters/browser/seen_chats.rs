@@ -14,8 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The most chats kept for one account; the ones not updated for longest go first.
-const KEPT: usize = 2_000;
 const RING_PAGE: usize = 200;
 const RING_PAGES: usize = 20;
 /// A listing asks the bridge no more often than this, and reads its ring from the start this often: a bridge that
@@ -63,17 +61,10 @@ fn parse(event: &Value) -> Vec<(String, Seen)> {
 }
 
 /// Pure: what is known after `rows`, the later row winning; a row without a title or a time keeps the known one.
-fn merge(mut known: Chats, rows: impl IntoIterator<Item = (String, Seen)>, kept: usize) -> Chats {
+fn merge(mut known: Chats, rows: impl IntoIterator<Item = (String, Seen)>) -> Chats {
     for (id, seen) in rows {
         let old = known.entry(id).or_default();
         *old = Seen { title: seen.title.or_else(|| old.title.take()), at_ms: seen.at_ms.or(old.at_ms), task: seen.task.or_else(|| old.task.take()) };
-    }
-    if known.len() > kept {
-        let mut order: Vec<_> = known.iter().map(|(id, seen)| (dots::is_session(id), seen.at_ms, id.clone())).collect();
-        order.sort();
-        for (_, _, id) in order.into_iter().take(known.len() - kept) {
-            known.remove(&id);
-        }
     }
     known
 }
@@ -112,7 +103,11 @@ pub(super) fn take_in(config: &Config, rows: impl IntoIterator<Item = (String, S
     static STORE: Mutex<()> = Mutex::new(());
     let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let before = known(config);
-    let after = merge(before.clone(), rows, KEPT);
+    let mut rows = rows.into_iter().peekable();
+    if rows.peek().is_none() {
+        return (before, true);
+    }
+    let after = merge(before.clone(), rows);
     let kept = after == before || save(config, &after).map_err(|error| crate::adapters::chatgpt::diag_emit(&format!("chatgpt seen chats not saved: {error}"))).is_ok();
     (after, kept)
 }
@@ -199,14 +194,6 @@ pub(super) async fn refresh(config: &Config) -> Chats {
         walk.since = next;
     }
     after
-}
-
-/// The same look behind an answer that cannot wait for it: an account whose runner is always at work is looked at all the same.
-pub(super) fn refresh_behind(config: &Config) {
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        let config = config.clone();
-        runtime.spawn(async move { refresh(&config).await });
-    }
 }
 
 /// Pure: what a listing adds to the row of a seen chat.
@@ -312,16 +299,15 @@ mod tests {
             event(json!([{"id": A, "title": "old", "at": 1}, {"id": B, "title": "b", "at": 2}])),
             event(json!([{"id": A, "title": "new"}])),
         ];
-        let chats = merge(Chats::new(), events.iter().flat_map(parse), 10);
+        let chats = merge(Chats::new(), events.iter().flat_map(parse));
         assert_eq!(chats, Chats::from([(A.into(), seen(Some("new"), Some(1_000))), (B.into(), seen(Some("b"), Some(2_000)))]));
     }
 
     #[test]
-    fn a_full_store_lets_the_oldest_chat_go_and_keeps_the_dots() {
-        let dot = format!("{}~{}", "a".repeat(64), "b".repeat(32));
-        let events = [event(json!([{"dot": dot}, {"id": A, "at": 5}, {"id": B, "at": 9}]))];
-        let left: Vec<_> = merge(Chats::new(), events.iter().flat_map(parse), 2).into_keys().collect();
-        assert_eq!(left.len(), 2);
-        assert!(!left.contains(&A.to_owned()), "{left:?}");
+    fn older_chats_stay_in_large_account_inventories() {
+        let known = (0..2_000).map(|id| (format!("chat-{id}"), seen(Some("newer"), Some(1)))).collect();
+        let found = merge(known, [(A.to_owned(), seen(Some("oldest"), Some(0)))]);
+        assert_eq!(found.len(), 2_001);
+        assert_eq!(found[A].title.as_deref(), Some("oldest"));
     }
 }

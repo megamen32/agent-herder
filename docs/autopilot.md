@@ -67,8 +67,9 @@ The goal is kept: its run begins with the first answer in that session. A turn a
   exist. What could not be read is `unknown` and stops nothing.
 - `mention` of an account in the `autopilot` runtime settings is the name of the app the executor works through, with or
   without `@`: every correction outside `@run` then starts with «Продолжай через @name.» (a pause notice does not, and a
-  repeated delivery keeps the text it was created with). Users name their app differently, so there is no default, and
-  without the setting nothing is added. The file is read on every sweep.
+  repeated delivery keeps the text it was created with). ChatGPT browser accounts default to \`GPT Admin\`; set
+  \`"mention": null\` to omit the instruction. Session transports have no default. This is a text instruction to the
+  executor, not a way to install or connect the app. The file is read on every sweep.
 - `model` of an account with a ChatGPT browser profile is a label of the model picker, model and level, for example
   `6.2 Sol Instant`. Every message of the autopilot to a work chat names it, a pause notice and the first message of a chat the
   task moves to as well. Without it they stay on the level the person's own turn ran on
