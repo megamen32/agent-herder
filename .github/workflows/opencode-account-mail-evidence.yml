@@ -1,0 +1,42 @@
+name: OpenCode account mail admission RED and GREEN
+on:
+  push:
+    branches: [ci/opencode-session-account-unknown-blocks-mail]
+permissions:
+  contents: read
+jobs:
+  delivery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5b6d63ab263d44a4e36508e26738ffeae3f0f4ce
+          fetch-depth: 2
+          persist-credentials: false
+      - name: RED — same fixture with the old delivery guard
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = 62629a8f5e6d8b94bdd66cc5d9728b6c1e542e3a
+          git restore --source=HEAD^ -- crates/herder/src
+          umask 077
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/red.XXXXXX")"
+          log="$TMPDIR/test.log"
+          if cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile opencode_letter_admission_uses_the_recorded_provider_without_quota 2>&1 | tee "$log"; then
+            echo "Expected the old delivery guard to refuse the allowed provider"
+            exit 1
+          fi
+          grep -F 'opencode_letter_admission_uses_the_recorded_provider_without_quota ... FAILED' "$log"
+          grep -F 'account_not_allowed' "$log" | grep -F 'account could not be determined' | grep -F 'adapter_refused'
+      - name: GREEN — exact PR head with the same fixture
+        shell: bash
+        run: |
+          git restore --source=HEAD -- crates/herder/src
+          test "$(git rev-parse HEAD)" = 5b6d63ab263d44a4e36508e26738ffeae3f0f4ce
+          git diff --exit-code HEAD
+          umask 077
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/green.XXXXXX")"
+          cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile opencode_letter_admission_uses_the_recorded_provider_without_quota
