@@ -190,6 +190,7 @@ mod tests {
             "{codex}"
         );
         assert!(!profile.exists());
+        assert_eq!(brief(Some(&profile)), codex);
         let claude = brief(Some(&profile));
         assert!(
             claude.contains("Copper Fern") && !claude.contains("Glass Finch"),

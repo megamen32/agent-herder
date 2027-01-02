@@ -66,10 +66,10 @@ fn matching(db: &Path, touched: &Path) -> bool {
     })
 }
 
-fn touches(_topic: Topic, db: &Path, kind: EventKind, path: &Path) -> bool {
+fn touches(_topic: Option<Topic>, db: &Path, kind: EventKind, path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     if matches!(kind, EventKind::Access(notify::event::AccessKind::Open(_))) {
-        return pulse::marker(db, _topic).as_path() == path;
+        return _topic.is_some_and(|topic| pulse::marker(db, topic).as_path() == path);
     }
     matches!(
         kind,
@@ -86,7 +86,7 @@ struct State {
 }
 
 pub(crate) struct Signal {
-    topic: Topic,
+    topic: Option<Topic>,
     state: Mutex<State>,
     ready: Notify,
 }
@@ -94,7 +94,16 @@ pub(crate) struct Signal {
 impl Signal {
     pub(crate) fn new(topic: Topic) -> Self {
         Self {
-            topic,
+            topic: Some(topic),
+            ..Self::journal_only()
+        }
+    }
+
+    /// Use generic journal hints when work depends on several different stores
+    /// or write paths rather than a single queue's commit marker.
+    pub(crate) fn journal_only() -> Self {
+        Self {
+            topic: None,
             state: Mutex::default(),
             ready: Notify::new(),
         }
@@ -147,7 +156,10 @@ impl Signal {
         };
         #[cfg(target_os = "linux")]
         for path in &added {
-            if pulse::prepare(path, self.topic).is_err() {
+            if self
+                .topic
+                .is_some_and(|topic| pulse::prepare(path, topic).is_err())
+            {
                 crate::application::log_queue::line(
                     "SQLite commit marker unavailable; using journal events and timed reconciliation",
                 );
@@ -178,6 +190,38 @@ impl Signal {
         wanted.is_subset(directories)
     }
 
+    /// Wait without consuming readiness, so another owner or the periodic
+    /// coordinator tick can cancel this wait without losing a store hint.
+    pub(crate) async fn wait_for_change(&self) {
+        loop {
+            let notified = self.ready.notified();
+            let changed = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.uncertain || state.roster || !state.dirty.is_empty()
+            };
+            if changed {
+                // Inotify can report the WAL write before readers see the commit.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Consume the coalesced hints without touching SQLite. For a consumer
+    /// already dispatched by a shared coordinator rather than its own waiter.
+    pub(crate) fn take_changes(&self) -> Option<Wake> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut state.uncertain) | std::mem::take(&mut state.roster) {
+            state.dirty.clear();
+            Some(Wake::Roster)
+        } else if !state.dirty.is_empty() {
+            Some(Wake::Changed(std::mem::take(&mut state.dirty)))
+        } else {
+            None
+        }
+    }
+
     /// The caller supplies both wall-clock deadlines.
     /// The timer wins when due even under a continuous stream of writes.
     pub(crate) async fn wait(&self, now: u64, full: u64, due: Option<u64>) -> Wake {
@@ -204,13 +248,8 @@ impl Signal {
                         }
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                     }
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if std::mem::take(&mut state.uncertain) | std::mem::take(&mut state.roster) {
-                        state.dirty.clear();
-                        return Wake::Roster;
-                    }
-                    if !state.dirty.is_empty() {
-                        return Wake::Changed(std::mem::take(&mut state.dirty));
+                    if let Some(wake) = self.take_changes() {
+                        return wake;
                     }
                 }
             }

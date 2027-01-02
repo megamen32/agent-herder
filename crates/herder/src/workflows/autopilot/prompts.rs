@@ -34,7 +34,7 @@ pub fn goal_prompt(
     executor_result: &str,
     original_task: Option<&str>,
 ) -> String {
-    let question = |history: &[NormalizedMessage]| {
+    let question = |original_task: Option<&str>, history: &[NormalizedMessage]| {
         let data = json!({
             "history": history,
             "original_task": original_task,
@@ -48,8 +48,12 @@ pub fn goal_prompt(
         let text = if message.role == Role::User { super::text_runs::task(&message.text) } else { &message.text };
         NormalizedMessage { text: elide(text, FIELD_UNITS), ..message.clone() }
     }).collect();
-    let left = QUESTION_UNITS.saturating_sub(units(&question(&[])));
-    question(&fitting(&shown, left))
+    // The empty-history prompt already includes the result, hint and owner messages.
+    let left = |prompt: String| QUESTION_UNITS.saturating_sub(units(&prompt));
+    let task_budget = left(question(None, &[]));
+    let task = original_task.map(|task| elide(task, task_budget)).filter(|task| cost(task) <= task_budget);
+    let task = task.as_deref();
+    question(task, &fitting(&shown, left(question(task, &[]))))
 }
 
 /// Pure: the history that fits `max` units, in order: the person's newest messages first, since the task is
@@ -183,6 +187,19 @@ mod tests {
             assert_eq!(data["original_task"].as_str(), Some(task.as_str()));
             assert!(prompt.contains(TASK_CONSTRAINTS_RULE));
         }
+    }
+
+    #[test]
+    fn goal_prompt_with_23k_original_task_keeps_worker_result() {
+        let task = "x".repeat(23_000);
+        let result = "worker-result-marker";
+        let prompt = goal_prompt(&[], None, None, result, Some(&task));
+        let (_, payload) = prompt.rsplit_once('\n').unwrap();
+        let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+
+        assert!(units(&prompt) <= QUESTION_UNITS, "{}", units(&prompt));
+        assert_eq!(data["executor_model_result"], result);
+        assert!(data["original_task"].as_str().unwrap().contains("[… пропущено "));
     }
 
     #[test]
