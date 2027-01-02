@@ -30,6 +30,15 @@ def awaits_rerun(conclusion, base, built_on, tip):
     return conclusion not in ("failure", "success") and base in (built_on, tip)
 
 
+def abandoned_summary(job):
+    steps = job.get("steps") or []
+    return (job.get("name") == "Browser fixture and ChatGPT recovery"
+            and [step.get("name") for step in steps if step.get("conclusion") == "failure"]
+                == ["Confirm the integration workflow passed"]
+            and all(step.get("status") == "completed" and step.get("conclusion") in
+                    ("success", "neutral", "skipped", "failure") for step in steps))
+
+
 def abandoned_runner(jobs):
     """A cancelled runner can make only the exact integration summary red.
 
@@ -39,7 +48,7 @@ def abandoned_runner(jobs):
     failed = [job for job in jobs if job.get("conclusion") == "failure"]
     return (any(job.get("conclusion") == "cancelled" for job in jobs)
             and bool(failed)
-            and all(job.get("name") == "Browser fixture and ChatGPT recovery" for job in failed)
+            and all(abandoned_summary(job) for job in failed)
             and all(job.get("status") == "completed" and job.get("conclusion") in
                     ("success", "neutral", "skipped", "cancelled", "failure") for job in jobs))
 
