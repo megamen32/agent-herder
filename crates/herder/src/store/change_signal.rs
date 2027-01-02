@@ -1,8 +1,9 @@
 //! Shared wait for SQLite-backed loops. Filesystem events are hints, not
 //! receipts: only the consumer's validated SQLite read can authorize work.
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use rusqlite::{Connection, OpenFlags};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -77,12 +78,81 @@ fn touches(_topic: Topic, db: &Path, kind: EventKind, path: &Path) -> bool {
     ) && matching(db, path)
 }
 
+struct VisibleVersion {
+    connection: Connection,
+    data_version: i64,
+}
+
 #[derive(Default)]
 struct State {
     paths: HashSet<PathBuf>,
     dirty: HashSet<PathBuf>,
     roster: bool,
     uncertain: bool,
+    // Only paths with a live directory subscription can serve cached reads.
+    revisions: HashMap<PathBuf, u64>,
+    // Each data_version is sampled on a persistent connection so commits that
+    // become visible after their WAL hint still invalidate cached snapshots.
+    visible: HashMap<PathBuf, VisibleVersion>,
+    revision: u64,
+}
+
+impl State {
+    fn next_revision(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    fn settle(&mut self) -> Option<Wake> {
+        if std::mem::take(&mut self.uncertain) | std::mem::take(&mut self.roster) {
+            self.dirty.clear();
+            let revision = self.next_revision();
+            self.revisions.values_mut().for_each(|old| *old = revision);
+            self.visible.clear();
+            return Some(Wake::Roster);
+        }
+        if self.dirty.is_empty() {
+            return None;
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        let revision = self.next_revision();
+        for path in &dirty {
+            if let Some(old) = self.revisions.get_mut(path) {
+                *old = revision;
+            }
+            self.visible.remove(path);
+        }
+        Some(Wake::Changed(dirty))
+    }
+
+    fn visible_revision(&mut self, db: &Path) -> Option<u64> {
+        if !self.visible.contains_key(db) {
+            let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+            let data_version = connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .ok()?;
+            self.visible.insert(db.to_owned(), VisibleVersion { connection, data_version });
+        }
+        let Some(data_version) = self.visible.get(db).and_then(|visible| {
+            visible.connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .ok()
+        }) else {
+            self.visible.remove(db);
+            return None;
+        };
+        let changed = {
+            let visible = self.visible.get_mut(db)?;
+            let changed = visible.data_version != data_version;
+            visible.data_version = data_version;
+            changed
+        };
+        if changed {
+            let revision = self.next_revision();
+            self.revisions.insert(db.to_owned(), revision);
+        }
+        self.revisions.get(db).copied()
+    }
 }
 
 pub(crate) struct Signal {
@@ -133,6 +203,18 @@ impl Signal {
         })
     }
 
+    /// None means consumers must read through: there is no live watch or
+    /// a possible commit has not passed the WAL notification debounce yet.
+    /// The persistent reader's data_version also catches a commit that becomes
+    /// visible after that debounce without another filesystem event.
+    pub(crate) fn revision(&self, db: &Path) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.uncertain || state.roster || state.dirty.contains(db) || !state.revisions.contains_key(db) {
+            return None;
+        }
+        state.visible_revision(db)
+    }
+
     /// Watch the directory, not the WAL inode: SQLite may replace the WAL.
     pub(crate) fn watch_paths(
         &self,
@@ -161,6 +243,9 @@ impl Signal {
             .map(Path::to_owned)
             .collect();
         let Some(watcher) = watcher.as_mut() else {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.revisions.clear();
+            state.visible.clear();
             return wanted.is_empty();
         };
         directories.retain(|dir| {
@@ -173,6 +258,24 @@ impl Signal {
         for dir in wanted.difference(directories).cloned().collect::<Vec<_>>() {
             if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
                 directories.insert(dir);
+            }
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.revisions.retain(|path, _| {
+            paths.contains(path)
+                && path
+                    .parent()
+                    .is_some_and(|parent| directories.contains(parent))
+        });
+        let subscribed: HashSet<_> = state.revisions.keys().cloned().collect();
+        state.visible.retain(|path, _| subscribed.contains(path));
+        let revision = state.next_revision();
+        for path in paths {
+            if path
+                .parent()
+                .is_some_and(|parent| directories.contains(parent))
+            {
+                state.revisions.entry(path).or_insert(revision);
             }
         }
         wanted.is_subset(directories)
@@ -205,12 +308,8 @@ impl Signal {
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                     }
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if std::mem::take(&mut state.uncertain) | std::mem::take(&mut state.roster) {
-                        state.dirty.clear();
-                        return Wake::Roster;
-                    }
-                    if !state.dirty.is_empty() {
-                        return Wake::Changed(std::mem::take(&mut state.dirty));
+                    if let Some(wake) = state.settle() {
+                        return wake;
                     }
                 }
             }

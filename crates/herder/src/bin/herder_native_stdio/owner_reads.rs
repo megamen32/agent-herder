@@ -50,7 +50,7 @@ mod callback_status;
 mod wait_labels;
 #[path = "owner_reads/registered_callback_waits.rs"]
 mod registered_callback_waits;
-pub(super) use callback_status::{observe as with_callbacks, status_from_session, wait_graph as callback_wait_graph};
+pub(super) use callback_status::{observe as with_callbacks, receipts as callback_receipts, status_from_session, wait_graph as callback_wait_graph};
 #[path = "owner_children.rs"]
 mod owner_children;
 #[path = "owner_started_by.rs"]

@@ -200,6 +200,10 @@ impl Stand {
     }
 }
 
+fn wait_for_follow_up() {
+    std::thread::sleep(Duration::from_millis(turn_end::FOLLOW_UP_INTERVAL_MS + 50));
+}
+
 #[test]
 fn end_of_turn_is_read_on_the_event_and_reported_once() {
     let _guard = stopping::test_guard();
@@ -209,7 +213,10 @@ fn end_of_turn_is_read_on_the_event_and_reported_once() {
     stand.event();
     assert_eq!(stand.reads(), 1, "the event is read at once");
     assert_eq!(stand.turn_ids(), Vec::<String>::new());
+    stand.pass(ScanKind::Store);
+    assert_eq!(stand.reads(), 1, "a store wake must not consume the timed follow-up");
     stand.turns(&[user("u1", 0), reply("a1", "u1", 10, Some(20), None)], false);
+    wait_for_follow_up();
     stand.ticks(1);
     assert_eq!(stand.turn_ids(), ["u1"], "the end is read on the next tick, not by the five-minute pass");
     assert!(stand.reads() <= 2, "reads: {}", stand.reads());
@@ -234,6 +241,7 @@ fn a_message_to_an_idle_worker_is_read_on_the_event_and_reported_once() {
     stand.event();
     second[3] = reply("a2", "u2", 30_010, Some(30_020), None);
     stand.turns(&second, false);
+    wait_for_follow_up();
     stand.ticks(1);
     assert_eq!(stand.turn_ids(), ["u2"], "the idle turn is reported within a tick of its end");
     stand.assert_quiet();
@@ -250,6 +258,7 @@ fn two_turns_in_a_row_are_both_reported_once() {
     assert_eq!(stand.turn_ids(), ["u1"], "the first turn is not lost behind the running one");
     messages[3] = reply("a2", "u2", 30, Some(40), None);
     stand.turns(&messages, false);
+    wait_for_follow_up();
     stand.ticks(1);
     assert_eq!(stand.turn_ids(), ["u2"]);
     stand.assert_quiet();

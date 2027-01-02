@@ -106,6 +106,7 @@ pub(crate) fn build_owner(
         action: Action::Write,
     }];
     let policy = Arc::new(OwnerPolicy {
+        callback_cache: Default::default(),
         semantic_profile: opened.profile_path.clone(),
         existing_sessions: Vec::new(),
         principal,

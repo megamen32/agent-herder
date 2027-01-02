@@ -83,6 +83,7 @@ fn fixture() -> (CodexInstance, OwnerPolicy, PathBuf) {
         socket_path: None,
     };
     let policy = OwnerPolicy {
+        callback_cache: Default::default(),
         semantic_profile: None,
         existing_sessions: Vec::new(),
         principal: PrincipalId("local-owner".into()),

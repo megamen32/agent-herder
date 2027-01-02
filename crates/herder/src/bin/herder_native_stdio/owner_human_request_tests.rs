@@ -98,7 +98,7 @@ impl Stand {
         assert!(Writer::open_file(&db).unwrap().initialize_fresh_stop_authority(&guard, "generation", "now").unwrap());
         drop(guard);
         let instance = InstanceRef { node: NodeRef("node".into()), instance_id: "chatgpt-1".into() };
-        let policy = OwnerPolicy { existing_sessions: Vec::new(), principal: PrincipalId("alice".into()),
+        let policy = OwnerPolicy { callback_cache: Default::default(), existing_sessions: Vec::new(), principal: PrincipalId("alice".into()),
             harness: "chatgpt".into(), instance: instance.clone(), generation: "generation".into(), db, gate, semantic_profile: None };
         let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone()).unwrap();
         let grants = [Grant { principal: PrincipalId("alice".into()), action: Action::Write,

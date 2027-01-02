@@ -72,12 +72,22 @@ async fn probe_cloud(owner: Arc<BoundOwner>) -> Result<Option<u64>, &'static str
     Ok(after_pass(cloud_deadline(owner).await?, now()))
 }
 
-pub(super) fn start(bindings: Weak<Roster<BoundOwner>>, topic: Topic, signal: Arc<Signal>) {
-    let interval = full_interval(
+pub(super) fn configured_interval() -> u64 {
+    full_interval(
         std::env::var("HERDER_STORE_FULL_PASS_SECONDS")
             .ok()
             .as_deref(),
-    );
+    )
+}
+
+pub(super) fn start(
+    bindings: Weak<Roster<BoundOwner>>,
+    topic: Topic,
+    signal: Arc<Signal>,
+    discovery: Option<Arc<tokio::sync::Notify>>,
+    interval: Duration,
+) {
+    let interval = interval.as_millis() as u64;
     let runtime = tokio::runtime::Handle::current();
     // Cloud jobs are owned by the authority, even when its native adapter is offline.
     let enabled =
@@ -119,6 +129,12 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>, topic: Topic, signal: Ar
                     let step = if watching { interval } else { RETRY_MS };
                     next_full = now().saturating_add(step);
                 }
+            }
+
+            if matches!(wake, Wake::Changed(_) | Wake::Roster)
+                && let Some(discovery) = &discovery
+            {
+                discovery.notify_one();
             }
 
             let at = now();

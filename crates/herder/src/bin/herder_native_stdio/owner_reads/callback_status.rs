@@ -28,6 +28,16 @@ where
     Some(CallToolResult::structured(observe(identity, policy, instance, &canonical.0, snapshot)))
 }
 
+/// Only used after the request has passed its fresh session grant check.
+pub(in super::super) fn receipts(policy: &super::OwnerPolicy, child: &str) -> super::ReadResult<Vec<Value>> {
+    policy.callback_cache.receipts(&policy.db, child, || {
+        super::read_store(policy).and_then(|db| {
+            herder::application::completion::session_callbacks(&db, child)
+                .map_err(|_| "scope_unavailable")
+        })
+    })
+}
+
 // A projection of pending delivery receipts, not an assertion that the
 // parent is idle or a complete fleet-wide wait graph. Each endpoint must be
 // independently readable from this same owner instance at observation time.
@@ -293,10 +303,7 @@ pub(in super::super) fn observe(
     child: &str,
     observation: Value,
 ) -> Value {
-    let receipts = super::read_store(policy).and_then(|db| {
-        herder::application::completion::session_callbacks(&db, child)
-            .map_err(|_| "scope_unavailable")
-    });
+    let receipts = receipts(policy, child);
     project(observation, child, receipts, |reference|
         authorize(identity, policy, instance, &SessionRef(reference.to_owned())).is_ok())
 }

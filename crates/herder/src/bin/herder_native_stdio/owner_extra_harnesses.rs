@@ -129,6 +129,7 @@ mod tests {
             let reader = mounted.models;
             let principal = PrincipalId("qa-owner".into());
             let policy = OwnerPolicy {
+                callback_cache: Default::default(),
                 principal: principal.clone(),
                 instance,
                 harness: if expected.is_some() {
