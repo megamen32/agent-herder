@@ -98,3 +98,26 @@ async fn catalog_pages_preserve_cursor_type_and_snapshot_truth() {
     service.abort();
     upstream.abort();
 }
+
+#[test]
+fn parse_cursor_accepts_only_supported_json_within_size_limits() {
+    assert_eq!(parse_cursor(r#"{"offset":7}"#), Some(json!({"offset":7})));
+    assert_eq!(parse_cursor(r#""token""#), Some(json!("token")));
+
+    for invalid in ["", "not-json", "null", "true", "7", "[]"] {
+        assert_eq!(parse_cursor(invalid), None, "accepted {invalid:?}");
+    }
+
+    let max_string = format!("\"{}\"", "x".repeat(16_384));
+    assert_eq!(max_string.len(), 16_386);
+    assert!(parse_cursor(&max_string).is_some());
+    let too_long_string = format!("\"{}\"", "x".repeat(16_385));
+    assert!(parse_cursor(&too_long_string).is_none());
+
+    let max_object = format!("{{\"p\":\"{}\"}}", "x".repeat(65_528));
+    assert_eq!(max_object.len(), 65_536);
+    assert!(parse_cursor(&max_object).is_some());
+    let too_large_object = format!("{{\"p\":\"{}\"}}", "x".repeat(65_529));
+    assert_eq!(too_large_object.len(), 65_537);
+    assert!(parse_cursor(&too_large_object).is_none());
+}
