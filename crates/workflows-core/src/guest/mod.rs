@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// Host port: reads the bounded result of a saved execution receipt.
 pub type ReplayLoader = Arc<dyn Fn(&ExecJournal) -> LoadedReceipt + Send + Sync>;
+/// Host-registered deterministic Rust helpers. These have no effect and are recomputed on replay.
+pub type PureCall = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
 
 /// How a run spells the journal keys of its calls. A run keeps the scheme it was admitted
 /// with: under another spelling its finished calls are not found and run a second time.
@@ -48,6 +50,8 @@ pub struct ReplayControls {
     /// CPU milliseconds already used and the shared limit (`u64::MAX`: none).
     pub cpu: Option<(u64, Arc<AtomicU64>)>,
     pub native_loader: Option<ReplayLoader>,
+    /// Pure host functions exposed to workflows through `rust(name, args)`.
+    pub pure_call: Option<PureCall>,
     /// Host tests only: exposed to the program as `__testGate()`.
     pub synchronous_test_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }

@@ -33,6 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod daily_analysis;
 mod deepseek;
 mod opencode_model_quota;
 mod remote_opencode; mod ask_accepted; mod busy_retry;
