@@ -265,24 +265,23 @@ export default async function main() {
     };
     const servers = ['server-100','server-44','server-88'];
     const fleet = await call('list_locations',{hosts:'*'});
-    const discovered: any[] = fleet?.host_status;
-    if (fleet?.error || fleet?.state === 'running' || !Array.isArray(discovered) || !discovered.length
-        || discovered.some(h => typeof h?.host_id !== 'string' || !h.host_id))
-      throw Error('incomplete discovery');
-    // list_locations retains a status row when a peer fails and sets partial.
-    // Keep that evidence and run the bounded checks on the known hosts.
-    const discoveryFailed = (h:any) => h.state === 'partial' || h.state === 'failed' || h.ok !== true || Boolean(h.error);
-    if (fleet.partial && !discovered.some(discoveryFailed))
+    const discovery = await decide('grepmesh_discovery_v1',{fleet,servers,expectedOffline:'mac-intel-node'});
+    if (discovery.unaccounted)
       faults.grepmesh = 'grepmesh: unaccounted partial discovery (no failed host status)';
-    const others = [...new Set<string>(discovered.map(h=>h.host_id))].filter(id=>!servers.includes(id));
-    const bad: Record<string,string> = {}, partial = new Set<string>(), bounded: Record<string,string> = {};
-    const fail = (id:string,why:any) => { bad[id] = reason(why); };
-    for (const id of servers) if (!discovered.some(h=>h.host_id === id)) fail(id,'missing discovery status');
-    for (const h of discovered) {
-      if (h.state === 'partial') { partial.add(h.host_id); fail(h.host_id,h.error ?? 'partial discovery'); }
-      else if (discoveryFailed(h)) fail(h.host_id,h.error ?? h.state ?? 'unknown discovery status');
+    const others: string[] = discovery.peers;
+    const bad: Record<string,string[]> = Object.create(null);
+    const partial = new Set<string>(), bounded: Record<string,string> = Object.create(null);
+    const fail = (id:string,why:any) => {
+      const detail = reason(why), details = (bad[id] ??= []);
+      if (!details.includes(detail)) details.push(detail);
+    };
+    for (const h of discovery.failures) {
+      if (h.partial) partial.add(h.id);
+      fail(h.id,h.reason);
     }
-    metrics.hosts = servers.length + others.length;
+    for (const h of discovery.offline)
+      notes.push(`GrepMesh: ${h.id} intentionally offline (${reason(h.reason)})`);
+    metrics.hosts = servers.length + others.length + discovery.offline.length;
     for (const scope of [
       {hosts:servers,roots:['/etc'],path_globs:['**/hosts'],query:'localhost'},
       {hosts:others,query:'nightly-live-path.ts'},
@@ -322,11 +321,11 @@ export default async function main() {
       }
     }
     metrics.meshPartial = partial.size;
-    if (partial.size) notes.push(`GrepMesh out of time on ${[...partial].map(id=>`${id} (${bad[id]})`).join(', ')}`);
+    if (partial.size) notes.push(`GrepMesh out of time on ${[...partial].map(id=>`${id} (${bad[id].join('; ')})`).join(', ')}`);
     metrics.meshBounded = Object.keys(bounded).length;
     if (metrics.meshBounded) notes.push(`GrepMesh found enough and skipped oversized bodies on ${Object.entries(bounded).map(([id,why])=>`${id} (${why})`).join(', ')}`);
     metrics.meshFailures = Object.keys(bad).length;
-    if (metrics.meshFailures) faults.meshFailures = `meshFailures: ${Object.entries(bad).map(([id,why])=>`${id} (${why})`).join(', ')}`;
+    if (metrics.meshFailures) faults.meshFailures = `meshFailures: ${Object.entries(bad).map(([id,why])=>`${id} (${why.join('; ')})`).join(', ')}`;
   });
   const fresh = metrics.uptimeSec < 900 ? ['cpuPercent','rssKiB'] : [];
   const lines = Object.entries(metrics).map(([key,n]) => `${key}: ${n} (${fresh.includes(key) ? 'just restarted' : `yesterday ${previous?.[key] ?? '—'}`})`);
