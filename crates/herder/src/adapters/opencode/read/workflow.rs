@@ -1,7 +1,8 @@
 //! Read and project the same turn evidence for AHAP and the legacy HTTP owner.
 use super::*;
 use crate::workflows::{
-    opencode_prompt_id, opencode_turn_len, take_unseen_completion, workflow_read_error,
+    opencode_answer_matches_prompt, opencode_prompt_id, opencode_turn_len, take_unseen_completion,
+    workflow_read_error,
     AskObservation, NativeQuestion,
 };
 
@@ -118,7 +119,9 @@ pub fn opencode_observation(
         .map(|message| message.activity)
         .max_by(f64::total_cmp)
         .map(|time| time.to_string());
-    let terminal_turn = !has_job
+    let parent = final_message.and_then(|message| message.parent_id.as_deref());
+    let terminal_turn = opencode_answer_matches_prompt(turn_id, parent)
+        && !has_job
         && final_message.is_some_and(finished_row)
         && !turn.clone().any(|message| message.running_tool);
     let last_assistant = final_message

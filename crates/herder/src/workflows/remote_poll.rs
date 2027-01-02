@@ -63,6 +63,14 @@ fn remote_answer_bound(
 ) -> Result<Option<WorkflowCompletion>, String> {
     let (mut status, mut messages) = (status.clone(), messages.clone());
     let normalized = observed_prompt.is_none() && remote_opencode::normalize(&mut status, &mut messages, turn_id);
+    if normalized && let Some(prompt) = turn_id.map(opencode_prompt_id) {
+        let parent = messages["page"]["messages"].as_array()
+            .and_then(|rows| rows.iter().rev().find(|row| row["role"] == "assistant"))
+            .and_then(|row| row["parent_id"].as_str());
+        if !opencode_answer_matches_prompt(Some(&prompt), parent) {
+            return Ok(None);
+        }
+    }
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
         if observed_prompt.is_some() { return Ok(None); }
         return Err(failure
@@ -199,6 +207,27 @@ pub(crate) fn receipt_message_id(turn_id: &str) -> Option<String> {
 /// Native OpenCode readers can receive either a bare id or a message receipt.
 pub fn opencode_prompt_id(turn: &str) -> String {
     receipt_message_id(turn).unwrap_or_else(|| turn.to_owned())
+}
+
+/// Explicit native parent evidence outranks the chronological mail window.
+pub fn opencode_answer_matches_prompt(prompt: Option<&str>, parent: Option<&str>) -> bool {
+    match (prompt, parent) {
+        (Some(prompt), Some(parent)) => prompt == parent,
+        _ => true,
+    }
+}
+
+#[test]
+fn an_explicit_parent_takes_precedence_over_a_mail_window() {
+    for (prompt, parent, expected) in [
+        (Some("a"), Some("a"), true),
+        (Some("a"), Some("b"), false),
+        (Some("a"), None, true),
+        (None, Some("b"), true),
+        (None, None, true),
+    ] {
+        assert_eq!(opencode_answer_matches_prompt(prompt, parent), expected);
+    }
 }
 
 /// Count chronological rows after the prompt. Mail joins the work until the turn finishes.

@@ -2,20 +2,25 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ask_waits_for_opencode_background_result_without_sending_a_correction() {
-    check_opencode_reader(false, false).await;
+    check_opencode_reader(false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ask_observes_an_empty_final_opencode_answer_once() {
-    check_opencode_reader(true, false).await;
+    check_opencode_reader(true, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observes_a_native_question_without_answering_a_form() {
-    check_opencode_reader(false, true).await;
+    check_opencode_reader(false, true, false).await;
 }
 
-async fn check_opencode_reader(empty: bool, question_fixture: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_parent_at_the_observation_boundary_survives_pagination() {
+    check_opencode_reader(false, false, true).await;
+}
+
+async fn check_opencode_reader(empty: bool, question_fixture: bool, parent_fixture: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -71,20 +76,48 @@ async fn check_opencode_reader(empty: bool, question_fixture: bool) {
                 path if path.starts_with("/api/session/ses_fixture/message") => {
                     let answer = |id: &str, time: u64, text: &str| json!({"id":id,"type":"assistant",
                         "time":{"created":time,"completed":time+1},"finish":"stop","content":[{"type":"text","text":text}]});
-                    let mut rows = vec![answer("msg_plain", 2, "Waiting"),
-                        json!({"id":"msg_user","type":"user","text":"Work","time":{"created":1}})];
-                    if step >= 5 {
-                        rows[0] = json!({"id":"msg_question","type":"assistant","parentID":"msg_user","time":{"created":2},
-                            "content":[{"type":"tool","id":"tool_question","name":"question","state":{"status":"running"}}]});
+                    if step >= 8 {
+                        let mut final_row = answer("msg_answer", 3, "answer for the named prompt");
+                        match step {
+                            8 | 12 => final_row["parentID"] = json!("msg_queued"),
+                            9 => final_row["parentID"] = json!("msg_user"),
+                            11 => {
+                                final_row["parentID"] = json!("msg_queued");
+                                final_row.as_object_mut().unwrap().remove("finish");
+                                final_row["error"] = json!({"type":"fixture"});
+                            }
+                            _ => {}
+                        }
+                        if path.contains("cursor=older") {
+                            let mut older = vec![json!({"id":"msg_user","type":"user","text":"First",
+                                "time":{"created":1}})];
+                            if step == 12 {
+                                older.insert(0, json!({"id":"msg_queued","type":"user","text":"Second",
+                                    "time":{"created":2}}));
+                            }
+                            json!({"data":older,"cursor":{"previous":null,"next":null}})
+                        } else if step == 12 {
+                            json!({"data":[final_row],"cursor":{"previous":null,"next":"older"}})
+                        } else {
+                            json!({"data":[final_row, {"id":"msg_queued","type":"user","text":"Second",
+                                "time":{"created":2}}],"cursor":{"previous":null,"next":"older"}})
+                        }
+                    } else {
+                        let mut rows = vec![answer("msg_plain", 2, "Waiting"),
+                            json!({"id":"msg_user","type":"user","text":"Work","time":{"created":1}})];
+                        if step >= 5 {
+                            rows[0] = json!({"id":"msg_question","type":"assistant","parentID":"msg_user","time":{"created":2},
+                                "content":[{"type":"tool","id":"tool_question","name":"question","state":{"status":"running"}}]});
+                        }
+                        if step == 1 {
+                            rows.insert(0, json!({"id":"msg_result","type":"synthetic","text":"<background-result />","time":{"created":4}}));
+                            rows.insert(0, answer("msg_final", 5, r#"{"ok":true}"#));
+                        }
+                        if empty {
+                            rows[0]["content"] = json!([]);
+                        }
+                        json!({"data":rows})
                     }
-                    if step == 1 {
-                        rows.insert(0, json!({"id":"msg_result","type":"synthetic","text":"<background-result />","time":{"created":4}}));
-                        rows.insert(0, answer("msg_final", 5, r#"{"ok":true}"#));
-                    }
-                    if empty {
-                        rows[0]["content"] = json!([]);
-                    }
-                    json!({"data":rows})
                 }
                 _ => { status = "404 Not Found"; json!({}) }
             }.to_string();
@@ -104,6 +137,32 @@ async fn check_opencode_reader(empty: bool, question_fixture: bool) {
         stage.store(step, SeqCst);
         WorkflowCompletionReader::observe(&reader, "ses_fixture", Some("msg_user"), None)
     };
+    if parent_fixture {
+        for step in [8, 11] {
+            let first = observe(step);
+            assert!(!first.terminal_turn, "another input's explicit parent is not ours");
+            assert!(first.last_assistant.is_none());
+            assert!(first.outcome.unwrap().is_none());
+        }
+        stage.store(12, SeqCst);
+        let second = WorkflowCompletionReader::observe(&reader, "ses_fixture", Some("msg_queued"), None);
+        assert!(second.terminal_turn);
+        let answer = second.outcome.unwrap().unwrap();
+        assert_eq!(answer.message_id, "msg_answer");
+        assert_eq!(answer.text, "answer for the named prompt");
+        let seen = WorkflowCompletionReader::observe(
+            &reader, "ses_fixture", Some("msg_queued"), Some("msg_answer"),
+        );
+        assert!(seen.outcome.unwrap().is_none());
+        for step in [9, 10] {
+            let first = observe(step);
+            assert!(first.terminal_turn, "joined mail without conflicting parent still completes");
+            assert_eq!(first.outcome.unwrap().unwrap().message_id, "msg_answer");
+        }
+        assert_eq!(writes.load(SeqCst), 0, "observation must never resend");
+        server.abort();
+        return;
+    }
     if question_fixture {
         let question = observe(5);
         assert!(!question.terminal_turn, "native form waits inside the original turn");
