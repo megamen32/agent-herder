@@ -445,8 +445,7 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
         let Some(mut group) = projects.remove(topic) else {
             continue;
         };
-        // Only competing candidates or a candidate competing against a held
-        // role need a bounded owner-message read. Single empty role needs none.
+        // A sole candidate in an empty role needs no read unless coverage is partial.
         let holder = channel
             .addresses
             .get(COORDINATOR)
@@ -457,7 +456,8 @@ async fn round(store: &ChannelStore, owners: &Owners, settings: main_session::Se
             .iter()
             .map(|(_, observation)| observation.row.session.as_str())
             .collect();
-        let compare = distinct.len() > 1
+        let compare = !complete_coverage
+            || distinct.len() > 1
             || channel.addresses.get(COORDINATOR).is_some_and(|role| {
                 !role.released.is_empty()
                     || role.holder.is_some()

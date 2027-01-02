@@ -182,7 +182,10 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
         competing.join("adapter.py"),
         CLAUDE_WEB
             .replace("session_01ab", "session_02ab")
-            .replace("for line in sys.stdin:", "from pathlib import Path\nfor line in sys.stdin:")
+            .replace(
+                "for line in sys.stdin:",
+                "from pathlib import Path\nfor line in sys.stdin:",
+            )
             .replace(
                 "elif m=='listSessions':v=[session]",
                 "elif m=='listSessions':v=[session] if Path('full-inventory').exists() else []",
@@ -204,7 +207,10 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
         .unwrap(),
     );
     let find_reader = |instance: &str| {
-        live.readers().into_iter().find(|row| row.1 == instance).unwrap()
+        live.readers()
+            .into_iter()
+            .find(|row| row.1 == instance)
+            .unwrap()
     };
     let own = find_reader("claude-web");
     let other_owner = find_reader("claude-fixture-competing");
@@ -299,6 +305,7 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
     )
     .unwrap();
     owners.sweep_main_sessions(&partial).await;
+    assert!(primary.join("transcript-read").exists());
     let channel = partial.read(&partial_path).unwrap();
     assert!(channel
         .addresses
