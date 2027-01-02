@@ -109,8 +109,18 @@ def batch_base(message):
         raise ValueError("missing integration manifest")
     manifest = json.loads(message[len(BATCH_MARKER):])
     base = manifest["base"]
-    if not isinstance(base, str) or not SHA.fullmatch(base):
-        raise ValueError("invalid integration base")
+    group, rest, probe = manifest["group"], manifest["rest"], manifest["probe"]
+    def member(row):
+        return (isinstance(row, list) and len(row) == 2
+                and type(row[0]) is int and row[0] > 0
+                and isinstance(row[1], str) and SHA.fullmatch(row[1]))
+    if (not isinstance(base, str) or not SHA.fullmatch(base)
+            or not isinstance(group, list) or not all(member(row) for row in group)
+            or not isinstance(rest, list) or not all(isinstance(part, list)
+                and all(member(row) for row in part) for part in rest)
+            or (probe is not None and not member(probe))
+            or (not group and probe is None)):
+        raise ValueError("invalid integration manifest")
     return base
 
 
