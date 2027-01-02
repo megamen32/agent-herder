@@ -10,7 +10,7 @@ use serde::Serialize;
 pub(in crate::application::coordination) fn configured(
     models: &WorkerModels, topic: &str, task: &Task, size: Size, folder: Option<&str>,
 ) -> (Vec<String>, Vec<Place>) {
-    let names = every_name(&steps(models, topic, task), names(models, topic, task, size));
+    let names = every_name(models, &steps(models, topic, task), names(models, topic, task, size));
     let route = worker_models::project_route(models, topic, &names);
     let route = match folder {
         Some(folder) => in_folder(models, route, folder),
