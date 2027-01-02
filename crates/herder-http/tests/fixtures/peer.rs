@@ -1,6 +1,7 @@
 //! Loopback launcher's synthetic AHAP peer. Each session owns its journal.
 use chrono::{DateTime, TimeDelta, Utc};
 mod observations;
+mod profile_ahap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -145,6 +146,7 @@ fn check_http(observed: &Value) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
+        Some("--profile-ahap") => return profile_ahap::serve(),
         Some("--exercise-http") => {
             let base = env::args().nth(2).unwrap();
             let current = serde_json::from_reader(io::stdin())?;
