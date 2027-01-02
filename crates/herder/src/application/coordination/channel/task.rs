@@ -61,6 +61,9 @@ pub struct TaskLine {
     /// Not before this time: until then nobody is asked to do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// The hand-out's own look-again time, not a requested deferral.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub due_for_hand_out: bool,
     /// The items to close first; an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,
@@ -143,6 +146,8 @@ pub struct Task {
     pub owner_said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub due_for_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
     /// A condition in words; its branch's planner looks at it again.
@@ -173,6 +178,9 @@ pub struct Task {
     /// GPT refused it as `cyber_policy`; the hand-out leaves out every GPT place.
     #[serde(skip_serializing_if = "std::ops::Not::not", rename = "withoutGPT")]
     pub without_gpt: bool,
+    /// The last member who returned this item; hand-out skips it for the next route.
+    #[serde(skip)]
+    pub returned_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "kindBy")]
@@ -285,11 +293,25 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }
     };
     let holder = current.and_then(|task| task.assignee.as_deref());
+    let assigned = given(&line.assignee);
+    let due = given(&line.due);
+    // Keep the member who returned the item across a temporary hand-out claim. It
+    // is not a new member accepting the item.
+    let hands = super::super::hand_out::is_hands;
+    let returned_by = if freed && holder == Some(from.as_str()) && assigned.is_none() && due.is_none() {
+        Some(from.clone())
+    } else if assigned.is_some_and(|to| !hands(to))
+        || (!hands(&from) && (asked == Some(GoalState::Active) || due.is_some()))
+    {
+        None
+    } else {
+        current.and_then(|task| task.returned_by.clone())
+    };
     let assignee = match (&line.assignee, asked) {
-        (Some(_), _) => given(&line.assignee),
+        (Some(_), _) => assigned,
         (None, Some(GoalState::Active)) => Some(from.as_str()),
         // Who puts work off knows it best and is asked first when it is due.
-        (None, Some(GoalState::Open)) => given(&line.due).map(|_| from.as_str()),
+        (None, Some(GoalState::Open)) => due.map(|_| from.as_str()),
         (None, Some(_)) => holder.or(Some(from.as_str())),
         (None, None) => holder,
     };
@@ -336,6 +358,10 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         member_reservation,
         tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
+        due_for_hand_out: match &line.due {
+            Some(_) => line.due_for_hand_out && given(&line.due).is_some(),
+            None => current.is_some_and(|task| task.due_for_hand_out),
+        },
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
@@ -352,6 +378,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         }).flatten(),
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
+        returned_by,
         kind: new_kind,
         kind_by: new_kind_by,
         kind_reason: new_kind_reason,
@@ -466,6 +493,15 @@ fn check_letter(topic: &str, task: &Task, by: &str) -> String {
     )
 }
 
+/// An explicit release for new work drops only the hand-out's own timer.
+fn clears_hand_out_due(current: Option<&Task>, line: &TaskLine) -> bool {
+    current.is_some_and(|task| task.due_for_hand_out)
+        && line.goal.state == Some(GoalState::Open)
+        && line.assignee.is_some()
+        && given(&line.assignee).is_none()
+        && line.due.is_none()
+}
+
 /// Decides a change of a shared item. An item nobody holds is offered to the
 /// member of its area by a letter, which is what wakes that member.
 pub fn decide_task(
@@ -484,11 +520,15 @@ pub fn decide_task(
     let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
-    let line = if line.question.is_some() || line.choice.is_some() {
+    let mut line = if line.question.is_some() || line.choice.is_some() {
         owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
+    if clears_hand_out_due(current, &line) {
+        // Record the clear explicitly so rereads do not reinterpret older lines.
+        line.due = Some(String::new());
+    }
     let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
     // An answer became the note, which has the limit of any other text.
     check_goal_line(&line.goal)?;

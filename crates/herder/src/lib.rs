@@ -64,6 +64,7 @@ pub mod adapters {
     pub mod profiles;
     pub mod qoder;
     pub mod minimax_code {
+        pub mod archive;
         pub mod read;
     }
     pub mod acp_port;
@@ -79,6 +80,7 @@ pub mod adapters {
         #[cfg(target_os = "linux")]
         pub mod isolated_worker;
         pub mod read;
+        pub(crate) mod rollout_watch;
     }
     pub mod harness_files;
     pub(crate) mod skill_scope;

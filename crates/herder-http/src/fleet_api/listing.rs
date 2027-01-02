@@ -114,12 +114,7 @@ pub(super) async fn directory(
             }
         };
         host.live = true;
-        let methods = meta
-            .pointer("/capabilities/methods")
-            .and_then(Value::as_array);
-        if matches!(peer.harness.as_str(), "codex" | "opencode" | "zcode")
-            && (meta.pointer("/capabilities/create") == Some(&Value::Bool(true))
-                || methods.is_some_and(|m| m.iter().any(|v| v == "createSession")))
+        if super::create_session::advertises_create(&meta)
             && !host.create.contains(&peer.harness)
         {
             host.create.push(peer.harness.clone());

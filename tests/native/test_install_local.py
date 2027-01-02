@@ -239,6 +239,21 @@ seed={'database':str(authority/'state.db'),'gate':str(authority/'gate'),'generat
                     self.assertEqual(
                         json.loads(profile.read_text())['owner']['kind'], kind)
 
+    def test_profile_selection_keeps_core_and_configured_provider_separate(self):
+        authority = Path('/local/authority')
+        self.assertEqual(
+            start_local.local_profile_path(authority, 'none', False),
+            authority / 'core-profile.json',
+        )
+        self.assertEqual(
+            start_local.local_profile_path(authority, 'codex', False),
+            authority / 'profile.json',
+        )
+        self.assertEqual(
+            start_local.local_profile_path(authority, 'none', True),
+            authority / 'profile.json',
+        )
+
     def test_install_start_without_any_harness(self):
         with tempfile.TemporaryDirectory(prefix='herder-no-harness-',dir=Path.home()) as tmp:
             root=Path(tmp)
@@ -289,9 +304,94 @@ print('herder-http: listening on '+addr,flush=True);server.serve_forever()
                 self.assertEqual(status,
                     'No harness installed; Herder core, coordination, workflows and pages are ready.')
                 profile=json.loads(
-                    (home/'local/herder-owner-home/authority/profile.json').read_text())
+                    (home/'local/herder-owner-home/authority/core-profile.json').read_text())
                 self.assertEqual(profile['owner']['kind'],'none')
             finally:
                 proc.terminate()
                 try: proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired: proc.kill();proc.communicate()
+
+    def test_later_harness_gets_its_own_profile_on_existing_authority(self):
+        with tempfile.TemporaryDirectory(prefix='herder-profile-transition-', dir=Path.home()) as tmp:
+            root = Path(tmp)
+            home, _, _, _ = _fixture(root)
+            bundle = root
+            previous_umask = os.umask(0o077)
+            try:
+                home.mkdir(mode=0o700)
+                local = home / 'local'
+                local.mkdir(mode=0o700)
+                (bundle / 'bin' / 'ahap-owner-bootstrap').chmod(0o700)
+                with patch.dict(os.environ, {'AGENT_HERDER_HARNESS': 'none'}, clear=False):
+                    core_profile, _ = start_local.setup(bundle, local)
+                self.assertEqual(core_profile.name, 'core-profile.json')
+                core_bytes = core_profile.read_bytes()
+                core = json.loads(core_bytes)
+                authority = core_profile.parent
+                state_before = {
+                    name: (authority / name).read_bytes()
+                    for name in ('seed.json', 'state.db', 'gate')
+                }
+
+                with patch.dict(os.environ, {
+                    'AGENT_HERDER_HARNESS': 'codex',
+                    'AGENT_HERDER_HARNESS_EXECUTABLE': str(root / 'fixture-codex'),
+                }, clear=False):
+                    provider_profile, _ = start_local.setup(bundle, local)
+
+                self.assertEqual(provider_profile, authority / 'profile.json')
+                self.assertEqual(core_profile.read_bytes(), core_bytes)
+                provider = json.loads(provider_profile.read_text())
+                self.assertEqual(provider['owner']['kind'], 'codex')
+                self.assertEqual(
+                    Path(provider['owner']['executable']).resolve(),
+                    (root / 'fixture-codex').resolve(),
+                )
+                for key in ('database', 'gate', 'generation'):
+                    self.assertEqual(provider[key], core[key])
+                self.assertEqual(
+                    state_before,
+                    {name: (authority / name).read_bytes() for name in state_before},
+                )
+
+                provider_bytes = provider_profile.read_bytes()
+                with patch.dict(os.environ, {'AGENT_HERDER_HARNESS': 'none'}, clear=False):
+                    existing_profile, _ = start_local.setup(bundle, local)
+                self.assertEqual(existing_profile, provider_profile)
+                self.assertEqual(provider_profile.read_bytes(), provider_bytes)
+
+                legacy_local = home / 'legacy-local'
+                legacy_local.mkdir(mode=0o700)
+                with patch.dict(os.environ, {'AGENT_HERDER_HARNESS': 'none'}, clear=False):
+                    legacy_core_profile, _ = start_local.setup(bundle, legacy_local)
+                legacy_authority = legacy_core_profile.parent
+                legacy_core = json.loads(legacy_core_profile.read_text())
+                legacy_state = {
+                    name: (legacy_authority / name).read_bytes()
+                    for name in ('seed.json', 'state.db', 'gate')
+                }
+                legacy_provider_path = legacy_authority / 'profile.json'
+                os.replace(legacy_core_profile, legacy_provider_path)
+                legacy_core_bytes = legacy_provider_path.read_bytes()
+
+                with patch.dict(os.environ, {
+                    'AGENT_HERDER_HARNESS': 'codex',
+                    'AGENT_HERDER_HARNESS_EXECUTABLE': str(root / 'fixture-codex'),
+                }, clear=False):
+                    migrated_provider, _ = start_local.setup(bundle, legacy_local)
+
+                self.assertEqual(migrated_provider, legacy_provider_path)
+                self.assertEqual(
+                    (legacy_authority / 'core-profile.json').read_bytes(),
+                    legacy_core_bytes,
+                )
+                migrated = json.loads(migrated_provider.read_text())
+                self.assertEqual(migrated['owner']['kind'], 'codex')
+                for key in ('database', 'gate', 'generation'):
+                    self.assertEqual(migrated[key], legacy_core[key])
+                self.assertEqual(
+                    legacy_state,
+                    {name: (legacy_authority / name).read_bytes() for name in legacy_state},
+                )
+            finally:
+                os.umask(previous_umask)

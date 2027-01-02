@@ -366,3 +366,53 @@ fn a_new_name_is_no_news_of_the_work() {
     let next = next_task(Some(&before), named).unwrap();
     assert_eq!(next, Task { title: Some("Починить доску".into()), ..before });
 }
+
+#[test]
+fn only_an_explicit_release_without_a_due_clears_the_hand_out_timer() {
+    for (automatic, state, assignee, due, expected) in [
+        (true, Some(GoalState::Open), Some(""), None, true),
+        (false, Some(GoalState::Open), Some(""), None, false),
+        (true, Some(GoalState::Open), Some(""), Some("2027-01-02"), false),
+        (true, Some(GoalState::Open), None, None, false),
+        (true, Some(GoalState::Open), Some("dot"), None, false),
+        (true, Some(GoalState::Active), Some(""), None, false),
+        (true, None, Some(""), None, false),
+    ] {
+        let task = Task { due_for_hand_out: automatic, ..Task::default() };
+        let line = TaskLine {
+            assignee: assignee.map(str::to_owned),
+            due: due.map(str::to_owned),
+            goal: GoalLine { state, ..GoalLine::default() },
+            ..TaskLine::default()
+        };
+        assert_eq!(clears_hand_out_due(Some(&task), &line), expected, "{line:?}");
+    }
+}
+
+#[test]
+fn an_author_release_does_not_reassign_the_item_to_that_author() {
+    let (file, created) = after("", filed("coordinator", "old work", None));
+    let (file, _) = after(&file, TaskLine { assignee: Some("coordinator".into()), ..line("coordinator", &created.task.id, Some(GoalState::Active)) });
+    let mut release = line("coordinator", &created.task.id, Some(GoalState::Open));
+    release.goal.note = Some("give it to a worker, not to me".into());
+    let (file, released) = after(&file, release);
+    assert_eq!(released.task.assignee, None);
+    assert_eq!(released.task.returned_by.as_deref(), Some("coordinator"));
+    assert_eq!(released.asked, None);
+
+    let (_, claimed) = after(&file, line("herder-hands-r", &created.task.id, Some(GoalState::Active)));
+    assert_eq!(claimed.task.assignee.as_deref(), Some("herder-hands-r"));
+    assert_eq!(claimed.task.returned_by.as_deref(), Some("coordinator"));
+}
+
+#[test]
+fn an_author_postponement_with_due_keeps_the_author() {
+    let (file, created) = after("", filed("coordinator", "old work", None));
+    let (file, _) = after(&file, TaskLine { assignee: Some("coordinator".into()), ..line("coordinator", &created.task.id, Some(GoalState::Active)) });
+    let mut postpone = line("coordinator", &created.task.id, Some(GoalState::Open));
+    postpone.due = Some("2030-01-02T00:00:00Z".into());
+    postpone.goal.note = Some("напомнить позже".into());
+    let postponed = after(&file, postpone).1;
+    assert_eq!(postponed.task.assignee.as_deref(), Some("coordinator"));
+    assert_eq!(postponed.task.returned_by, None);
+}

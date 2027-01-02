@@ -127,3 +127,144 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
   </section>}
  </section>;
 }
+
+export interface ViewCacheSettings {hours:number;maxMiB:number}
+export const defaultViewCacheSettings:ViewCacheSettings={hours:24,maxMiB:32};
+const settingsKey='agent-herder.session-view-cache-settings.v1';
+export function readViewCacheSettings(storage:Pick<Storage,'getItem'>):ViewCacheSettings {
+ try{const r=JSON.parse(storage.getItem(settingsKey)??'null');if(r&&[0,24,72,168].includes(r.hours)&&[16,32,64].includes(r.maxMiB))return {hours:r.hours,maxMiB:r.maxMiB};}catch{}
+ return {...defaultViewCacheSettings};
+}
+export function writeViewCacheSettings(storage:Pick<Storage,'setItem'>,s:ViewCacheSettings){storage.setItem(settingsKey,JSON.stringify(s));}
+export interface CacheRow {key:string;scope:string;savedAt:number;accessedAt:number;bytes:number;json:string}
+export type CacheIndex=Omit<CacheRow,'json'>;
+export interface ViewCacheStore {touch?(key:string,now:number):Promise<void>;retain?(scope:string):Promise<void>;read(key:string):Promise<CacheRow|undefined>;commit(row:CacheRow|undefined,settings:ViewCacheSettings,now:number):Promise<void>;clear():Promise<void>}
+export function cacheRemovals(rows:CacheIndex[],settings:ViewCacheSettings,now:number):string[]{let bytes=0,count=0;return [...rows].sort((a,b)=>b.accessedAt-a.accessedAt).filter(r=>{if(!liveCacheRow(r,settings,now))return true;bytes+=r.bytes;return ++count>128||bytes>settings.maxMiB*1024*1024;}).map(r=>r.key);}
+function liveCacheRow(row:CacheIndex,s:ViewCacheSettings,time:number){return s.hours>0&&Number.isFinite(row.savedAt)&&row.savedAt<=time&&time-row.savedAt<s.hours*3600000&&Number.isSafeInteger(row.bytes)&&row.bytes>0&&row.bytes<=1024*1024;}
+export function indexedViewCacheStore():ViewCacheStore {
+ let connection:Promise<IDBDatabase>|undefined;
+ const db=()=>connection??=new Promise((resolve,reject)=>{const r=indexedDB.open('agent-herder-session-views',1);r.onupgradeneeded=()=>r.result.createObjectStore('views',{keyPath:'key'});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);r.onblocked=()=>reject(new Error('cache_blocked'));});
+ return {
+  read:async key=>{const connection=await db();return new Promise((resolve,reject)=>{const r=connection.transaction('views','readonly').objectStore('views').get(key);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});},
+  commit:async(row,settings,now)=>{const connection=await db();return new Promise<void>((resolve,reject)=>{const t=connection.transaction('views','readwrite'),store=t.objectStore('views'),rows:CacheIndex[]=[];const cursor=store.openCursor();cursor.onsuccess=()=>{const c=cursor.result;if(c){const {key,scope,savedAt,accessedAt,bytes}=c.value;if(key!==row?.key)rows.push({key,scope,savedAt,accessedAt,bytes});c.continue();return;}if(row)rows.unshift(row);const remove=cacheRemovals(rows,settings,now);for(const key of remove)store.delete(key);if(row&&!remove.includes(row.key))store.put(row);};cursor.onerror=()=>{t.abort();};t.oncomplete=()=>resolve();t.onerror=()=>reject(t.error);t.onabort=()=>reject(t.error);});},
+  touch:async(key,now)=>{const connection=await db();return new Promise<void>((resolve,reject)=>{
+    const tx=connection.transaction('views','readwrite'), store=tx.objectStore('views'), read=store.get(key);
+    read.onsuccess=()=>{const row:CacheRow|undefined=read.result;if(row&&row.accessedAt<now)store.put({...row,accessedAt:now});};
+    tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);
+  });},
+  retain:async scope=>{const connection=await db();return new Promise<void>((resolve,reject)=>{
+    const tx=connection.transaction('views','readwrite'),read=tx.objectStore('views').openCursor();
+    read.onsuccess=()=>{const cursor=read.result;if(cursor){if(cursor.value.scope!==scope)cursor.delete();cursor.continue();}};
+    tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error);
+  });},
+  clear:async()=>{const connection=await db();return new Promise<void>((resolve,reject)=>{const t=connection.transaction('views','readwrite');t.objectStore('views').clear();t.oncomplete=()=>resolve();t.onerror=()=>reject(t.error);});}
+ };
+}
+export type StoredCopy<T> = {value:T;savedAt:number};
+type CacheAddress=MeshAddress | readonly ['chat-list' | 'work-board', string];
+
+export class SessionViewCache {
+ private writes:Promise<unknown>=Promise.resolve();
+ private allowedScope:string|undefined;
+ authorize(scope:string){this.allowedScope=scope;}
+ constructor(private readonly store:ViewCacheStore,private readonly settings:()=>ViewCacheSettings,private readonly now=Date.now){}
+ private key(scope:string,address:CacheAddress){
+  return JSON.stringify([scope,...('hostId' in address?[address.hostId,address.harness,address.nativeSessionId]:address)]);
+ }
+ private run<T>(fn:()=>Promise<T>):Promise<T|undefined>{const p=this.writes.then(fn).catch(()=>undefined);this.writes=p;return p;}
+ async get<T>(scope:string,address:CacheAddress):Promise<StoredCopy<T>|undefined>{
+  if(!scope||(this.allowedScope!==scope)||!this.settings().hours)return;
+  try {
+   const row=await this.store.read(this.key(scope,address));
+   if(!row||row.scope!==scope)return;
+   if(!liveCacheRow(row,this.settings(),this.now())){await this.prune();return;}
+   if(row.bytes!==new TextEncoder().encode(row.json).length)return;
+   const value=JSON.parse(row.json) as T;
+   if(this.allowedScope!==scope)return;
+   const now=this.now();
+   if(this.store.touch)void this.store.touch(row.key,now).catch(()=>undefined);
+   else await this.run(()=>this.store.commit({...row,accessedAt:now},this.settings(),now));
+   return {value,savedAt:row.savedAt};
+  } catch { return undefined; }
+ }
+ put(scope:string,address:CacheAddress,value:unknown):Promise<unknown>{return this.run(async()=>{
+  if(!scope||(this.allowedScope!==scope)||!this.settings().hours)return;
+  const json=JSON.stringify(value),bytes=new TextEncoder().encode(json).length;
+  if(bytes>1024*1024)return;
+  const key=this.key(scope,address),time=this.now();
+  await this.store.commit({key,scope,json,bytes,savedAt:time,accessedAt:time},this.settings(),time);
+ });}
+ retain(scope:string){return this.run(async()=>{await this.store.retain?.(scope);return true;});}
+ prune(){return this.run(async()=>this.store.commit(undefined,this.settings(),this.now()));}
+ clear(){return this.run(()=>this.store.clear());}
+}
+
+export function storedCopyLabel(savedAt:number):string{
+ return 'Сохранённая копия · '+new Date(savedAt).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});
+}
+
+export type CacheIdentity = {scope:string;localHostId:string};
+const identityNotice = 'agent-herder.cache-account';
+
+export function parseCacheIdentity(value:unknown):CacheIdentity|undefined{
+ if(!value||typeof value!=='object'||!('scope' in value)||!('localHostId' in value))return;
+ const {scope,localHostId}=value;
+ if(typeof scope==='string'&&/^[a-f0-9]{64}$/.test(scope)&&typeof localHostId==='string'&&localHostId.length)
+  return {scope,localHostId};
+}
+
+export function useCacheIdentity(cache:SessionViewCache){
+ const [identity,setIdentity]=useState<CacheIdentity>(),[generation,revise]=useState(0);
+ useEffect(()=>{
+  // No cached view is readable until the current owner SSO scope is verified.
+  cache.authorize('');
+  let current:CacheIdentity|undefined,request:AbortController|undefined,retainedScope="";
+  const notify=(scope:string)=>{
+   try { localStorage.setItem(identityNotice,scope); } catch { /* no cross-tab signal */ }
+  };
+  const drop=()=>{
+   cache.authorize('');current=undefined;retainedScope='';setIdentity(undefined);revise(n=>n+1);
+  };
+  const read=async()=>{
+   request?.abort();const run=request=new AbortController();
+   try{
+    const response=await fetch('/api/fleet/cache-identity',{cache:'no-store',redirect:'manual',signal:AbortSignal.any([run.signal,AbortSignal.timeout(5000)])});
+    if(run.signal.aborted)return;
+    if(response.type==='opaqueredirect'||response.status===401||response.status===403){
+     if(current)drop();void cache.clear();notify('');return;
+    }
+    const next=response.ok?parseCacheIdentity(await response.json()):undefined;
+    if(!next||run.signal.aborted)return;
+    if(current?.scope!==next.scope||current.localHostId!==next.localHostId){
+     if(current)drop();
+     cache.authorize(next.scope);current=next;setIdentity(next);notify(next.scope);
+    }
+    if(retainedScope!==next.scope&&await cache.retain(next.scope)&&!run.signal.aborted)retainedScope=next.scope;
+   }catch{ /* Network or IndexedDB failure does not stop live reads. */ }
+  };
+  const visible=()=>{if(!document.hidden)void read();};
+  const changed=(event:StorageEvent)=>{
+   if(event.key!==identityNotice||event.newValue===current?.scope)return;
+   if(current)drop();visible();
+  };
+  void read();
+  const timer=setInterval(visible,15000);
+  document.addEventListener('visibilitychange',visible);
+  window.addEventListener('pageshow',visible);
+  window.addEventListener('storage',changed);
+  return ()=>{request?.abort();clearInterval(timer);document.removeEventListener('visibilitychange',visible);
+   window.removeEventListener('pageshow',visible);window.removeEventListener('storage',changed);};
+ },[cache]);
+ return {identity,generation};
+}
+
+export function useStoredList<T>(cache:SessionViewCache,scope:string,key:string,enabled:boolean,generation:number){
+ const [copy,setCopy]=useState<(StoredCopy<T>&{scope:string;key:string;generation:number})>();
+ useEffect(()=>{
+  if(!enabled||!scope)return;
+  let active=true;
+  void cache.get<T>(scope,['chat-list',key]).then(row=>{if(active)setCopy(row&&{...row,scope,key,generation});});
+  return ()=>{active=false;};
+ },[cache,scope,key,enabled,generation]);
+ return enabled&&copy?.scope===scope&&copy.key===key&&copy.generation===generation?copy:undefined;
+}

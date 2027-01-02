@@ -254,7 +254,7 @@ async fn read_local(
         let result = server.panel_call(prepare(request)).await.ok_or("unsupported")?;
         let value = result.structured_content;
         // A refused create keeps its own answer: the page shows the reason.
-        if result.is_error != Some(true) || name == "session_create" {
+        if result.is_error != Some(true) || matches!(name, "session_create" | "session_create_named") {
             return value.ok_or("fleet_invalid_response");
         }
         let code = value.as_ref().and_then(|v| v["code"].as_str()).unwrap_or_default();

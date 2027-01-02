@@ -1,5 +1,6 @@
 //! Keep only byte cursors and token aggregates. Never persist prompts or tool results.
 use super::{Tokens, Usage, load, save};
+use crate::adapters::codex::rollout_watch::Catalog;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -95,14 +96,6 @@ fn append(path: &Path, mut cursor: Cursor) -> std::io::Result<Cursor> {
     Ok(cursor)
 }
 
-fn files(path: &Path) -> impl Iterator<Item = std::path::PathBuf> + use<> {
-    fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-}
-
 pub(super) fn read(home: &Path, root: &Path, resets: &[i64]) -> Vec<Usage> {
     let Some(first) = resets.iter().min() else {
         return vec![];
@@ -112,19 +105,10 @@ pub(super) fn read(home: &Path, root: &Path, resets: &[i64]) -> Vec<Usage> {
         serde_json::from_value(load(&cache)).unwrap_or_default();
     let mut next = BTreeMap::new();
     let mut rows = vec![];
-    let dirs = files(home).filter(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with(".codex"))
-    });
-    for path in dirs
-        .flat_map(|d| files(&d.join("sessions")))
-        .flat_map(|p| files(&p))
-        .flat_map(|p| files(&p))
-        .flat_map(|p| files(&p))
-    {
-        if path.extension().is_none_or(|x| x != "jsonl") {
-            continue;
-        }
+    static CATALOG: std::sync::Mutex<Option<Catalog>> = std::sync::Mutex::new(None);
+    let paths = CATALOG.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(|| Catalog::new(home)).snapshot(home).clone();
+    for path in paths {
         let Ok(meta) = path.metadata() else { continue };
         use std::os::unix::fs::MetadataExt;
         if meta.mtime() < first - 604800 {

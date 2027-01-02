@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -61,6 +62,13 @@ def harness_status(kind, executable):
     return f'Harness {kind} selected; Herder core, coordination, workflows and pages are ready.'
 
 
+def local_profile_path(authority, kind, provider_profile_exists):
+    """Keep configured profiles; add a provider profile beside a core profile."""
+    if provider_profile_exists or kind != 'none':
+        return authority / 'profile.json'
+    return authority / 'core-profile.json'
+
+
 def trusted_dir(path):
     if path.resolve() != path or not path.is_dir():
         fail(f"Not a canonical directory: {path}")
@@ -95,10 +103,48 @@ def private_json(path):
     return json.loads(path.read_text())
 
 
+def write_profile(path, value, *, replace=False):
+    fd, pending = tempfile.mkstemp(prefix='.profile-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not replace and os.path.lexists(path):
+            raise FileExistsError(path)
+        os.replace(pending, path)
+    finally:
+        Path(pending).unlink(missing_ok=True)
+
+
+def preserve_existing_core_profile(provider_profile, core_profile, expected, generation):
+    if not os.path.lexists(provider_profile):
+        return
+    value = private_json(provider_profile)
+    if not isinstance(value, dict):
+        return
+    owner = value.get('owner')
+    if (
+        value.get('local_cabinet') is not True
+        or not isinstance(owner, dict)
+        or owner.get('kind') != 'none'
+        or any(value.get(key) != expected_value for key, expected_value in expected.items())
+        or value.get('generation') != generation
+    ):
+        return
+    if os.path.lexists(core_profile):
+        if private_json(core_profile) != value:
+            fail('Conflicting local core profiles exist; neither profile was changed.')
+        provider_profile.unlink()
+    else:
+        os.replace(provider_profile, core_profile)
+
+
 def setup(bundle, local):
     owner_home = private_dir(local / 'herder-owner-home')
     authority = owner_home / 'authority'
-    profile = authority / 'profile.json'
+    provider_profile = authority / 'profile.json'
+    core_profile = authority / 'core-profile.json'
     code_home = Path.home() / '.codex'
     workspace = private_dir(local / 'workspace')
     if not os.path.lexists(authority):
@@ -115,6 +161,9 @@ def setup(bundle, local):
         fail("Incomplete owner authority. Its files were preserved; inspect before retrying.")
     selected = select_harness(os.environ, shutil.which, _resolved_executable)
     kind, executable = selected
+    if kind != 'none':
+        preserve_existing_core_profile(provider_profile, core_profile, expected, seed['generation'])
+    profile = local_profile_path(authority, kind, os.path.lexists(provider_profile))
     # "none" is a core-only owner: it has the authority, coordination,
     # workflow store and web cabinet, but no provider adapter. /bin/false
     # is only a schema placeholder and is never launched as a harness. A
@@ -129,8 +178,7 @@ def setup(bundle, local):
                            'cwd':str(workspace),'restrict_cwd':False,
                            'codex_metadata_inventory':True}}
         # One writer holds the install-start lock; create once, never replace.
-        with profile.open('x') as stream:
-            json.dump(value,stream)
+        write_profile(profile, value)
     value = private_json(profile)
     if any(value.get(key)!=expected_value for key,expected_value in expected.items()) or value.get('generation')!=seed['generation']:
         fail("Existing local profile refers to a different authority; it was not changed.")
@@ -139,7 +187,7 @@ def setup(bundle, local):
     if (owner.get('code_home') == old_code_home and owner.get('restrict_cwd') is True
             and owner.get('codex_metadata_inventory') is not True):
         owner.update(code_home=str(code_home), restrict_cwd=False, codex_metadata_inventory=True)
-        profile.write_text(json.dumps({**value, 'owner': owner}))
+        write_profile(profile, {**value, 'owner': owner}, replace=True)
     return profile, code_home
 
 
