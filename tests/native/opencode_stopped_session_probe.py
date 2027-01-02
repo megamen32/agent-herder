@@ -28,24 +28,30 @@ FOLLOWUP = "fixture human follow-up"
 
 def model_handler(project, requests, wakes, lock):
     fixture = model_fixture()
+    followup_shell_started = False
 
     class Model(fixture.Handler):
         def chat(self, request, sequence):
+            nonlocal followup_shell_started
             case = request["model"]
             messages = json.dumps(request["messages"])
             with lock:
                 requests[case] += 1
                 first = requests[case] == 1
+                followup_shell = case == "stop" and FOLLOWUP in messages and not followup_shell_started
+                if followup_shell:
+                    followup_shell_started = True
                 if "<background-result " in messages:
                     wakes[case] += 1
             delta = {"role": "assistant", "content": FOLLOWUP if FOLLOWUP in messages else ANSWER}
             finish = "stop"
-            if first:
+            if first or followup_shell:
                 require("shell" in fixture.tool_names(request), "fixture lacks native shell")
-                command = (f"echo $$ > {project}/{case}.pid; "
-                           f"while [ ! -e {project}/{case}.release ]; do sleep 0.1; done")
+                job = "stop-followup" if followup_shell else case
+                command = (f"echo $$ > {project}/{job}.pid; "
+                           f"while [ ! -e {project}/{job}.release ]; do sleep 0.1; done")
                 delta = {"role": "assistant", "tool_calls": [{
-                    "index": 0, "id": f"call_{case}", "type": "function",
+                    "index": 0, "id": f"call_{job}", "type": "function",
                     "function": {"name": "shell", "arguments": json.dumps({
                         "command": command, "background": True,
                     })},
@@ -182,9 +188,10 @@ def probe(endpoint, project, owner, requests, wakes, lock):
                                       native_session_id=sid, request_key=f"register-{sid}")["session_ref"]
 
     baseline = counts(requests)
+    receipts = {}
     for case in ("stop", "archive"):
         if owner:
-            receipt = mcp(owner, case, refs[case])
+            receipt = receipts[case] = mcp(owner, case, refs[case])
             require(receipt.get("background_commands", {}).get("state") == "none_running_observed",
                     f"{case} did not verify background cleanup: {receipt}")
             require(receipt.get("hold") == "active" if case == "stop"
@@ -221,6 +228,20 @@ def probe(endpoint, project, owner, requests, wakes, lock):
         call(endpoint, f"/api/session/{sid}/prompt", {"text": FOLLOWUP})
         wait_for(f"{case}: human prompt did not work", lambda: answered(endpoint, sid, FOLLOWUP))
     print("New human prompts worked after stop and after unarchive.", flush=True)
+    sid = sessions["stop"]
+    rows = wait_for("the new human turn did not start a shell", lambda: jobs(endpoint, sid))
+    require(len(rows) == 1 and rows[0]["id"] != job_ids["stop"], "not a new shell")
+    new_job = rows[0]["id"]
+    try:
+        if owner:
+            replay = mcp(owner, "stop", refs["stop"])
+            require(replay.get("background_commands") == receipts["stop"]["background_commands"],
+                    f"same stop key did not return the original background receipt: {replay}")
+            require([row["id"] for row in jobs(endpoint, sid)] == [new_job],
+                    "repeating the old stop cancelled the new human turn's shell")
+            print("Old stop key returned its receipt without cancelling the new shell.", flush=True)
+    finally:
+        write_native(endpoint, f"/api/experimental/job/{new_job}/cancel?quiet=true", "POST", 204)
 
 
 def main():

@@ -253,13 +253,13 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                 && let Some(mut content) = response.as_mut().and_then(|r| r.structured_content.take())
             {
                 let jobs = if hold_only {
-                    BackgroundCommands::Unverified
+                    BackgroundCommands::Unverified.receipt()
                 } else {
                     self.stop_background_commands(
-                        identity, &session, &request_key, expected_delivery_key.as_deref(), control.as_ref(),
-                    ).unwrap_or(BackgroundCommands::Unverified)
+                        identity, &session, &request_key, expected_delivery_key.as_deref(), &now, control.as_ref(),
+                    ).unwrap_or_else(|_| BackgroundCommands::Unverified.receipt())
                 };
-                content["background_commands"] = jobs.receipt();
+                content["background_commands"] = jobs;
                 response = Some(CallToolResult::structured(content));
             }
             response

@@ -15,7 +15,9 @@ after sending quiet cancels. An archive receipt confirms the archive flag,
 not a session-wide execution barrier. The `background_commands` receipt
 separately says `none_running_observed`, `still_running` (with count),
 `unverified`, or `unsupported`. A temporary hold-only stop cannot verify jobs
-either.
+either. Retrying the same stop request key returns the original background
+receipt, or a warning if it was not recorded. It does not cancel jobs started
+by a later human prompt; use a new key to request a new stop.
 
 This cancels jobs OpenCode still owns. A quiet cancel does not recall a result
 already being delivered, and the per-job API cannot atomically close new job
