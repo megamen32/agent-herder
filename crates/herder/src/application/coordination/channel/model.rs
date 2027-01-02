@@ -59,9 +59,20 @@ pub enum Entry {
         /// The harness has not shown the notice yet: a busy one does later.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unconfirmed: bool,
+        /// Session that actually received or refused this attempt (not a later binding).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         /// Letters the notice carried in full.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         given: Vec<u64>,
+    },
+    /// A failed attempt which will retry. Does not settle any letters.
+    WakeAttempt {
+        from: String,
+        session: String,
+        #[serde(rename = "atMs")]
+        at_ms: i64,
+        failed: String,
     },
     /// A free model found that this letter need not wake `from` (`letter_judge`).
     Later {
@@ -235,6 +246,10 @@ pub struct Channel {
     pub told: BTreeMap<String, i64>,
     /// Members whose session did not take the last letter.
     pub refused: BTreeMap<String, Refusal>,
+    /// Latest wake outcome by member and canonical session, including failures being retried.
+    /// The bool means a definite failure, not an unconfirmed delivery.
+    #[serde(skip)]
+    pub(crate) wake_attempts: BTreeMap<String, BTreeMap<String, (i64, bool)>>,
     /// Letters sent to each member in full inside a notice, and whether that
     /// notice surely arrived.
     #[serde(skip)]

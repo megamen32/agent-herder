@@ -44,9 +44,44 @@ pub const EACH: usize = 6;
 
 const ASLEEP: &str = "no session that letters can wake";
 const BUSY: &str = "holds as many items as it takes";
+const WAKE_FAILED: &str = "the last mailbox wake failed";
+const THREADS_BUSY: &str = "its last room answer says all threads are busy";
 const TAKEN: &str = "the owner took its room";
 /// How `newcomers` marks a session it copied from another topic.
 const COPIED: &str = "known-elsewhere";
+
+/// The latest outcome for this binding, across topics. An unconfirmed wake
+/// is not a failure; conflicting observations at the same time also fail open.
+fn last_wake_failed(id: &str, session: &str, since: i64, channels: &[(String, Channel)], now_ms: i64) -> bool {
+    let session = super::channel::session::canonical(session);
+    channels.iter().filter_map(|(_, channel)| channel.wake_attempts.get(id)?.get(&session))
+        .copied().filter(|(at, _)| *at > 0 && *at >= since && *at <= now_ms)
+        .max_by_key(|&(at, failed)| (at, !failed))
+        .is_some_and(|(_, failed)| failed)
+}
+
+/// Recognize an explicit leading status in the latest assistant turn, not
+/// older answers, owner messages, quoted text, or a failed read.
+fn last_answer_full(page: &Value) -> bool {
+    static FULL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^(?:all (?:my )?(?:(?:[0-9]+|one|two|three|four|five|six) )?threads (?:are )?(?:currently )?busy",
+            r"|все (?:(?:[0-9]+|пять|шесть) )?(?:потоки|потоков|треды|тредов|ветки|веток) заняты)",
+            r"(?:\*\*)?(?:$|[.!;,—\n])",
+        )).expect("valid thread status pattern")
+    });
+    let rows = page["page"]["messages"].as_array().or_else(|| page["messages"].as_array());
+    rows.and_then(|rows| rows.iter().rev().find(|row| row["role"] == "assistant"))
+        .and_then(|row| row["text"].as_str())
+        .is_some_and(|text| {
+            let text = text.trim();
+            let occupied = text.lines().last()
+                .and_then(|line| line.trim().strip_prefix("ТРЕДЫ:"))
+                .and_then(|count| count.trim().parse::<usize>().ok());
+            FULL.is_match(text.trim_start_matches("**"))
+                || occupied.is_some_and(|count| count >= EACH)
+        })
+}
 
 /// Pure: each member in the order of the place. `channels` are all topics;
 /// `rooms` the answers of `session_messages` read for the members, where a
@@ -57,7 +92,8 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
         let bound_in = |copied: bool| channels.iter().find_map(|(topic, channel)| {
             let member = channel.members.get(id).filter(|m| (m.via.as_deref() == Some(COPIED)) == copied)?;
             let session = member.session.as_deref().filter(|s| !s.trim().is_empty())?;
-            Some((topic.clone(), session.to_owned()))
+            let since = member.session_at.as_deref().and_then(super::channel::parse_due).unwrap_or_default();
+            Some((topic.clone(), session.to_owned(), since))
         });
         let bound = bound_in(false).or_else(|| bound_in(true));
         let held = channels.iter().map(|(_, channel)| channel.tasks.values().filter(|task| {
@@ -70,14 +106,16 @@ pub fn seen(members: &[String], channels: &[(String, Channel)], rooms: &Map<Stri
                 _ => false,
             }
         }).count()).sum::<usize>();
-        let taken = rooms.get(id).is_some_and(|page| take::taken(page, now_ms.max(0) as u64));
-        let why = match (&bound, held >= EACH, taken) {
-            (None, _, _) => Some(ASLEEP),
-            (_, true, _) => Some(BUSY),
-            (_, _, true) => Some(TAKEN),
+        let page = rooms.get(id);
+        let why = match &bound {
+            None => Some(ASLEEP),
+            Some(_) if held >= EACH => Some(BUSY),
+            Some(_) if page.is_some_and(|page| take::taken(page, now_ms.max(0) as u64)) => Some(TAKEN),
+            Some((_, session, since)) if last_wake_failed(id, session, *since, channels, now_ms) => Some(WAKE_FAILED),
+            Some(_) if page.is_some_and(last_answer_full) => Some(THREADS_BUSY),
             _ => None,
         };
-        let (topic, session) = bound.unzip();
+        let (topic, session) = bound.map(|(topic, session, _)| (topic, session)).unzip();
         Seen { id: id.clone(), topic, session, why, held }
     }).collect()
 }

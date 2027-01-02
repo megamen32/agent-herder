@@ -208,6 +208,21 @@ pub fn next_lookup(owners: usize, answers: &[Result<String, String>]) -> Lookup 
     }
 }
 
+/// Make a definite failure visible to hand-out before the next retry, without
+/// advancing the mailbox watermark or settling any letters.
+pub fn record_retry(store: &ChannelStore, due: &TopicWake, reason: &str, now_ms: i64) -> io::Result<()> {
+    let path = store.topic_path(&due.topic).ok_or_else(|| io::Error::other("invalid topic"))?;
+    store.transact(&path, |_| Outcome {
+        line: Some(render_entry(&Entry::WakeAttempt {
+            from: due.wake.member.clone(),
+            session: due.wake.session.clone(),
+            at_ms: now_ms,
+            failed: reason.into(),
+        })),
+        result: (),
+    })
+}
+
 /// Records the outcome: delivered, given up with the reason, or handed over
 /// without a receipt yet.
 pub fn record(
@@ -230,6 +245,7 @@ pub fn record(
             at_ms: now_ms,
             failed: failed.filter(|why| *why != OUTCOME_UNKNOWN).map(Into::into),
             unconfirmed: failed == Some(OUTCOME_UNKNOWN),
+            session: Some(due.wake.session.clone()),
             given: if refused { Vec::new() } else { given.to_vec() },
         }));
         Outcome { line: Some(lines.join("\n")), result: () }
