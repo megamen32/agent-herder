@@ -74,6 +74,9 @@ pub(super) struct SetArgs {
     due: Option<String>,
     after: Option<Vec<String>>,
     until: Option<String>,
+    #[serde(default)]
+    condition_only: bool,
+    until_external: Option<bool>,
     remind: Option<bool>,
     size: Option<Size>,
     gain: Option<Gain>,
@@ -228,6 +231,8 @@ pub(super) fn item_decision(
         due: args.due.clone(),
         after: args.after.clone(),
         until: args.until.clone(),
+        condition_only: args.condition_only,
+        until_external: args.until_external,
         remind: args.remind,
         cwd: args.cwd.clone().filter(|path| std::path::Path::new(path).is_absolute()),
         size: args.size.clone(),
@@ -573,7 +578,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.condition_only || args.until_external.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
             let session = ctx.session.as_deref().map(canonical).or(own_session);

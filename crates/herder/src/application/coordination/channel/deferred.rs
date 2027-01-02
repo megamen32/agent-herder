@@ -65,6 +65,7 @@ fn changed_ms(task: &Task) -> Option<i64> {
 /// its date when that was set after its last change, else a week after that
 /// change. `None`: it has no condition.
 pub fn look_at(task: &Task) -> Option<i64> {
+    if task.until_external { return None }
     task.until.as_deref().map(str::trim).filter(|until| !until.is_empty())?;
     let changed = changed_ms(task).unwrap_or_default();
     Some(due_ms(task).filter(|due| *due > changed).unwrap_or(changed + LOOK_AGAIN_MS))
@@ -72,7 +73,7 @@ pub fn look_at(task: &Task) -> Option<i64> {
 
 /// Put off, by a date or a condition, and its time has not come.
 pub fn waits_for_time(task: &Task, now_ms: i64) -> bool {
-    look_at(task).map_or_else(|| due_ms(task).is_some_and(|due| due > now_ms), |at| at > now_ms)
+    task.until_external || look_at(task).map_or_else(|| due_ms(task).is_some_and(|due| due > now_ms), |at| at > now_ms)
 }
 
 /// How long nobody changed it; a time that cannot be read takes the item from
@@ -105,6 +106,7 @@ pub(super) fn leaf(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
         GoalState::Active if quiet_for(task, now_ms) >= HOLD_MS => Standing::Free,
         GoalState::Active => Standing::Held,
         // A condition no clock can see: its planner looks again, nobody starts it.
+        GoalState::Open if task.until_external => Standing::Waits,
         GoalState::Open if look_at(task).is_some() => {
             if look_at(task).is_some_and(|at| at > now_ms) { Standing::Later } else { Standing::Decide }
         }

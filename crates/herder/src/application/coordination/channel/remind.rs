@@ -31,6 +31,10 @@ pub(super) fn dated(current: Option<&Task>, line: TaskLine, now_ms: i64) -> (Tas
     let state = line.goal.state.or(current.map(|task| task.goal.state)).unwrap_or(GoalState::Open);
     let words = line.until.as_deref().or(current.and_then(|task| task.until.as_deref()));
     let remind = line.remind.unwrap_or(current.is_some_and(|task| task.remind));
+    if line.condition_only || line.until_external == Some(true)
+        || line.until.is_none() && !remind && current.is_some_and(|task| task.until_external) {
+        return (line, false);
+    }
     let off = remind || words.is_some_and(|words| !words.trim().is_empty());
     let says = line.until.is_some() || line.due.is_some() || line.remind.is_some() || line.goal.state.is_some() || line.goal.note.is_some();
     let asks = line.needs_owner.or(current.map(|task| task.needs_owner)).unwrap_or_default();

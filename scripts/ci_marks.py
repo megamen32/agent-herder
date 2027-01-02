@@ -323,13 +323,26 @@ def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt
                                 if not scope_of(mark, path, n)
                                 and (path != mark.path or n not in (mark.line, mark.end))
                                 and not START.match(line))
+        when = mark.keys.get("when")
+        fired = when is None and count == 0
+        if not problems and isinstance(when, str):
+            kind, _, operand = when.partition(":")
+            if kind == "count0":
+                fired = count == 0
+            elif operand and kind == "gone":
+                fired = operand not in tree and not any(p.startswith(operand.rstrip("/") + "/") for p in tree)
+            elif operand and kind == "unused":
+                pattern = re.compile(r"(?<!\\w)" + re.escape(operand) + r"(?!\\w)")
+                fired = not any(pattern.search(line) for path, text in tree.items() if text is not None
+                                for n, line in enumerate(text.splitlines(), 1)
+                                if not scope_of(mark, path, n) and not START.match(line))
         rows.append({
             "id": mark.ident, "kind": mark.kind,
             **{key: value if isinstance(value := mark.keys.get(key), str) else None
                for key in ("size", "to", "by", "when", "done", "parent", "item")},
             "moved": 0 if problems else int(mark.keys.get("moved", 0)),
             "where": f"{mark.path}:{mark.line}", "text": mark.text, "scope_lines": scope_lines,
-            "uses_left": uses, "count": count, "when_true": count == 0,
+            "uses_left": uses, "count": count, "when_true": fired,
             "state": state_of(mark, today, problems), "problems": problems,
         })
     return {"repo": repo, "commit": commit, "marks": rows, "future_tests": {}}
@@ -372,6 +385,18 @@ def line_edits(base: Tree, head: Tree, paths: set[str]) -> list[Edit]:
             if op != "equal":
                 edits.append(Edit(path, i, k, tuple(before[i:j]), tuple(after[k:l])))
     return edits
+
+
+def frozen_lines_on_main(base: Tree, head: Tree, marks: list[Mark]) -> int:
+    """Count each added line at most once, even in overlapping frozen scopes."""
+    ids = Counter(mark.ident for mark in marks)
+    frozen = [mark for mark in marks if mark.kind in FROZEN and not mark.carrier
+              and not problems_of(mark, ids, head)]
+    paths = {path for path in head if any(scope_of(mark, path) for mark in frozen)}
+    return sum(not START.match(line) and not END.match(line)
+               and any(scope_of(mark, edit.path, n) for mark in frozen)
+               for edit in line_edits(base, head, paths)
+               for n, line in enumerate(edit.added, edit.new + 1))
 
 
 def work_remains(mark: Mark, head: Tree, edits: list[Edit]) -> bool:
@@ -565,7 +590,10 @@ def joined_batch(message: str) -> tuple[str, list[tuple[int, str]]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("scan").add_argument("--json", action="store_true")
+    scan = commands.add_parser("scan")
+    scan.add_argument("--json", action="store_true")
+    scan.add_argument("--head", default="HEAD")
+    scan.add_argument("--since", help="Include up to ten exact first-parent snapshots newer than this push base")
     commands.add_parser("list").add_argument("path", nargs="?")
     pr = commands.add_parser("pr")
     pr.add_argument("base", nargs="?", default="HEAD~1")
@@ -613,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
         return {path: cache[oid] if oid else None for path, oid in entries.items()}
 
     try:
-        head = revision(args.head if args.command == "pr" else "HEAD")
+        head = revision(getattr(args, "head", "HEAD"))
         cache = {}
         if args.command == "pr":
             def show_findings(before: str, after: str, text: str, number: int | None = None) -> bool:
@@ -655,6 +683,27 @@ def main(argv: list[str] | None = None) -> int:
         repo = PurePosixPath(git("rev-parse", "--show-toplevel").decode().strip()).name
         report = scan_report(repo, head, snapshot, marks, dt.datetime.now(dt.timezone.utc).date())
         if args.command == "scan" and args.json:
+            if args.since and re.fullmatch(r"[a-f0-9]{40}", args.since) and args.since != "0" * 40:
+                # A standing integration push can contain several first-parent
+                # commits but only its final commit gets a GitHub Actions run.
+                chain = git("rev-list", "--parents", "--first-parent", "--max-count=11", head).decode().splitlines()
+                history = []
+                snapshots = [(report, head, snapshot, marks, chain[0].split()[1:])]
+                for row in chain[1:]:
+                    commit, *parents = row.split()
+                    if commit == args.since:
+                        break
+                    snapshot = tree(commit, cache)
+                    marks, _ = collect_marks(snapshot)
+                    entry = scan_report(repo, commit, snapshot, marks, dt.datetime.now(dt.timezone.utc).date())
+                    entry["parent"] = parents[0] if parents else None
+                    history.append(entry)
+                    snapshots.append((entry, commit, snapshot, marks, parents))
+                for entry, commit, snapshot, marks, parents in snapshots:
+                    if parents:
+                        addition = frozen_lines_on_main(tree(parents[0], cache), snapshot, marks)
+                        entry["policy"] = [{"id": f"main:{commit}:frozen-lines", "frozenLinesAdded": addition}]
+                report["history"] = history
             print(json.dumps(report))
         else:
             for line in list_lines(report, marks, getattr(args, "path", None)):

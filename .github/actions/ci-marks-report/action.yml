@@ -10,7 +10,8 @@ runs:
         scanner="$GITHUB_ACTION_PATH/../../../scripts/ci_marks.py"
         output="$RUNNER_TEMP/ci-marks/report.json"
         mkdir -p "$(dirname "$output")"
-        python3 "$scanner" scan --json > "$output"
+        before=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("before",""))' "$GITHUB_EVENT_PATH")
+        python3 "$scanner" scan --json --since "$before" > "$output"
         python3 - "$output" "$GITHUB_SHA" "${GITHUB_REPOSITORY#*/}" <<'PY'
         import json, sys
         with open(sys.argv[1]) as f:

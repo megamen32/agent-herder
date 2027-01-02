@@ -93,7 +93,7 @@ fn the_hand_out_workflow_compiles_and_asks_to_run_every_minute() {
 
 #[test]
 fn the_ci_marks_workflow_compiles_with_daily_and_main_push_triggers() {
-    let source = include_str!("../../workflows/ci-marks.ts");
+    let source = super::ci_marks::SOURCE;
     compile_workflow(source).unwrap();
     let triggers = workflow_triggers_from_source(source).unwrap();
     assert_eq!(triggers[0].cron.as_deref(), Some("15 4 * * *"));

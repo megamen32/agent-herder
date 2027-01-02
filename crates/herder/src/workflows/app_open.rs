@@ -76,6 +76,7 @@ impl WorkflowApplication {
         let mut lines = self.workflows.sync_release_workflows();
         #[cfg(unix)]
         lines.extend(memory_tidy::install(self));
+        lines.extend(ci_marks::install(self));
         lines
     }
 

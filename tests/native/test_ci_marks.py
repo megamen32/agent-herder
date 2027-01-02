@@ -126,6 +126,54 @@ class PureTests(unittest.TestCase):
         self.assertIn("new work goes to New", ci.list_lines(report, marks, "app")[0])
         self.assertEqual(ci.list_lines(report, marks, "unrelated"), [])
 
+    def test_frozen_lines_on_main_are_counted_once(self):
+        manifest = """[[mark]]
+kind = "frozen"
+id = "app"
+paths = ["app/**"]
+to = "new"
+size = "M"
+text = "retire app"
+"""
+        base = {"ci-marks.toml": manifest, "app/old.py": FROZEN + "old()\n"}
+        head = {**base, "app/old.py": base["app/old.py"] + "added()\n"}
+        marks, _ = ci.collect_marks(head)
+        self.assertEqual(ci.frozen_lines_on_main(base, head, marks), 1)
+        self.assertEqual(ci.frozen_lines_on_main(head, base, marks), 0)
+
+    def test_scanner_exact_push_history_keeps_the_removing_commit(self):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=ci-marks fixture", "-c", "user.email=ci-marks@invalid",
+                     "-c", "commit.gpgsign=false", *args],
+                    cwd=root, env=env, text=True, stderr=subprocess.PIPE).strip()
+
+            git("init", "-q")
+            git("commit", "--allow-empty", "-m", "push base")
+            base = git("rev-parse", "HEAD")
+            (root / "old.py").write_text(FROZEN + "old()\n")
+            git("add", "old.py")
+            git("commit", "-m", "file mark")
+            added = git("rev-parse", "HEAD")
+            git("rm", "old.py")
+            git("commit", "-m", "remove mark with its code")
+            removed = git("rev-parse", "HEAD")
+            git("commit", "--allow-empty", "-m", "integration receipt")
+            main = git("rev-parse", "HEAD")
+
+            receipt = json.loads(subprocess.check_output(
+                [sys.executable, ci.__file__, "scan", "--json", "--since", base],
+                cwd=root, env=env, text=True))
+            self.assertEqual(receipt["commit"], main)
+            self.assertEqual([row["commit"] for row in receipt["history"]], [removed, added])
+            self.assertEqual(receipt["history"][0]["parent"], added)
+            self.assertEqual(receipt["history"][0]["marks"], [])
+            self.assertEqual(receipt["history"][1]["marks"][0]["size"], "S")
+
     def test_r1_frozen_file_and_block(self):
         base = {"old.py": FROZEN + "x\nx\ny\n"}
         self.assertIn("new.py", self.assertRule("R1", base, {"old.py": base["old.py"] + "added\n"}))

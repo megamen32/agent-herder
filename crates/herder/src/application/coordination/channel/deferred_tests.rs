@@ -161,3 +161,28 @@ fn a_holder_that_says_it_again_keeps_the_item() {
     let again = step(&file, at(HOLD_MS), active());
     assert_eq!(now_standing(&again, at(HOLD_MS)), Standing::Held);
 }
+
+#[test]
+fn external_condition_never_gets_a_date_or_a_calendar_planner() {
+    let now = at(0);
+    let mut add = line("ci-marks", "marked", Some(GoalState::Open));
+    add.goal.text = Some("Wait for the merge".into());
+    add.until = Some("test passes".into());
+    add.until_external = Some(true);
+    let file = step("", now, add);
+    let c = fold(&file);
+    let task = &c.tasks["marked"];
+    assert_eq!(task.due, None);
+    assert_eq!(look_at(task), None);
+    assert_eq!(standing(&c, task, at(400 * HOUR)), Standing::Waits);
+
+    let mut fire = line("ci-marks", "marked", None);
+    fire.until = Some(String::new());
+    fire.condition_only = true;
+    let c = fold(&step(&file, at(401 * HOUR), fire));
+    let task = &c.tasks["marked"];
+    assert_eq!(task.due, None);
+    assert_eq!(task.until, None);
+    assert!(!task.until_external);
+    assert_eq!(standing(&c, task, at(401 * HOUR)), Standing::Free);
+}
