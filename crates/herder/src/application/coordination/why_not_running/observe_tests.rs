@@ -153,3 +153,64 @@ fn overbooked_project_predicts_the_release_that_actually_opens_room() {
         }
     }
 }
+
+#[test]
+fn queue_charges_the_remaining_account_instead_of_the_original_route() {
+    use crate::application::coordination::{channel_store::ChannelStore, quota_targets::Targets};
+    let channel = fold(concat!(
+        r#"{"type":"task","id":"a","from":"author","text":"А","size":"S","gain":"owner"}"#,
+        "\n",
+        r#"{"type":"task","id":"b","from":"author","text":"Б","size":"S"}"#,
+        "\n",
+        r#"{"type":"task","id":"c","from":"author","text":"В","size":"S"}"#,
+        "\n",
+    ));
+    let models = serde_json::from_value(json!({
+        "byMark":false, "projects":{"t":{"parallel":3}},
+        "accountParallel":{"first-account":1,"second-account":1},
+        "sizes":{"S":["first","second"]},
+        "places":{"first":{"instance":"local","model":"first"}, "second":{"instance":"local","model":"second"}}
+    })).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(temporary.path());
+    let now = 3 * MINUTE;
+    let slots = Slots::read(&models, json!({
+        "first":{"accounts":{"first-account":{}}}, "second":{"accounts":{"second-account":{}}}
+    }), &Targets::default(), &store, None, now).unwrap();
+    let view = Snapshot::from_observations(
+        &channel, "t", &models, &slots,
+        Some(&BTreeMap::from([(Size::S, 60 * MINUTE)])), now, |_| Some("/project"),
+    );
+    assert_eq!(json!(view.get("a"))["aboutWhen"]["kind"], "next_minute");
+    assert_eq!(json!(view.get("b"))["aboutWhen"]["kind"], "next_minute");
+    assert_eq!(json!(view.get("c"))["aboutWhen"]["kind"], "unknown");
+}
+
+#[test]
+fn account_reset_also_waits_for_the_project_place_reserved_by_earlier_work() {
+    use crate::application::coordination::{channel_store::ChannelStore, quota_targets::Targets};
+    let channel = fold(concat!(
+        r#"{"type":"task","id":"a","from":"author","text":"А","size":"S","gain":"owner"}"#,
+        "\n",
+        r#"{"type":"task","id":"b","from":"author","text":"Б","size":"M"}"#,
+        "\n",
+    ));
+    let models = serde_json::from_value(json!({
+        "byMark":false, "projects":{"t":{"parallel":1}},
+        "sizes":{"S":["ready"],"M":["held"]},
+        "places":{"ready":{"instance":"local","model":"ready"}, "held":{"instance":"local","model":"held"}}
+    })).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let store = ChannelStore::new(temporary.path());
+    let now = 3 * MINUTE;
+    let slots = Slots::read(&models, json!({
+        "ready":{"accounts":{"first":{}}},
+        "held":{"accounts":{"second":{"session":{"seenAt":now/1000,"used":95,"resetAt":(now+10*MINUTE)/1000}}}}
+    }), &Targets::default(), &store, None, now).unwrap();
+    let view = Snapshot::from_observations(
+        &channel, "t", &models, &slots,
+        Some(&BTreeMap::from([(Size::S, 60 * MINUTE)])), now, |_| Some("/project"),
+    );
+    assert_eq!(json!(view.get("a"))["aboutWhen"]["kind"], "next_minute");
+    assert_eq!(json!(view.get("b"))["aboutWhen"]["ms"], now + 61 * MINUTE);
+}
