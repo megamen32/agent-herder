@@ -53,6 +53,31 @@ class MacRunner(unittest.TestCase):
         self.assertIsNone(watch.candidate({**run, "pull_requests": [{"number": 47}]}, job, pr, 4, NOW))
         self.assertIsNone(watch.candidate(run, job, pr, 4, NOW + timedelta(seconds=91)))
 
+
+    def test_direct_pr_uses_current_draft_and_full_ci_label(self):
+        run = {"event": "pull_request", "id": 42, "run_attempt": 2, "head_sha": "b" * 40,
+               "head_repository": {"id": 4}, "pull_requests": [{"number": 45}]}
+        pr = {"number": 45, "state": "open", "head": {"repo": {"id": 4}, "sha": "b" * 40},
+              "base": {"repo": {"id": 4}}, "merge_commit_sha": "a" * 40}
+        job = {"name": f"Mac request {ARM} 45 {'a' * 40} false false",
+               "status": "in_progress", "started_at": NOW.isoformat()}
+        # The workflow may still be running when the owner reverts a PR to
+        # draft or removes its full-ci label. The broker must re-read admission.
+        for observed, allowed in [
+            ({"draft": False, "labels": []}, True),
+            ({"draft": True, "labels": [{"name": "full-ci"}]}, True),
+            ({"draft": True, "labels": []}, False),
+            ({"draft": True, "labels": [{"name": "unrelated"}]}, False),
+            ({"draft": True, "labels": None}, False),
+            ({"labels": [{"name": "full-ci"}]}, False),
+        ]:
+            with self.subTest(observed=observed):
+                receipt = watch.candidate(run, job, {**pr, **observed}, 4, NOW)
+                self.assertEqual(receipt is not None, allowed)
+        fork = {**pr, "draft": True, "labels": [{"name": "full-ci"}]}
+        fork["head"] = {**fork["head"], "repo": {"id": 9}}
+        self.assertIsNone(watch.candidate(run, job, fork, 4, NOW))
+
     def test_standing_batch_requires_independent_current_provenance(self):
         # Facts stand for separate GitHub reads, not a manifest supplied by the job.
         base, head, joined, tree, tip = (letter * 40 for letter in "abcde")
