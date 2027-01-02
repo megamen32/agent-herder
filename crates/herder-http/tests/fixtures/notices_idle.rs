@@ -1,6 +1,7 @@
 //! The binary's notice loop and inbox share one fake native instance.
 use super::*;
 use axum::http::{StatusCode, Uri};
+use std::io::Write;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -187,7 +188,12 @@ async fn owner_notices_idle_minute_does_not_reread_native_folders() {
     }
     tokio::time::sleep_until(minute + Duration::from_secs(60)).await;
     let after = *reads.lock().unwrap();
-    eprintln!("OpenCode requests in an idle minute: before {before:?}, after {after:?}");
+    // Publish the measurement in the normal GitHub test log, even on success.
+    writeln!(
+        std::io::stderr().lock(),
+        "OpenCode requests in an idle minute: before {before:?}, after {after:?}"
+    )
+    .unwrap();
     assert!((2..=4).contains(&after.pages), "{after:?}");
     assert_eq!(after.activity, after.pages, "{after:?}");
     assert_eq!(after.forms, 0, "{after:?}");
