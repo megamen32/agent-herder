@@ -70,7 +70,14 @@ pub(in crate::application::coordination) fn recorded(models: &WorkerModels, mode
     }
     let provider = model.split('/').next().unwrap_or(model);
     let named = places.iter().any(|place| place.split_once('/').map_or(place.as_str(), |(_, start)| start).split('/').next() == Some(provider));
-    (!named).then(|| (None, Some(provider.to_owned()))).unwrap_or((None, None))
+    let named = named
+        || models.accounts.values().any(|providers| providers.contains_key(provider))
+        || models.account_providers.values().any(|providers| providers.values().any(|key| key == provider));
+    if accounts.is_empty() && !named {
+        (None, Some(provider.to_owned()))
+    } else {
+        (None, None)
+    }
 }
 
 /// The names of one service limit only that service: `gpt/pro100` says
@@ -96,15 +103,55 @@ pub(in crate::application::coordination) fn holds(topic: &str, project: &Project
 /// The first project of these paths (the folder of a session, its repository
 /// and the name of that repository) that does not take the account.
 pub fn refusal(models: &WorkerModels, paths: &[PathBuf], instance: &str, model: Option<&str>) -> Option<Refusal> {
-    let account = account(models, instance, model)?;
+    refusal_for_account(models, paths, &account(models, instance, model)?)
+}
+
+fn refusal_for_account(models: &WorkerModels, paths: &[PathBuf], account: &str) -> Option<Refusal> {
     models.projects.iter()
-        .filter(|(_, project)| !permits(project, &account))
+        .filter(|(_, project)| !permits(project, account))
         .find(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
         .map(|(topic, project)| Refusal {
             project: topic.clone(),
-            allowed: project.only_accounts.iter().filter(|name| service(name) == service(&account)).cloned().collect(),
-            account: account.clone(),
+            allowed: project.only_accounts.iter().filter(|name| service(name) == service(account)).cloned().collect(),
+            account: account.to_owned(),
         })
+}
+
+/// A bound session's recorded model can prove it is on a standalone provider.
+/// An account mapping on another instance, or a caller's requested model,
+/// does not prove which provider this instance will actually use.
+pub fn delivery_refusal(
+    models: &WorkerModels,
+    paths: &[PathBuf],
+    instance: &str,
+    requested: Option<&str>,
+    observed: Option<&str>,
+) -> Option<String> {
+    let model = requested.or(observed);
+    if let Some(account) = account(models, instance, model) {
+        return refusal_for_account(models, paths, &account).map(|refusal| refusal.text());
+    }
+    let projects = owners(models, paths);
+    let project = projects.first()?;
+    let qualified = model
+        .and_then(|id| id.split_once('/'))
+        .filter(|(provider, id)| !provider.is_empty() && !id.is_empty());
+    if let (None, Some(record), Some(_)) = (requested, observed, qualified)
+        && let (_, Some(provider)) = recorded(models, record)
+        && !projects.iter().any(|name| {
+            let rule = &models.projects[name];
+            rule.only_accounts.iter().chain(&rule.except_accounts)
+                .any(|account| service(account) == provider)
+        })
+    {
+        return None;
+    }
+    let (provider, id) = qualified.unwrap_or(("unknown", model.unwrap_or("unknown")));
+    // Slashes in model IDs would look like local paths to the refusal redactor.
+    let id = id.replace('/', " ");
+    Some(format!(
+        "account_not_allowed: project {project}; account could not be determined (provider: {provider}, model: {id}). Map it in accountPlaces or select an allowed model."
+    ))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -313,6 +360,35 @@ mod tests {
         two.account_places.get_mut("gpt/pro100").unwrap().push("x/pool/main".into());
         assert_eq!(recorded(&two, "pool/main/gpt-6"), (None, None), "two accounts on one start, and the places name that start");
         assert_eq!(recorded(&two, "zai/glm").1.as_deref(), Some("zai"));
+    }
+
+    #[test]
+    fn delivery_uses_only_bound_accounts_or_standalone_recorded_providers() {
+        let set: WorkerModels = serde_json::from_value(serde_json::json!({
+            "accountPlaces": {"shared/blocked": ["local/pool/main", "other/remote"]},
+            "accountProviders": {"configured": {"logical": "dedicated"}},
+            "projects": {
+                "example": {"folder": "/example", "exceptAccounts": ["shared/blocked"]},
+                "other": {"folder": "/example/nested", "onlyAccounts": ["standalone/first"]}
+            }
+        })).unwrap();
+        for (path, requested, observed, expected) in [
+            ("/example", None, Some("standalone/flash"), None),
+            ("/example", None, Some("pool/main/flash"), Some("does not take shared blocked")),
+            ("/example", None, Some("remote/flash"), Some("provider: remote, model: flash")),
+            ("/example", None, Some("dedicated/flash"), Some("provider: dedicated, model: flash")),
+            ("/example", None, Some("flash"), Some("provider: unknown, model: flash")),
+            ("/example", None, None, Some("provider: unknown, model: unknown")),
+            ("/example", Some("standalone/flash"), None, Some("provider: standalone, model: flash")),
+            ("/example/nested", None, Some("standalone/flash"), Some("provider: standalone, model: flash")),
+            ("/elsewhere", None, None, None),
+        ] {
+            let actual = delivery_refusal(&set, &[path.into()], "local", requested, observed);
+            match expected {
+                Some(why) => assert!(actual.as_deref().is_some_and(|text| text.contains(why)), "{actual:?}"),
+                None => assert_eq!(actual, None),
+            }
+        }
     }
 
     #[test]

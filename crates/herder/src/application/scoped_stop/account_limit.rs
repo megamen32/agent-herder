@@ -41,8 +41,7 @@ impl ScopedAuthority {
     ) -> Option<String> {
         let instance = instance.instance_id.as_str();
         let (models, paths, observed) = self.account_context(instance, place)?;
-        allowed::start_refusal(&models, &paths, instance, model.or(observed.as_deref()))
-            .map(|refusal| refusal.text())
+        allowed::delivery_refusal(&models, &paths, instance, model, observed.as_deref())
     }
 
     /// The selected model is an execution detail, not a change to the caller's

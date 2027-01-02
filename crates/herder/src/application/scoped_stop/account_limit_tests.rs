@@ -25,6 +25,7 @@ fn address() -> SessionAddress {
 struct Native<'a> {
     instance: InstanceRef,
     folder: Option<String>,
+    model: Option<String>,
     calls: Cell<usize>,
     catalog: Option<&'a dyn Fn() -> Vec<String>>,
 }
@@ -45,7 +46,7 @@ impl BoundedFreshRootCreate for Native<'_> {
 }
 impl BoundedNativeHandoff for Native<'_> {
     fn session_place(&self, _: &SessionAddress) -> SessionPlace {
-        SessionPlace { folder: self.folder.clone(), model: None }
+        SessionPlace { folder: self.folder.clone(), model: self.model.clone() }
     }
     fn submit_bounded(&self, plan: DispatchPlan, _: &str, _: &RequestKey) -> Result<Admission, SubmitError> {
         self.calls.set(self.calls.get() + 1);
@@ -93,6 +94,7 @@ fn a_project_refuses_a_foreign_account_at_create_and_at_every_turn() {
     let native = |folder: Option<&str>| Native {
         instance: address().instance,
         folder: folder.map(str::to_owned),
+        model: None,
         calls: Cell::new(0),
         catalog: None,
     };
@@ -167,6 +169,7 @@ fn an_account_mapping_removed_during_catalog_lookup_cannot_admit_a_start() {
     let control = Native {
         instance: address().instance,
         folder: None,
+        model: None,
         calls: Cell::new(0),
         catalog: Some(&list_catalog),
     };
@@ -212,4 +215,59 @@ fn an_account_mapping_removed_during_catalog_lookup_cannot_admit_a_start() {
     );
     assert_eq!(lookups.get(), 1, "evaluate the result of one catalog lookup");
     assert_eq!(control.calls.get(), 0, "no native create may use the stale mapping");
+}
+
+#[test]
+fn recorded_model_controls_wake_admission() {
+    let (_root, path, gate) = v4_fixture();
+    drop(gate);
+    owner_store(&path);
+    let dir = tempfile::tempdir().unwrap();
+    // Live shape: same instance carries a shared provider with account-specific
+    // prefixes and another provider whose qualified model needs no such prefix.
+    std::fs::write(dir.path().join("worker-models.json"), serde_json::json!({
+        "accountPlaces": {"shared/default": ["any-harness/pool"], "shared/blocked": ["any-harness/pool/main"]},
+        "projects": {"fixture": {"folder": "/w/restricted", "exceptAccounts": ["shared/blocked"]}},
+    }).to_string()).unwrap();
+    let authority = ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into())
+        .unwrap()
+        .with_account_limits(Some(ChannelStore::new(dir.path())));
+    let alice = PrincipalId("alice".into());
+    let identity = ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal { id: alice.clone() }), None);
+    let grants = [Grant {
+        principal: alice,
+        resource: PrivateResource::Session(SessionRef("session".into())),
+        action: Action::Write,
+    }];
+    let target = address();
+    let wake = |key: &str, model: &str| {
+        let control = Native {
+            instance: target.instance.clone(),
+            folder: Some("/w/restricted".into()),
+            model: Some(model.into()),
+            calls: Cell::new(0),
+            catalog: None,
+        };
+        let plan = DispatchPlan { target: target.clone(), mode: SendMode::Queue, expected_turn: None };
+        let binding = ReceiptBinding { intent_id: key, principal: "alice", target_ref: "session", request_key: key, address: &target };
+        authority.prepare(&identity, &grants, &binding, "scope", &plan, "check your mail", &format!("turn-{key}"), "now", "later").unwrap().unwrap();
+        assert!(authority.claim(&identity, &grants, &binding, "scope", &plan, "check your mail", "now").unwrap());
+        let outcome = authority.handoff(&identity, &grants, &binding, "scope", plan, "check your mail", "now", &control).unwrap();
+        (outcome, control.calls.get())
+    };
+
+    let (allowed, calls) = wake("wake-allowed", "standalone/flash");
+    assert!(matches!(allowed, DurableDispatch::Admitted(_)), "{allowed:?}");
+    assert_eq!(calls, 1);
+
+    let (denied, calls) = wake("wake-banned", "pool/main/flash");
+    assert!(matches!(&denied, DurableDispatch::DefinitelyNotSent(Some(reason))
+        if reason.contains("does not take shared blocked")), "{denied:?}");
+    assert_eq!(calls, 0);
+
+    let (unknown, calls) = wake("wake-unknown", "flash");
+    assert!(matches!(&unknown, DurableDispatch::DefinitelyNotSent(Some(reason))
+        if reason.contains("provider: unknown") && reason.contains("model: flash")
+            && reason.contains("accountPlaces")), "{unknown:?}");
+    assert_eq!(calls, 0);
 }
