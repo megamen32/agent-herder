@@ -24,6 +24,7 @@ fn round(v: f64) -> f64 {
 /// opaque backend id. A failed read keeps its named reason.
 pub fn account_row(cred: &Credential, reading: &Value) -> Value {
     json!({
+        "reset_identity": cred.account.as_ref().map(|account| crate::application::router_quota::backend_id("codex", account)),
         "backend_id": cred.backend_id, "primary": cred.primary,
         "state": reading["state"], "error_class": reading["error_class"],
         "used_percent": reading["used_percent"], "reset_at": reading["reset_at"],
@@ -210,6 +211,7 @@ pub async fn read(provider: &'static str, home: Option<&std::path::Path>) -> Val
     if extras.is_empty() {
         if let Some(row) = rows.first() {
             primary["backend_id"] = row["backend_id"].clone();
+            primary["reset_identity"] = row["reset_identity"].clone();
         }
         return primary;
     }

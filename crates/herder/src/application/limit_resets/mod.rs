@@ -5,6 +5,7 @@
 pub mod journal;
 pub mod held;
 mod letters;
+pub mod manual;
 pub mod plan;
 mod reconcile;
 pub mod settings;
@@ -12,7 +13,7 @@ mod tick;
 pub mod usage;
 
 pub use journal::reading;
-pub use tick::{run, spawn};
+pub use tick::{run, run_pass, spawn};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

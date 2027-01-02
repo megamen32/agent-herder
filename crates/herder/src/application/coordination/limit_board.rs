@@ -67,10 +67,14 @@ fn windows_read_at(row: &Value) -> Option<i64> {
 
 /// Notes when every reading was made, so that a later look can tell its age.
 /// A reading that names its own time (limit files do) keeps it.
-pub fn stamped(mut plans: Value, now: i64) -> Value {
+pub fn stamped(plans: Value, now: i64) -> Value {
+    stamped_ms(plans, now * 1000)
+}
+
+pub(super) fn stamped_ms(mut plans: Value, now: i64) -> Value {
     let stamp = |row: &mut Value| {
         if measured(row) && row["observed_ms"].is_null() {
-            row["observed_ms"] = json!(windows_read_at(row).unwrap_or(now * 1000));
+            row["observed_ms"] = json!(windows_read_at(row).unwrap_or(now));
         }
     };
     for plan in plans.as_array_mut().into_iter().flatten() {
@@ -182,7 +186,7 @@ fn unspent(why: &str) -> &'static str {
     }
 }
 
-fn plan_rows(plan: &Value) -> &[Value] {
+pub(super) fn plan_rows(plan: &Value) -> &[Value] {
     plan["accounts"]
         .as_array()
         .filter(|rows| !rows.is_empty() && (!measured(plan) || rows.iter().any(measured)))
@@ -399,7 +403,7 @@ pub(super) fn unavailable_reason(row: &Value) -> Option<&str> {
 
 /// Why the bars of an account are missing, for its owner.
 fn reason(row: &Value) -> &'static str {
-    match row["error_class"].as_str().unwrap_or_default() {
+    match row["refused"].as_str().or_else(|| row["error_class"].as_str()).unwrap_or_default() {
         "auth" => "Ключ больше не подходит",
         "insufficient_balance" => "Деньги на счёте кончились",
         "no_active_plan" => "На этом ключе нет подписки",
@@ -452,8 +456,19 @@ fn entries_with_rates(
             }
             let known_account = known_name(provider, row, names);
             let whose = identify(own, provider, row, known_account);
-            let mut entry = json!({"id":format!("{provider}-{}", out.len() + 1),"title":title,"accountId":whose.id,
+            let mut entry = json!({"limitReadAt":row["observed_ms"],"id":format!("{provider}-{}", out.len() + 1),"title":title,"accountId":whose.id,
                 "account":whose.name(),"plan":name,"known":!bars.is_empty(),"windows":bars});
+            if let Some(resets) = weekly.and_then(|weekly| weekly.resets) {
+                if unavailable_reason(row).is_some() {
+                    entry["limitReadProblem"] = json!(reason(row));
+                }
+                entry["resets"] = super::limit_reset_board::card(resets, provider, row, now);
+                if entry["resets"]["grants"].as_array().is_some_and(|grants| !grants.is_empty()) {
+                    for bar in entry["windows"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+                        bar.remove("note");
+                    }
+                }
+            }
             if bars.is_empty() {
                 entry["reason"] = json!(reason(row));
             } else if let Some(WeeklyBoard { estimates: WeeklyEstimates { rates, read, medium_costs }, .. }) = weekly {
@@ -566,19 +581,23 @@ pub struct WeeklyBoard<'a> {
     pub estimates: WeeklyEstimates<'a>,
     /// Saved targets and the current raw quota weeks used to evaluate them.
     pub targets: Option<(&'a Targets, &'a Value)>,
+    pub resets: Option<super::limit_reset_board::ResetBoard<'a>>,
 }
 
 /// Same public board, with optional estimates joined only to actual weekly
 /// read evidence. Duplicate resolved account IDs cannot choose a rate.
 pub fn board_with_rates(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>,
     names: &[(String, i64)], own: &Names, now: i64, estimates: WeeklyEstimates<'_>) -> Value {
-    board_with_targets(plans, limits, account_plans, names, own, now, WeeklyBoard { estimates, targets: None })
+    board_with_targets(plans, limits, account_plans, names, own, now, WeeklyBoard { estimates, targets: None, resets: None })
 }
 
 pub fn board_with_targets(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>,
     names: &[(String, i64)], own: &Names, now: i64, weekly: WeeklyBoard<'_>) -> Value {
     let mut subs: Vec<Value> = entries_with_rates(plans, limits, account_plans, names, own, now,
         Some(weekly)).into_iter().map(|(entry, _)| entry).collect();
+    if let Some(resets) = weekly.resets {
+        super::limit_reset_board::append_unlinked(&mut subs, resets, now);
+    }
     let mut counts = BTreeMap::new();
     for account in subs.iter().filter_map(|sub| sub["accountId"].as_str()) {
         *counts.entry(account.to_owned()).or_insert(0usize) += 1;

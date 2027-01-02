@@ -13,7 +13,7 @@ pub const HOUR: i64 = 60 * MINUTE;
 const STAGGER: i64 = 24 * HOUR;
 const READ_EVERY: i64 = 6 * HOUR;
 /// A little under the five minutes between two passes, so that each pass may retry.
-const RETRY: i64 = 4 * MINUTE;
+pub(super) const RETRY: i64 = 4 * MINUTE;
 
 /// One use of one reset, and when it is spent.
 #[derive(Debug, Clone, PartialEq)]

@@ -22,9 +22,16 @@ pub fn due(journal: &Journal, id: &str, settings: &Settings, now: i64) -> Option
         key.starts_with(&prefix) && claim.state != State::Refused && now - claim.last_at_ms < plan::HOUR
     });
     let early = settings.spends_exhausted(&account.provider);
+    let manual_pause = journal.claims.iter().any(|(key, claim)| {
+        key.starts_with(&prefix) && claim.manual && (now - claim.last_at_ms < plan::HOUR
+            || claim.state == State::Unknown && now < claim.expires_ms)
+    });
     plan::units(id, &account.resets, settings.lead_ms).into_iter().find(|unit| {
         let claim = journal.claims.get(&unit.key);
         let unanswered = claim.is_some_and(|claim| claim.state == State::Unknown);
+        if manual_pause && !claim.is_some_and(|claim| claim.manual && !claim.state.settled()) {
+            return false;
+        }
         let wanted = early
             && (unanswered || !just_spent)
             && usage::exhausted(&unit.reset.window, unit.expires_ms, &account.look, now);
@@ -71,7 +78,7 @@ pub fn learn(
         Ok(read) => read,
         Err(failure) => return failed(account, &failure, now),
     };
-    let listed: HashSet<String> = plan::units(id, &resets, lead_ms).into_iter().map(|unit| unit.key).collect();
+    let listed: HashSet<String> = super::manual::units(id, &resets, lead_ms).into_iter().map(|unit| unit.key).collect();
     *account = Account {
         provider: std::mem::take(&mut account.provider),
         label: std::mem::take(&mut account.label),

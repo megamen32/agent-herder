@@ -83,6 +83,18 @@ fn measured(row: &Value) -> bool {
     row["windows"].as_array().is_some_and(|w| !w.is_empty())
 }
 
+/// A button requires a matching identity, not merely two lists of the same size.
+pub(crate) fn exact<'a>(journal: &'a Journal, provider: &str, row: &Value) -> Option<(&'a str, &'a Account)> {
+    let backend = row["backend_id"].as_str().unwrap_or(provider);
+    let linked = row["reset_identity"].as_str();
+    let mut matching = journal.accounts.iter().filter(|(id, account)| {
+        model_plan(&format!("{}/x", account.provider)) == provider
+            && (linked == Some(id.as_str()) || backend == id.as_str() || same_key(id, backend))
+    });
+    let (id, account) = matching.next()?;
+    matching.next().is_none().then_some((id.as_str(), account))
+}
+
 /// Notes on the windows of the plan readings what a held reset changes:
 /// `spend_at` (unix seconds) when herder spends one before the window refills
 /// by itself, `spend_why` while one is held that will not be spent; notes
@@ -103,11 +115,7 @@ pub fn attach(plans: &mut Value, journal: Option<&Journal>, settings: &Settings,
         // `read`: how many of the rows were measured. The one account that was
         // read, when it is the only one, holds the resets of the one that holds any.
         let note = |row: &mut Value, read: usize| {
-            let id = row["backend_id"].as_str().unwrap_or(provider.as_str());
-            let known = accounts
-                .iter()
-                .copied()
-                .find(|known| *known == id || same_key(known, id))
+            let known = exact(journal, &provider, row).map(|(id, _)| id)
                 .or_else(|| (read == 1 && measured(row) && holding.len() == 1).then(|| holding[0]));
             // What an earlier look noted may no longer hold.
             for w in row["windows"].as_array_mut().into_iter().flatten() {

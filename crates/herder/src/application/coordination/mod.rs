@@ -28,6 +28,7 @@ pub mod handover;
 pub mod letter_judge;
 pub mod lessons;
 pub mod limit_board;
+pub mod limit_reset_board;
 pub mod limit_relay;
 pub mod mailbox;
 #[cfg(unix)]

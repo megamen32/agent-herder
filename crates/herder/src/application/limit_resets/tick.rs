@@ -2,7 +2,7 @@
 //! before a provider is asked to spend, so a crash in between is seen later as
 //! an attempt without an answer and repeated under the same request id.
 use super::{
-    Failure,
+    Failure, Outcome,
     journal::{self, Journal},
     letters, plan, reconcile,
     settings::{self, Settings},
@@ -42,7 +42,7 @@ pub async fn run(store: &ChannelStore) -> io::Result<()> {
     pass(&provider, &logins, &settings, &path, now, |text, important| tell(store, &settings, text, important)).await
 }
 
-fn lock(path: &Path) -> io::Result<Option<std::fs::File>> {
+pub(super) fn lock(path: &Path) -> io::Result<Option<std::fs::File>> {
     std::fs::create_dir_all(path.parent().ok_or_else(|| io::Error::other("journal has no directory"))?)?;
     let file = std::fs::File::create(path.with_extension("lock"))?;
     match file.try_lock() {
@@ -50,6 +50,16 @@ fn lock(path: &Path) -> io::Result<Option<std::fs::File>> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
+}
+
+/// Run a timer pass with an explicit provider edge and clock.
+pub async fn run_pass(
+    provider: &Provider, logins: &[Login], settings: &Settings, path: &Path, now: i64,
+) -> io::Result<()> {
+    if settings.enabled && let Some(_lock) = lock(path)? {
+        pass(provider, logins, settings, path, now, |_, _| false).await?;
+    }
+    Ok(())
 }
 
 /// One pass at the moment `now`. `tell` returns whether the letter was kept.
@@ -113,12 +123,22 @@ async fn one(
     let (Some(unit), Ok(access)) = (reconcile::due(journal, id, settings, now), access) else {
         return Ok(());
     };
-    let request = reconcile::start(journal, &unit, now);
-    journal::save(path, journal)?;
-    let outcome = provider.spend(&access, &unit.reset, &request).await;
+    let outcome = claim(provider, &access, path, journal, (id, &unit), now, false).await?;
     crate::qlog!("limit resets: {} {}: {outcome:?}", login.label, unit.reset.window);
-    reconcile::finish(journal, id, &unit, outcome);
-    journal::save(path, journal)
+    Ok(())
+}
+
+pub(super) async fn claim(
+    provider: &Provider, access: &Access, path: &Path, journal: &mut Journal,
+    (id, unit): (&str, &plan::Unit), now: i64, manual: bool,
+) -> io::Result<Outcome> {
+    let request = reconcile::start(journal, unit, now);
+    journal.claims.get_mut(&unit.key).expect("start wrote the claim").manual |= manual;
+    journal::save(path, journal)?;
+    let outcome = provider.spend(access, &unit.reset, &request).await;
+    reconcile::finish(journal, id, unit, outcome.clone());
+    journal::save(path, journal)?;
+    Ok(outcome)
 }
 
 async fn read(

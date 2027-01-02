@@ -73,3 +73,10 @@
 .claude-signin .row-top { flex-wrap: wrap; }
 .claude-signin .row-top > .state { white-space: normal; }
 .claude-signin-code > .btn { justify-self: start; }
+
+.quota-resets { display: grid; gap: var(--space-2); min-width: 0; }
+.quota-resets .row-top { align-items: center; flex-wrap: wrap; }
+.quota-reset-list { margin: 0; padding: 0; list-style: none; }
+.quota-reset-list > li { padding-block: var(--space-2); }
+.quota-reset-confirm { margin-block-start: var(--space-2); }
+.quota-reset-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-2); }

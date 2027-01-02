@@ -491,13 +491,22 @@ const CACHE: &str = "worker-limits.json";
 const TTL: u64 = 180;
 
 pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
+    snapshot_inner(root, models, false).await.0
+}
+
+/// Unlike the page poll, a confirmed reset asks for a new provider read.
+pub async fn snapshot_after_reset(root: &Path, models: &WorkerModels) -> (Value, bool) {
+    snapshot_inner(root, models, true).await
+}
+
+async fn snapshot_inner(root: &Path, models: &WorkerModels, force: bool) -> (Value, bool) {
     let file = root.join(CACHE);
     // A file from before the plans were kept serves the ranking, not the page.
     let cached = |file: &Path| Some(inputs::load(file)).filter(|v| v.get("quotaWeeks").is_some());
-    if inputs::fresh(&file, TTL)
+    if !force && inputs::fresh(&file, TTL)
         && let Some(snapshot) = cached(&file)
     {
-        return snapshot;
+        return (snapshot, false);
     }
     static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = REFRESH.lock().await;
@@ -505,8 +514,8 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     // The HTTP server and the workflow runner may be separate processes.
     let lock = std::fs::File::create(root.join("worker-limits.lock")).ok();
     let old = inputs::load(&file);
-    if (inputs::fresh(&file, TTL) && old.get("quotaWeeks").is_some()) || lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
-        return old;
+    if (!force && inputs::fresh(&file, TTL) && old.get("quotaWeeks").is_some()) || lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
+        return (old, false);
     }
     let (plans, prices, reported) = tokio::join!(
         read_plans(Duration::from_secs(10)),
@@ -517,13 +526,12 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     let models = models.clone();
     let result = tokio::task::spawn_blocking(move || {
         let routes = inputs::Routes::read();
-        let now_seconds = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs() as i64);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_seconds = now_ms / 1000;
         let rates = limit_rates::build(root.parent().unwrap_or(&root), &plans, &prices, now_seconds * 1000);
         let read_now = plans.clone();
         // One look that fails must not make an account unknown: the choice would then go to another one.
-        let mut plans = super::limit_board::with_last_known(super::limit_board::stamped(plans, now_seconds), &old["plans"], now_seconds);
+        let mut plans = super::limit_board::with_last_known(super::limit_board::stamped_ms(plans, now_ms), &old["plans"], now_seconds);
         // A reset herder will spend ends a period early; the journal and the settings are read here, at the edge.
         let (journal, resets) = held::read();
         held::attach(&mut plans, journal.as_ref(), &resets, now_seconds);
@@ -583,7 +591,8 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
     if result.is_object() {
         inputs::save(&file, &result);
     }
-    result
+    let read = result.is_object();
+    (result, read)
 }
 
 pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) -> (WorkerModels, Value, super::quota_targets::Targets) {

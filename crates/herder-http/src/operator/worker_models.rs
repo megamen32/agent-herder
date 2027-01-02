@@ -9,12 +9,12 @@ use herder::application::{
     account_names,
     coordination::{
         channel_store::ChannelStore,
-        limit_board,
+        limit_board, limit_reset_board::ResetBoard,
         quota_targets::{Change, Targets},
         worker_limits,
         worker_models::{coding_rating, file, strength, WorkerModels},
     },
-    limit_history,
+    limit_history, limit_resets::held,
 };
 use herder::mcp::catalog::{self, DispatchError, Dispatched};
 use herder_http::primary::Primary;
@@ -30,7 +30,7 @@ type Store = Option<ChannelStore>;
 type Answer = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 #[derive(Clone)]
-struct ItemCosts {
+pub(super) struct ItemCosts {
     server: Primary,
     cached: Arc<Mutex<Option<(Instant, Value)>>>,
 }
@@ -85,7 +85,7 @@ impl ItemCosts {
     }
 }
 
-pub(super) fn routes(store: Store, server: Primary) -> Router {
+pub(super) fn routes(store: Store, server: Primary, sso: Option<Arc<crate::oauth::OAuthService>>) -> Router {
     if let Some(store) = &store {
         let initial_problem = herder::adapters::worker_accounts::initialize(store)
             .err()
@@ -110,6 +110,7 @@ pub(super) fn routes(store: Store, server: Primary) -> Router {
         });
     }
     let costs = ItemCosts { server, cached: Arc::new(Mutex::new(None)) };
+    let resets = super::limit_reset::routes(store.clone(), costs.clone(), sso);
     Router::new()
         .route("/api/settings/worker-models", get(read).put(write))
         .route("/api/settings/worker-models/limits", get(limits))
@@ -119,6 +120,7 @@ pub(super) fn routes(store: Store, server: Primary) -> Router {
         .route("/api/settings/worker-models/lessons", get(lessons))
         .route("/api/settings/worker-models/quota-target", put(write_target))
         .with_state(store)
+        .merge(resets)
 }
 
 fn unix_now() -> i64 {
@@ -181,6 +183,10 @@ async fn subscriptions(store: Store, costs: ItemCosts) -> Answer {
     let store = store.ok_or_else(unavailable)?;
     let (models, _) = file::read(&store);
     let snapshot = worker_limits::snapshot(store.root(), &models).await;
+    Ok(Json(subscription_board(store, costs, models, snapshot).await))
+}
+
+pub(super) async fn subscription_board(store: ChannelStore, costs: ItemCosts, models: WorkerModels, mut snapshot: Value) -> Value {
     let medium_costs = if snapshot["modelRates"].as_array().is_some_and(|rates| !rates.is_empty()) {
         costs.read().await
     } else {
@@ -188,12 +194,14 @@ async fn subscriptions(store: Store, costs: ItemCosts) -> Answer {
     };
     let state = store.root().parent().unwrap_or(store.root()).to_owned();
     let root = store.root().to_owned();
-    let (names, own, targets) = tokio::task::spawn_blocking(move || {
+    let (names, own, targets, (journal, settings)) = tokio::task::spawn_blocking(move || {
         let targets = Targets::read(&root).map_err(|error| eprintln!("weekly targets unavailable: {error}")).ok();
-        (limit_history::account_names(&state), account_names::load(&state), targets)
+        (limit_history::account_names(&state), account_names::load(&state), targets, held::read())
     })
         .await
         .unwrap_or_default();
+    let now = unix_now();
+    held::attach(&mut snapshot["plans"], journal.as_ref(), &settings, now);
     let weekly = limit_board::WeeklyBoard {
         estimates: limit_board::WeeklyEstimates {
             rates: &snapshot["modelRates"],
@@ -201,12 +209,13 @@ async fn subscriptions(store: Store, costs: ItemCosts) -> Answer {
             medium_costs: &medium_costs,
         },
         targets: targets.as_ref().map(|settings| (settings, &snapshot["quotaWeeks"])),
+        resets: Some(ResetBoard { journal: journal.as_ref(), settings: &settings }),
     };
     let mut board = limit_board::board_with_targets(&snapshot["plans"], &snapshot["limits"],
-        &models.account_plans, &names, &own, unix_now(), weekly);
+        &models.account_plans, &names, &own, now, weekly);
     board["checkedAt"] = snapshot["checkedAt"].clone();
     board["modelRates"] = limit_board::named_rates(snapshot["modelRates"].clone(), &board["subscriptions"]);
-    Ok(Json(board))
+    board
 }
 
 async fn write_target(State(store): State<Store>, Json(change): Json<Change>) -> Answer {
