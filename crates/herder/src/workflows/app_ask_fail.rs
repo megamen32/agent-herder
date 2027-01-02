@@ -174,7 +174,7 @@ impl WorkflowApplication {
                 dispatch["last_error"] = json!(error);
                 dispatch["failure_kind"] = json!(if workflows_core::provider_error::sign_in_paused(error) {
                     "sign_in_paused"
-                } else { class });
+                } else { class_label });
                 // When the place failed: a refused sign-in passes the place over for a while.
                 dispatch["failed_at"] = json!(now);
                 dispatch["next_at"] = json!(next_at);
