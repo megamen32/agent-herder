@@ -8,6 +8,8 @@
 Codex или Claude Code для отдельных частей не нужно.
 
 - **Скрытые ключи** подменяют ключи в выводе на метки и раскрывают их там, где они нужны.
+- **CI-метки** перед `Edit`, `Write` или применением патча подсказывают замену для путей с
+  метками `frozen` и `remove`. Подсказка не запрещает правку; для пути без метки ответа нет.
 - **Вопрос в конце хода** один раз уточняет судьбу открытого пункта.
 - **Правило аккаунта** сверяет проект с общим списком `worker-models.json`, как при раздаче.
 - **Контроль длинного цикла** повторяет подсказку ТРАЗ на каждом 25-м вызове без сообщения
@@ -41,6 +43,9 @@ The same OpenCode 2 plugin delegates check-watcher admission for Herder hand-out
 chats to the running Herder binary. The binary and the installed copy of this plugin
 must both contain the change; the Herder binary rollout alone does not update the
 OpenCode plugin. See the [CI watch acceptance note](hand-out-background-wake-baseline.md).
+The same prerequisite applies to CI-mark advice. OpenCode admits the notice before
+the edit and shows it to the model on the next step of the current turn. It does
+not start a new model turn to deliver it.
 
 Checked 28.12.2026 on Codex 0.170 and 0.180, Claude Code 2.1.358 and OpenCode 2.6.7 with a made-up model behind them.
 What the harnesses do not allow:

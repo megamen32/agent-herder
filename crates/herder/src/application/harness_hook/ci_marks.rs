@@ -36,6 +36,7 @@ fn edit_paths(input: &Value) -> Vec<&str> {
         if let Some(patch) = args["command"]
             .as_str()
             .or_else(|| args["patch"].as_str())
+            .or_else(|| args["patchText"].as_str())
             .or_else(|| args.as_str())
         {
             for line in patch.lines() {
@@ -239,6 +240,7 @@ mod tests {
                 json!({"command":"*** Update File: old.py\n+*** Add File: not-a-header\n*** Move to: new.py"}),
                 vec!["new.py", "old.py"],
             ),
+            ("patch", json!({"patchText":"*** Delete File: old.py"}), vec!["old.py"]),
             ("write", json!({"filePath":"bad\nname"}), vec![]),
         ] {
             assert_eq!(

@@ -9,6 +9,8 @@ import { spawn } from "node:child_process"
 /** Tools of OpenCode itself. Any other may be of an MCP server, which can know marks of its own. */
 const OWN_TOOLS = new Set(["bash", "shell", "read", "edit", "multiedit", "write", "patch", "apply_patch", "grep", "glob", "list"])
 
+const EDIT_TOOLS = new Set(["edit", "multiedit", "write", "patch", "apply_patch"])
+
 const RUN_HERDER = `
 if [ -n "$AGENT_HERDER_HOOK_BINARY" ]; then exec timeout 5 "$AGENT_HERDER_HOOK_BINARY" --hook; fi
 export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -98,12 +100,33 @@ async function handOutWatch(ctx, event) {
   if (answer.permissionDecision === "deny") throw new Error(answer.permissionDecisionReason)
 }
 
+// Admit the advice before executing the edit. Steer delivers it on the next
+// model step; resume:false does not wake an idle session or start a new turn.
+async function adviseEdit(ctx, event) {
+  if (!EDIT_TOOLS.has(event.tool)) return
+  const cwd = ctx.location?.directory
+  if (!cwd) return
+  try {
+    const { additionalContext: text } = await askHerder({
+      agent_herder_opencode_edit: 1,
+      hook_event_name: "PreToolUse",
+      cwd,
+      tool_name: event.tool,
+      tool_input: event.input,
+    })
+    if (text) await ctx.session.synthetic({
+      sessionID: event.sessionID, text, delivery: "steer", resume: false,
+    }, { signal: AbortSignal.timeout(250) })
+  } catch {} // No advice or unconfirmed admission is never a reason to block or re-send.
+}
+
 export default {
   id: "agent-herder-keys",
   async setup(ctx) {
     await ctx.session.hook("prompt", event => rememberHandOut(ctx, event))
     await ctx.tool.hook("execute.before", async event => {
       await handOutWatch(ctx, event)
+      await adviseEdit(ctx, event)
       await fillKeys(event)
     })
     await ctx.tool.hook("execute.after", (event) => hideKeys(event))

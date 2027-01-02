@@ -13,15 +13,16 @@ fn git(cwd: &Path, args: &[&str]) {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
-fn hook(home: &Path, cwd: &Path, codex: bool, tool: &str, input: Value) -> Value {
+fn hook(home: &Path, cwd: &Path, profile: &str, tool: &str, input: Value) -> Value {
     let mut payload = json!({
         "hook_event_name":"PreToolUse", "cwd":cwd,
         "tool_name":tool, "tool_input":input, "session_id":"fixture"
     });
-    if codex {
-        payload["turn_id"] = json!("fixture-turn");
-    } else {
-        payload["prompt_id"] = json!("fixture-prompt");
+    match profile {
+        "codex" => payload["turn_id"] = json!("fixture-turn"),
+        "claude" => payload["prompt_id"] = json!("fixture-prompt"),
+        "opencode" => payload["agent_herder_opencode_edit"] = json!(1),
+        _ => panic!("unknown hook profile"),
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder-http"))
         .arg("--hook")
@@ -39,7 +40,7 @@ fn hook(home: &Path, cwd: &Path, codex: bool, tool: &str, input: Value) -> Value
 }
 
 #[test]
-fn marked_edit_is_advisory_for_both_native_hook_formats() {
+fn marked_edit_is_advisory_in_each_native_hook_format() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     let home = temp.path().join("home");
@@ -50,11 +51,12 @@ fn marked_edit_is_advisory_for_both_native_hook_formats() {
     std::fs::write(repo.join("fresh.py"), "new()\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["-c", "user.name=CI fixture", "-c", "user.email=ci@invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
-    for (codex, tool, input) in [
-        (false, "Edit", json!({"file_path":"old.py", "old_string":"old", "new_string":"x"})),
-        (true, "apply_patch", json!({"patch":"*** Begin Patch\n*** Update File: old.py\n@@\n-old\n+x\n*** End Patch"})),
+    for (profile, tool, input) in [
+        ("claude", "Edit", json!({"file_path":"old.py", "old_string":"old", "new_string":"x"})),
+        ("opencode", "patch", json!({"patchText":"*** Begin Patch\n*** Delete File: old.py\n*** End Patch"})),
+        ("codex", "apply_patch", json!({"command":"*** Begin Patch\n*** Update File: old.py\n@@\n-old\n+x\n*** End Patch"})),
     ] {
-        let answer = hook(&home, &repo, codex, tool, input);
+        let answer = hook(&home, &repo, profile, tool, input);
         let detail = &answer["hookSpecificOutput"];
         let text = detail["additionalContext"].as_str().unwrap_or("");
         assert!(text.contains("old.py") && text.contains("new.py"), "missing replacement: {answer}");
@@ -63,7 +65,7 @@ fn marked_edit_is_advisory_for_both_native_hook_formats() {
         assert!(answer["decision"].is_null(), "{answer}");
     }
     for (tool, path) in [("Edit", "fresh.py"), ("Read", "old.py"), ("Edit", "../outside.py")] {
-        let answer = hook(&home, &repo, false, tool, json!({"file_path":path}));
+        let answer = hook(&home, &repo, "claude", tool, json!({"file_path":path}));
         assert!(answer["hookSpecificOutput"]["additionalContext"].is_null(), "{answer}");
         assert!(answer["decision"].is_null(), "{answer}");
     }
