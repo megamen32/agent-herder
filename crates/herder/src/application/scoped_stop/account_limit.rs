@@ -3,7 +3,11 @@ use super::*;
 pub use crate::application::coordination::worker_models::allowed::SessionPlace;
 use crate::application::coordination::{
     channel_store::ChannelStore,
-    worker_models::{WorkerModels, allowed, file},
+    worker_models::{
+        WorkerModels,
+        allowed::{self, CreateAdmission, CreateCatalog},
+        file,
+    },
 };
 
 impl ScopedAuthority {
@@ -43,12 +47,13 @@ impl ScopedAuthority {
 
     /// The selected model is an execution detail, not a change to the caller's
     /// request key or payload binding. Recovery never selects an account again.
-    pub(super) fn create_account_model<C: BoundedFreshRootCreate>(
+    pub(super) fn create_account_admission<'a, C: BoundedFreshRootCreate>(
         &self,
         control: &C,
         options: &CodexCreateOptions,
         parent: Option<&crate::domain::address::SessionAddress>,
-    ) -> Result<Option<String>, String> {
+        catalog: Option<&'a [String]>,
+    ) -> CreateAdmission<'a> {
         let instance = control.instance().instance_id.as_str();
         let Some((models, paths, observed)) = self.account_context(instance, || match parent {
             Some(parent) => control.parent_place(parent),
@@ -57,20 +62,18 @@ impl ScopedAuthority {
                 model: None,
             },
         }) else {
-            return Ok(None);
+            return CreateAdmission::Proceed(None);
         };
         // Child creation submits to the parent's native context. Its options
         // do not set a model, so do not treat a caller's hint as account proof.
-        let model = if parent.is_some() { observed.as_deref() } else { options.model.as_deref() };
-        match allowed::start_refusal(&models, &paths, instance, model) {
-            None => Ok(None),
-            Some(refusal @ allowed::StartRefusal::Unknown { .. }) if parent.is_none() => {
-                let catalog = control.account_create_models();
-                allowed::allowed_create_model(&models, &paths, instance, &catalog)
-                    .map(|model| Some(model.to_owned()))
-                    .ok_or_else(|| refusal.text())
-            }
-            Some(refusal) => Err(refusal.text()),
-        }
+        let (model, catalog) = if parent.is_some() {
+            (observed.as_deref(), CreateCatalog::NotApplicable)
+        } else {
+            (
+                options.model.as_deref(),
+                catalog.map_or(CreateCatalog::Unread, CreateCatalog::Models),
+            )
+        };
+        allowed::create_admission(&models, &paths, instance, model, catalog)
     }
 }

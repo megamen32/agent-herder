@@ -89,7 +89,7 @@ try{
     }finally{await page.close();}
   }
 
-  // Host-directory hydration is not a new visit when the exact current local response is verified.
+  // Without a verified cache identity the directory can reroute live reads, but never authorize a cached copy.
   const cold=[];
   for(const mode of ['same-local','known-scope-change','unknown-first','different-local-host']){
     const page=await browser.newPage({viewport:{width:1363,height:820}});
@@ -113,6 +113,7 @@ try{
         if(m!=='GET'){writes.push(m+':'+p);return route.abort();}
         if(p==='/')return route.fulfill({contentType:'text/html',body:await fs.readFile(path.join(root,'index.html'))});
         if(p.startsWith('/assets/'))return route.fulfill({path:path.join(root,p)});
+        if(p==='/api/fleet/cache-identity')return route.fulfill({status:404,json:{}});
         if(p==='/api/fleet/hosts'){hostReads++;if(hostReads===1)await hostsGate;return route.fulfill({json:{hosts:[],complete:true,defaultHostId:mode==='different-local-host'?'other-local-host':hostId,scopeKey:scope}});}
         if(p==='/api/fleet/inventory')return route.fulfill({json:{hosts:[],pages:[],scopeKey:scope}});
         if(p.endsWith('/details')){
@@ -149,18 +150,16 @@ try{
       await page.getByText('Cold '+expectedScope,{exact:true}).first().waitFor();
       await page.locator('.message-column[aria-busy="true"]').waitFor({state:'hidden'});
       if(mode==='same-local')for(const deadline=Date.now()+10000;(!transcripts.length||!targets.length||!autostarts.length)&&Date.now()<deadline;)await page.waitForTimeout(25);
-      const cached=async scopeKey=>page.evaluate(async key=>{
+      const cacheCount=await page.evaluate(async ()=>{
         const db=await new Promise((resolve,reject)=>{const request=indexedDB.open('agent-herder-session-views',1);request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
-        try{if(!db.objectStoreNames.contains('views'))return null;const row=await new Promise((resolve,reject)=>{const req=db.transaction('views','readonly').objectStore('views').get(key);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});return row?JSON.parse(row.json).messages.at(-1)?.id:null;}finally{db.close();}
-      },JSON.stringify([scopeKey,hostId,harness,coldId]));
-      let oldCache=await cached('scope-fixture-1'),freshCache=await cached('scope-fixture-2');
-      for(let i=0;i<30&&mode!=='different-local-host'&&!(mode==='known-scope-change'?freshCache:oldCache);i++){await page.waitForTimeout(20);oldCache=await cached('scope-fixture-1');freshCache=await cached('scope-fixture-2');}
-      cold.push({mode,quick:quick.length,full:full.length,transcripts:transcripts.length,targets:targets.length,autostarts:autostarts.length,allPinned:[...quick,...full].every(row=>row.target===hostId),targetExact:targets.every(row=>row[0]===harness&&row[1]===coldId),old:await page.getByText('Cold scope-fixture-1',{exact:true}).first().count(),fresh:await page.getByText('Cold scope-fixture-2',{exact:true}).first().count(),oldCache,freshCache,writes});
+        try{if(!db.objectStoreNames.contains('views'))return 0;return await new Promise((resolve,reject)=>{const req=db.transaction('views','readonly').objectStore('views').count();req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});}finally{db.close();}
+      });
+        cold.push({mode,quick:quick.length,full:full.length,transcripts:transcripts.length,targets:targets.length,autostarts:autostarts.length,allPinned:[...quick,...full].every(row=>row.target===hostId),targetExact:targets.every(row=>row[0]===harness&&row[1]===coldId),old:await page.getByText('Cold scope-fixture-1',{exact:true}).first().count(),fresh:await page.getByText('Cold scope-fixture-2',{exact:true}).first().count(),cacheCount,writes});
     }finally{releaseHosts();releaseOldFull();releaseFirstQuick();await page.close();}
   }
   console.log('cold local scope fixture',JSON.stringify(cold));
   const [sameLocal,knownChange,unknownFirst,differentHost]=cold;
-  assert.deepEqual(sameLocal,{mode:'same-local',quick:1,full:1,transcripts:1,targets:1,autostarts:1,allPinned:true,targetExact:true,old:1,fresh:0,oldCache:'scope-fixture-1',freshCache:null,writes:[]});
+  assert.deepEqual(sameLocal,{mode:'same-local',quick:1,full:1,transcripts:1,targets:1,autostarts:1,allPinned:true,targetExact:true,old:1,fresh:0,cacheCount:0,writes:[]});
   // The re-mount timing may allow an earlier ancillary read to be cancelled.
   // Only the verified scope, visible history, cache ownership and lack of writes matter.
   for(const result of [knownChange,unknownFirst,differentHost]){
@@ -168,8 +167,8 @@ try{
     assert.ok(result.quick>0&&result.full>0,result.mode+': history was read');
     assert.deepEqual(result.writes,[],result.mode+': no writes');
   }
-  assert.deepEqual([knownChange.old,knownChange.fresh,knownChange.oldCache,knownChange.freshCache],[0,1,null,'scope-fixture-2']);
-  assert.deepEqual([unknownFirst.old,unknownFirst.fresh,unknownFirst.oldCache,unknownFirst.freshCache],[1,0,'scope-fixture-1',null]);
-  assert.deepEqual([differentHost.old,differentHost.fresh,differentHost.oldCache,differentHost.freshCache],[0,1,null,null]);
+  assert.deepEqual([knownChange.old,knownChange.fresh,knownChange.cacheCount],[0,1,0]);
+  assert.deepEqual([unknownFirst.old,unknownFirst.fresh,unknownFirst.cacheCount],[1,0,0]);
+  assert.deepEqual([differentHost.old,differentHost.fresh,differentHost.cacheCount],[0,1,0]);
 
 }finally{await browser.close();}
