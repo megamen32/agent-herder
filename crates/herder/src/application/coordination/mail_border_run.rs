@@ -116,21 +116,32 @@ fn lookup(channel: &Channel, topic: &str, member: &str, jobs: &JobRegistry) -> O
     hands_worker(&jobs.get(id).ok()??, channel, topic, member)
 }
 
-pub(super) fn known(models: &WorkerModels, channel: &Channel, topic: &str, member: &str, jobs: Option<&JobRegistry>) -> Facts {
+impl Worker {
+    fn session(&self) -> String {
+        format!("{}:{}", self.harness, self.native)
+    }
+
+    fn can_read_model(&self) -> bool {
+        // A remote model cannot be read from a local session store. Claude-web
+        // is the recorded harness's model family (the existing record adapter).
+        !self.remote || self.harness == "claude-web"
+    }
+}
+
+fn worker_facts(
+    models: &WorkerModels,
+    member: &str,
+    worker: Option<&Worker>,
+    model: Option<String>,
+) -> Facts {
     let mut facts = Facts {
         member: member.into(), account: None, model: None, service: None, session: None,
     };
-    let Some(worker) = jobs.and_then(|jobs| lookup(channel, topic, member, jobs)) else {
+    let Some(worker) = worker else {
         return facts;
     };
-    let session = format!("{}:{}", worker.harness, worker.native);
-    facts.session = Some(session.clone());
-    // A remote model cannot be read from a local session store. Claude-web
-    // is the recorded harness's model family (the existing record adapter).
-    if worker.remote && worker.harness != "claude-web" {
-        return facts;
-    }
-    let Some(model) = crate::adapters::session_record::read(&session) else {
+    facts.session = Some(worker.session());
+    let Some(model) = model.filter(|_| worker.can_read_model()) else {
         return facts;
     };
     let (account, service) = allowed::account(models, &worker.instance, Some(&model))
@@ -139,6 +150,13 @@ pub(super) fn known(models: &WorkerModels, channel: &Channel, topic: &str, membe
     facts.model = Some(model);
     facts.service = service;
     facts
+}
+
+pub(super) fn known(models: &WorkerModels, channel: &Channel, topic: &str, member: &str, jobs: Option<&JobRegistry>) -> Facts {
+    let worker = jobs.and_then(|jobs| lookup(channel, topic, member, jobs));
+    let model = worker.as_ref().filter(|worker| worker.can_read_model())
+        .and_then(|worker| crate::adapters::session_record::read(&worker.session()));
+    worker_facts(models, member, worker.as_ref(), model)
 }
 
 #[cfg(test)]
@@ -158,6 +176,43 @@ mod tests {
     fn local() -> Value {
         json!({"harness":"claude-web","native_session_id":"native","session_ref":"session:owner",
             "child_instance":"fixture-instance","remote":false})
+    }
+
+    #[test]
+    fn facts_respect_record_provenance_and_keep_the_canonical_session() {
+        let models = serde_json::from_value(json!({
+            "accountPlaces": {"gpt/pro100": ["fixture-instance"]}
+        })).unwrap();
+        let local = Worker {
+            harness: "opencode".into(), native: "native".into(),
+            instance: "fixture-instance".into(), remote: false,
+        };
+        let remote = Worker {
+            harness: local.harness.clone(), native: local.native.clone(),
+            instance: local.instance.clone(), remote: true,
+        };
+        let web = Worker {
+            harness: "claude-web".into(), native: "chat".into(),
+            instance: "unknown-instance".into(), remote: true,
+        };
+        for (worker, observed, session, model, account, service) in [
+            (None, Some("claude-web"), None, None, None, None),
+            (Some(&local), None, Some("opencode:native"), None, None, None),
+            (Some(&local), Some("opencodex/gpt-6"), Some("opencode:native"),
+                Some("opencodex/gpt-6"), Some("gpt/pro100"), None),
+            (Some(&remote), Some("opencodex/gpt-6"), Some("opencode:native"), None, None, None),
+            (Some(&web), Some("claude-web"), Some("claude-web:chat"),
+                Some("claude-web"), None, Some("claude-web")),
+        ] {
+            let facts = worker_facts(&models, "recipient", worker, observed.map(str::to_owned));
+            assert_eq!(facts, Facts {
+                member: "recipient".into(),
+                session: session.map(str::to_owned),
+                model: model.map(str::to_owned),
+                account: account.map(str::to_owned),
+                service: service.map(str::to_owned),
+            });
+        }
     }
 
     #[test]
