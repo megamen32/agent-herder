@@ -101,6 +101,7 @@ fn open_adapter_shared_for_owner(
             .ahap_script
             .as_ref()
             .map(|script| script.to_string_lossy().into_owned()),
+        direct: owner.ahap_args.clone(),
         lease_writer: owner.lease_writer().is_some(),
         has_runner: owner.has_ahap_runner(),
     })?;
@@ -110,6 +111,8 @@ fn open_adapter_shared_for_owner(
             owner.code_home.to_string_lossy().into_owned(),
         ),
         ("PATH".into(), "/usr/bin:/bin".into()),
+        ("AHAP_HOST_ID".into(), instance.node.0.clone()),
+        ("AHAP_INSTANCE_ID".into(), instance.instance_id.clone()),
     ];
     if let Some(endpoint) = owner.ahap_base_url.clone() {
         env.push(("AHAP_OPENCODE_BASE_URL".into(), endpoint));
@@ -287,6 +290,11 @@ fn build(
             return super::super::owner_unavailable::build_with_reason(opened, registry, reason);
         }
     };
+    use super::super::owner_policy::models::Source;
+    let model_source = match model_source {
+        Source::Unavailable if ahap.supports("listModels") => Source::Ahap(adapter.clone()),
+        source => source,
+    };
     let native_queue =
         super::super::owner_zcode::NativeQueue::from_profile(&opened.owner, &instance);
     let local = profile(&harness);
@@ -338,6 +346,7 @@ fn build(
     let authority = Arc::new(
         opened
             .authority
+            .with_owner_harness(&harness)
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let create = ScopedCreateApplication::new(
@@ -544,11 +553,17 @@ fn build(
         None
     };
     let workflow_engine = workflows.is_some();
+    let claude_hooks = (harness == herder::adapters::claude::HARNESS
+        && opened.owner.ahap_script.is_none() && opened.owner.ahap_base_url.is_none())
+        .then(|| herder::adapters::hook_profiles::inventory::ClaudeProfile::from_settings(
+            &opened.owner.code_home, &opened.owner.cwd, &opened.owner.ahap_env,
+        ));
     let app = Arc::new(App {
         models: super::super::owner_policy::models::Reader::new(model_source),
         native_queue,
         zcode_store,
         extension_files,
+        claude_hooks,
         registration_probe,
         authority: authority.clone(),
         instance: instance.clone(),

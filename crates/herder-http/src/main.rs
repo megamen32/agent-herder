@@ -13,6 +13,8 @@ mod access;
 mod adapter_profile;
 mod auth_trace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod browser_cache_identity;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod caller;
 #[cfg(target_os = "linux")]
 mod cleanup_paths;
@@ -511,12 +513,17 @@ async fn serve_http<S: ServerHandler + 'static>(
             .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
+    let cache_identity = workflow_sso
+        .clone()
+        .map(|sso| browser_cache_identity::routes(fleet.clone(), sso))
+        .unwrap_or_default();
     if let Some(store) = herder::application::coordination::channel_store::ChannelStore::from_env() {
         tokio::spawn(herder::application::coordination::worker_models::coding_rating::maintain(
             store.root().to_owned(),
         ));
     }
     let mut routes = Router::new()
+        .merge(cache_identity)
         .merge(panel::progress_routes(service.clone(), workflow_sso.clone()))
         .merge(panel::question_push_routes(panel.clone(), workflow_sso.clone(), owner.principal.clone()))
         .nest_service("/mcp", service)
@@ -549,7 +556,7 @@ async fn serve_http<S: ServerHandler + 'static>(
         // shell; API, MCP and unknown paths keep their existing routes/404s.
         for path in [
             "/unfinished", "/questions", "/workflows", "/jobs", "/search", "/machines", "/disks",
-            "/statistics", "/limits", "/logs", "/projects", "/settings", "/harnesses",
+            "/statistics", "/limits", "/logs", "/projects", "/skills", "/settings", "/harnesses",
             "/hooks", "/autopilot", "/autocontinue", "/launch-policy",
         ] {
             routes = routes.route_service(path, ServeFile::new(index.clone()));

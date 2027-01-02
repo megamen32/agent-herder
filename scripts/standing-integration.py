@@ -10,6 +10,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime
 
 WORKFLOW = "integration-ci.yml"
 CONTEXT = "integration / batch"
@@ -23,18 +25,31 @@ def split(group):
     return [group[:mid], group[mid:]]
 
 
+def awaits_rerun(conclusion, base, built_on, tip):
+    """A run without a verdict keeps the lane only while main has not moved past its batch."""
+    return conclusion not in ("failure", "success") and base in (built_on, tip)
+
+
+def orphaned(batch, base, candidates, age):
+    """A published batch with no run at all is dropped once it is old and no longer what would be published."""
+    members = batch["group"] + ([batch["probe"]] if batch["probe"] else [])
+    return age > GRACE_SECONDS and (base != batch["base"] or any(p not in candidates for p in members))
+
+
 def tick(github, mode, candidates, urgent):
     """Apply one observation; a missing run after publication reserves the lane too."""
     base, tip, batch = github.snapshot()
     rest = []
     certified = []
+    run = github.receipt(tip) if batch else None
+    if batch and not run and orphaned(batch, base, candidates, github.age(tip)):
+        batch = None
     if batch:
-        run = github.receipt(tip)
         if not run or run["status"] != "completed":
             return "waiting for the run of " + tip
         # A workflow GitHub refuses to start is broken by what was joined, like any red check.
         conclusion = "failure" if run["conclusion"] == "startup_failure" else run["conclusion"]
-        if conclusion not in ("failure", "success"):
+        if awaits_rerun(conclusion, base, batch["base"], tip):
             return f"{tip}: {conclusion}; rerun the integration workflow, no member blamed"
         group = batch["group"]
         probe = batch["probe"]
@@ -54,7 +69,8 @@ def tick(github, mode, candidates, urgent):
                     if len(group) == 1:
                         github.publish(base, tip, [], rest, probe=group[0], failure_url=run["html_url"])
                         return "checking the base before blaming #" + str(group[0][0])
-                    rest = split(group) + rest
+                    doubtful = batch.get("unchecked", [])  # Nothing compiled them before the push.
+                    rest = split(sorted(group, key=lambda p: p[0] not in doubtful)) + rest
                 else:
                     for member in group:
                         github.status(member, "success", "Passed on " + base, run["html_url"])
@@ -64,6 +80,8 @@ def tick(github, mode, candidates, urgent):
                         if not github.promote(base, tip):
                             return f"{tip} checked, not promoted: main moved, or its rules refused the update"
                         base = tip
+            elif conclusion == "failure":  # A member changed: keep narrowing down the others.
+                rest = split([p for p in group if p in candidates]) + batch["rest"]
 
     # A priority label goes first, including during bisection. Never skip unfinished halves.
     # In check-only mode the certified heads still have open PRs.
@@ -133,6 +151,8 @@ def queue_mode(repo):
 
 
 class GitHub:
+    unchecked = ()  # Numbers of the candidates nothing compiled before the push.
+
     def __init__(self, repo, cwd):
         self.repo, self.cwd = repo, cwd
         self.git("init", "-q")
@@ -159,6 +179,9 @@ class GitHub:
         owner = self.repo.split("/", 1)[0]
         if self.api(f"pulls?state=open&head={owner}:integration&per_page=1"):
             raise CommandError("integration is the head of an open PR; leave it untouched")
+
+    def age(self, sha):
+        return head_age(self, sha)
 
     def snapshot(self):
         self.ensure_integration_unreserved()
@@ -355,7 +378,9 @@ class GitHub:
                 return self.publish(base, tip, rest[0], rest[1:])
             return False
         self.record_workflows()
-        message = MARKER + json.dumps(dict(base=base, group=joined, rest=rest, probe=probe, urgent=urgent, failure_url=failure_url))
+        pending = joined + [p for part in rest for p in part] + ([probe] if probe else [])
+        message = MARKER + json.dumps(dict(base=base, group=joined, rest=rest, probe=probe, urgent=urgent, failure_url=failure_url,
+                                           unchecked=[p[0] for p in pending if p[0] in self.unchecked]))
         self.git("commit", "--quiet", "--allow-empty", "-m", message)
         head = self.git("rev-parse", "HEAD")[1]
         # Exactly one writer can replace the observed tip, even across overlapping workflow ticks.
@@ -391,8 +416,27 @@ def prepush_receipt(github, sha):
         page += 1
 
 
+GRACE_SECONDS = 1800  # How long a head waits for its author's receipt.
+
+
+def admission(blob, sha, receipt, age):
+    """Pure: "checked", "unchecked" (the batch is its first compile), or None to keep the head out."""
+    if receipt.get("sha") != sha:
+        return None
+    if accepts_prepush(blob, sha, receipt):
+        passed = any(s["context"] == PREPUSH_CONTEXT and s["state"] == "success" for s in receipt["statuses"])
+        return "checked" if passed else "unchecked"
+    red = any(s["context"] == PREPUSH_CONTEXT and s["state"] in ("failure", "pending") for s in receipt["statuses"])
+    return None if red or age < GRACE_SECONDS else "unchecked"
+
+
+def head_age(github, sha):
+    date = github.api(f"commits/{sha}")["commit"]["committer"]["date"]
+    return time.time() - datetime.fromisoformat(date.replace("Z", "+00:00")).timestamp()
+
+
 def prepush_candidates(github, candidates):
-    """Opt-in belongs to the trusted default branch; no receipt is not a pass."""
+    """Opt-in belongs to the trusted default branch. Fail open: a missing receipt only delays a head."""
     try:
         config = github.api("contents/.herder-prepush.json?ref=main")
     except CommandError as error:
@@ -402,12 +446,19 @@ def prepush_candidates(github, candidates):
     blob = config.get("sha", "")
     if config.get("type") != "file" or not SHA.fullmatch(blob):
         raise CommandError("invalid local pre-push configuration reference")
-    allowed = []
+    allowed, unchecked = [], []
     for number, sha in candidates:
         if not SHA.fullmatch(sha):
             continue
-        if accepts_prepush(blob, sha, prepush_receipt(github, sha)):
+        receipt = prepush_receipt(github, sha)
+        verdict = admission(blob, sha, receipt, 0)
+        if verdict is None and receipt.get("sha") == sha:
+            verdict = admission(blob, sha, receipt, head_age(github, sha))
+        if verdict:
             allowed.append([number, sha])
+        if verdict == "unchecked":
+            unchecked.append(number)
+    github.unchecked = unchecked
     return allowed
 
 

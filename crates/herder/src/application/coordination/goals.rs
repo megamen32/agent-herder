@@ -72,6 +72,8 @@ pub(super) struct SetArgs {
     choice: Option<Choice>,
     say: Option<String>,
     due: Option<String>,
+    #[serde(default)]
+    due_for_hand_out: bool,
     after: Option<Vec<String>>,
     until: Option<String>,
     remind: Option<bool>,
@@ -226,6 +228,7 @@ pub(super) fn item_decision(
         choice: args.choice.clone().filter(|choice| !choice.answer.trim().is_empty()),
         owner_said: args.say.clone(),
         due: args.due.clone(),
+        due_for_hand_out: args.due_for_hand_out && hand_out::is_hands(me),
         after: args.after.clone(),
         until: args.until.clone(),
         remind: args.remind,
@@ -301,7 +304,7 @@ fn task_json(channel: &Channel, topic: &str, task: &Task, now_ms: i64) -> Value 
 fn with_models(folders: &hand_out::Folders, mut value: Value, models: &WorkerModels, topic: &str, task: &Task, slots: &hand_out::Slots) -> Value {
     if let Some(size) = task.size.filter(|_| task.goal.state.open()) {
         let names = hand_out::every_name(models, &hand_out::steps(models, topic, task), hand_out::names(models, topic, task, size));
-        let route = worker_models::project_route(models, topic, &names);
+        let route = hand_out::route_for(models, topic, task, &names);
         value["models"] = json!(names);
         let folder = folders.find(models, topic, task.cwd.as_deref());
         let route = match folder { Some(folder) => hand_out::in_folder(models, route, folder), None => route };
@@ -366,8 +369,15 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let change = hand_out::change(task, answer, now_ms);
     let trial = task.trial.as_ref().map(|trial| lessons::end(trial, hand_out::tried(answer, &change), answer.again, now_ms));
     let goal = GoalLine { state: Some(change.state), note: Some(change.note), ..line.goal };
+    // The unchecked draft is herder's own recheck timer. A lost worker's
+    // safety pause or a provider's quota hold is not a check wait.
+    let due_for_hand_out = if change.due.is_some() {
+        answer.outcome == hand_out::Ended::Unchecked
+    } else {
+        line.due_for_hand_out
+    };
     let due = change.due.or(line.due);
-    TaskLine { size: change.size, assignee: change.assignee, due, trial, tries: change.tries, without_gpt, goal, ..line }
+    TaskLine { size: change.size, assignee: change.assignee, due, due_for_hand_out, trial, tries: change.tries, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -573,7 +583,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.due_for_hand_out || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
             let session = ctx.session.as_deref().map(canonical).or(own_session);

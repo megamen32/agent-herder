@@ -526,7 +526,7 @@ pub async fn snapshot(root: &Path, models: &WorkerModels) -> Value {
         let mut plans = super::limit_board::with_last_known(super::limit_board::stamped(plans, now_seconds), &old["plans"], now_seconds);
         // A reset herder will spend ends a period early; the journal and the settings are read here, at the edge.
         let (journal, resets) = held::read();
-        held::attach(&mut plans, &journal, &resets, now_seconds);
+        held::attach(&mut plans, journal.as_ref(), &resets, now_seconds);
         let mut history = BTreeMap::new();
         let mut limits = json!({});
         for plan in plans.as_array().into_iter().flatten() {
