@@ -462,7 +462,7 @@ const missed = { step: "miss", note: "pro100-dot did not take it within 10 minut
 
 test("a silent Dot gives the item back without counting an extra try before the model", async () => {
   const { result, calls, asked } = await member([missed],
-    [{ outcome: "done", result: "fixed" }], memberOnly, true, { takeMs: 10 * minutes });
+    [{ outcome: "done", result: "fixed" }], {}, true, { takeMs: 10 * minutes });
   expect(result).toEqual([{ id: "a", outcome: "done", dotActionExports: ["dot-actions-p-a-pro100-dot-1"] }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
