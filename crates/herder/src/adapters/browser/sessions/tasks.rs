@@ -41,19 +41,26 @@ pub(in crate::adapters::browser) fn refuses(config: &Config, id: &str, method: &
 }
 
 type AccountKey = (std::path::PathBuf, String, String, String, String);
-type Schedule = HashMap<AccountKey, HashMap<String, u64>>;
+type Schedule = HashMap<AccountKey, AccountSchedule>;
 
-/// Pure: book due Dots in this account only, before handing the work to the browser.
-fn book(next: &mut Schedule, account: AccountKey, chats: &Chats, now: u64) -> Vec<String> {
-    let next = next.entry(account).or_default();
-    let mut due = Vec::new();
-    for id in chats.keys().filter(|id| dots::is_session(id)) {
-        if next.get(id).is_none_or(|at| *at <= now) {
-            next.insert(id.clone(), now + LOOK_RETRY_MS);
-            due.push(id.clone());
+#[derive(Default)]
+struct AccountSchedule {
+    running: bool,
+    next: HashMap<String, u64>,
+}
+
+impl AccountSchedule {
+    /// Pure: at most one sweep uses this account's browser, even if a batch outlasts the retry interval.
+    fn book(&mut self, chats: &Chats, now: u64) -> Vec<String> {
+        if self.running {
+            return Vec::new();
         }
+        let due: Vec<_> = chats.keys().filter(|id| {
+            dots::is_session(id) && self.next.get(*id).is_none_or(|at| *at <= now)
+        }).cloned().collect();
+        self.running = !due.is_empty();
+        due
     }
-    due
 }
 
 /// Pure: when a Dot whose look ended at \`now\` with \`found\` is looked at next. Only a busy tab is worth a soon retry: a page that
@@ -108,25 +115,41 @@ pub(super) fn decorate(config: &Config, dot: &str, row: &mut Value) {
     }
 }
 
-/// Look at the tasks of the Dots that are due, behind the answer of a listing: in the tab that shows the Dot, or in the one
-/// tab that reads use. One look per account in `LOOK_AGAIN_MS`, however many tasks there are.
+// Release even if the worker is cancelled. Only Dots actually visited get a new deadline.
+struct SweepGuard(AccountKey);
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        if let Some(schedule) = NEXT.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.0) {
+            schedule.running = false;
+        }
+    }
+}
+
+/// Look at the due Dots behind the answer of a listing. One sweep at a time per account, in existing
+/// Dot tabs or the shared reading tab.
 pub(super) fn look_behind(config: &Config, chats: &Chats) {
     if config.provider != Provider::ChatGpt || config.bezbrowser.is_none() {
         return;
     }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
     let account = account_key(config);
-    let dots = book(&mut NEXT.lock().unwrap_or_else(|e| e.into_inner()), account.clone(), chats, now_ms());
+    let dots = NEXT.lock().unwrap_or_else(|e| e.into_inner()).entry(account.clone())
+        .or_default().book(chats, now_ms());
     if dots.is_empty() {
         return;
     }
     let config = config.clone();
-    tokio::spawn(async move {
+    let sweep = SweepGuard(account);
+    runtime.spawn(async move {
+        // Keep the entire guard alive, including when a task is dropped before its first poll.
+        let sweep = sweep;
         for dot in dots {
             let found = look(&config, &dot).await;
             if found.is_err() { observe_display(&config, &dot, now_ms(), BrowserActivity::Unknown); }
             crate::adapters::chatgpt::diag_emit(&format!("chatgpt dot tasks looked at: {}", found.map_or_else(|why| format!("no ({why})"), |count| count.to_string())));
-            NEXT.lock().unwrap_or_else(|e| e.into_inner()).entry(account.clone())
-                .or_default().insert(dot, next_look(found, now_ms()));
+            NEXT.lock().unwrap_or_else(|e| e.into_inner()).entry(sweep.0.clone())
+                .or_default().next.insert(dot, next_look(found, now_ms()));
         }
     });
 }
@@ -285,15 +308,16 @@ mod tests {
         let chats = Chats::from([(dot.clone(), Seen::default()), ("chat".to_owned(), Seen::default()), (format!("dottask_{}", "c".repeat(32)), Seen::default())]);
         let account = |scope: &str| ("/fixture".into(), scope.to_owned(), "n".into(), "i".into(), "c".into());
         let mut next = Schedule::new();
-        for (scope, now, expected) in [
-            ("a", 10, vec![dot.clone()]),
-            ("a", 10, vec![]),
-            ("b", 10, vec![dot.clone()]),
-            ("a", 9 + LOOK_RETRY_MS, vec![]),
-            ("a", 10 + LOOK_RETRY_MS, vec![dot.clone()]),
-        ] {
-            assert_eq!(book(&mut next, account(scope), &chats, now), expected, "{scope} at {now}");
-        }
+        assert_eq!(next.entry(account("a")).or_default().book(&chats, 10), [dot.clone()]);
+        assert!(next.entry(account("a")).or_default().book(&chats, 10 + LOOK_RETRY_MS).is_empty());
+        assert_eq!(next.entry(account("b")).or_default().book(&chats, 10), [dot.clone()]);
+
+        let a = next.get_mut(&account("a")).unwrap();
+        let retry = 20 + LOOK_RETRY_MS;
+        a.next.insert(dot.clone(), retry);
+        a.running = false;
+        assert!(a.book(&chats, retry - 1).is_empty());
+        assert_eq!(a.book(&chats, retry), [dot]);
     }
 
     #[test]
