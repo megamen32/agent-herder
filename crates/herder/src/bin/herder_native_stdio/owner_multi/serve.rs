@@ -182,8 +182,24 @@ struct Assembled {
     retrying: Vec<OpenedOwner>,
 }
 
+/// Pure: keep the serving profiles whose own authority admitted them and
+/// retain each refusal, without letting a failed authority stop another.
+fn partition_authority_admissions<T>(
+    outcomes: impl IntoIterator<Item = (T, Result<(), String>)>,
+) -> (Vec<T>, Vec<(T, String)>) {
+    let mut admitted = Vec::new();
+    let mut refused = Vec::new();
+    for (profile, outcome) in outcomes {
+        match outcome {
+            Ok(()) => admitted.push(profile),
+            Err(reason) => refused.push((profile, reason)),
+        }
+    }
+    (admitted, refused)
+}
+
 async fn assemble(
-    mut profiles: Vec<OpenedOwner>,
+    profiles: Vec<OpenedOwner>,
 ) -> Result<Assembled, Box<dyn std::error::Error>> {
     let principal = &profiles
         .first()
@@ -203,6 +219,26 @@ async fn assemble(
                 "multi-owner requires one principal and distinct AHAP instance refs".into(),
             );
         }
+    }
+    let (mut profiles, refused) =
+        partition_authority_admissions(profiles.into_iter().map(|profile| {
+            let outcome = profile.authority.enable_wal();
+            (profile, outcome)
+        }));
+    let first_refusal = refused.first().map(|(_, reason)| reason.clone());
+    for (profile, reason) in refused {
+        herder::qlog!(
+            "owner authority startup refused harness={} instance={} cause={reason}",
+            profile.owner.kind,
+            profile.owner.instance
+        );
+    }
+    // An entirely refused roster is still a startup error, not an empty
+    // serving process. Preserve the precise existing refusal for one owner.
+    if profiles.is_empty() {
+        return Err(first_refusal
+            .unwrap_or_else(|| "owner profiles required".into())
+            .into());
     }
     // Match the legacy store's first Codex owner when profiles share a database.
     let mut codex: Vec<_> = profiles
@@ -339,6 +375,7 @@ impl LiveOwners {
     /// pushed to the roster last, after every registration has succeeded.
     pub async fn add(&self, profile: OpenedOwner) -> Result<(), String> {
         self.check_add(&profile.owner.principal, &profile.owner.instance)?;
+        let authority = profile.authority.clone();
         let list_config = list_configs(std::slice::from_ref(&profile));
         let source = launched_source(&profile);
         let registry = self.registry.clone();
@@ -351,6 +388,7 @@ impl LiveOwners {
         }
         let _admission = self.admission.lock().await;
         self.check_add(&binding.policy.principal.0, &binding.instance.instance_id)?;
+        authority.enable_wal()?;
         self.admit_new(&mut binding, &list_config)?;
         self.roster.push(binding);
         self.waker.roster_changed();
@@ -434,6 +472,7 @@ impl LiveOwners {
             .position(|binding| binding.instance.instance_id == instance)
             .ok_or_else(|| ("no such owner".to_owned(), false))?;
         let fingerprint = profile.fingerprint.clone();
+        let authority = profile.authority.clone();
         let list_config = list_configs(std::slice::from_ref(&profile));
         let source = launched_source(&profile);
         let registry = self.registry.clone();
@@ -453,6 +492,7 @@ impl LiveOwners {
         if !publication::wanted(desired.as_ref(), &instance, fingerprint.as_deref()) {
             return Err(("owner profile is no longer desired".into(), false));
         }
+        authority.enable_wal().map_err(|reason| (reason, false))?;
         self.replace(index, binding, list_config, source).map_err(|reason| (reason, false))
     }
 
@@ -557,6 +597,32 @@ pub(in super::super) async fn serve_bindings(
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn authority_admissions_keep_order_and_independent_owners() {
+        let failed = || Err("authority refused".to_owned());
+        let cases = [
+            (
+                vec![("bad", failed()), ("good", Ok(())), ("next", Ok(()))],
+                vec!["good", "next"],
+                vec![("bad", "authority refused".to_owned())],
+            ),
+            (
+                vec![("good", Ok(())), ("bad", failed())],
+                vec!["good"],
+                vec![("bad", "authority refused".to_owned())],
+            ),
+            (
+                vec![("bad", failed())],
+                vec![],
+                vec![("bad", "authority refused".to_owned())],
+            ),
+            (vec![], vec![], vec![]),
+        ];
+        for (outcomes, admitted, refused) in cases {
+            assert_eq!(partition_authority_admissions(outcomes), (admitted, refused));
+        }
+    }
 
     #[test]
     fn primary_is_the_first_owner_that_is_up() {

@@ -77,6 +77,47 @@ fn authority(adapter: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
 
 #[tokio::test]
 async fn owner_added_to_a_running_process_is_read_without_restart() {
+    const SECOND_PROCESS: &str = "HERDER_TEST_SECOND_SERVING_PROFILE";
+    if let Some(profile) = std::env::var_os(SECOND_PROCESS) {
+        let owner = herder::local_owner::scoped_profile::open_http_owner(Path::new(&profile))
+            .unwrap();
+        let error = herder::local_owner::owner_multi::build_http(vec![owner])
+            .await
+            .err()
+            .expect("second serving process admitted the same authority");
+        assert!(
+            error.to_string().contains("Another herder owns the authority"),
+            "{error}"
+        );
+
+        // The same refused profile must not abort an unrelated healthy
+        // authority in the second process, or become a serving owner there.
+        let (root, db, gate) = authority(include_str!("fixtures/adapter.py"));
+        let healthy = |instance: &str| {
+            let path = owner_profile(root.path(), &db, &gate, "chatgpt", instance);
+            herder::local_owner::scoped_profile::open_http_owner(&path).unwrap()
+        };
+        let blocked = || {
+            herder::local_owner::scoped_profile::open_http_owner(Path::new(&profile))
+                .unwrap()
+        };
+        let live = herder::local_owner::owner_multi::build_http(vec![
+            blocked(),
+            healthy("independent"),
+        ])
+        .await
+        .expect("a refused authority must not stop an independent owner");
+        let instances = || {
+            live.readers().into_iter().map(|reader| reader.1).collect::<Vec<_>>()
+        };
+        assert_eq!(instances(), ["independent"]);
+        let _primary = live.primary();
+        assert!(live.add(blocked()).await.is_err());
+        assert_eq!(instances(), ["independent"]);
+        live.add(healthy("independent-added")).await.unwrap();
+        assert_eq!(instances(), ["independent", "independent-added"]);
+        return;
+    }
     let (root, db, gate) = authority(include_str!("fixtures/adapter.py"));
     let open = |instance: &str| {
         let profile = owner_profile(root.path(), &db, &gate, "chatgpt", instance);
@@ -90,6 +131,23 @@ async fn owner_added_to_a_running_process_is_read_without_restart() {
         live.readers().into_iter().map(|reader| reader.1).collect::<Vec<_>>()
     };
     assert_eq!(instances(&live), ["first", "second"]);
+
+    let second_process = owner_profile(root.path(), &db, &gate, "chatgpt", "second-process");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "owner_added_to_a_running_process_is_read_without_restart",
+            "--nocapture",
+        ])
+        .env(SECOND_PROCESS, second_process)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "second process: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     live.add(open("third")).await.unwrap();
     assert_eq!(instances(&live), ["first", "second", "third"]);

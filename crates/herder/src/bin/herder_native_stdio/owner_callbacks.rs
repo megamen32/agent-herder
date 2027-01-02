@@ -136,8 +136,7 @@ fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bo
     native_opencode && recorded
 }
 
-/// Lets an owner that joins the running process get its event watcher and WAL,
-/// the same as the owners at start.
+/// Lets a newly admitted owner get its event watcher and receipt index.
 #[derive(Clone)]
 pub(super) struct CallbackWaker {
     wake: tokio::sync::mpsc::UnboundedSender<CallbackWake>,
@@ -146,7 +145,7 @@ pub(super) struct CallbackWaker {
 
 impl CallbackWaker {
     pub(super) fn admit(&self, owner: &BoundOwner) {
-        startup::enable_wal(std::iter::once(owner));
+        startup::start_indexes(std::iter::once(owner));
         watch_owner(owner, &self.wake);
     }
 

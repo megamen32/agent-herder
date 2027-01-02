@@ -78,6 +78,7 @@ use std::sync::Arc;
 pub async fn server(
     opened: scoped_profile::OpenedOwner,
 ) -> Result<(ScopedTaskServer, impl Send + Sync), Box<dyn std::error::Error>> {
+    opened.authority.enable_wal()?;
     let registry = Arc::new(DependencyRegistry::new());
     let message_prefix = opened.owner.callback_message_prefix.clone();
     use herder::application::scoped_stop::mcp_task_server::node_list_slots::{NODE_READ_SLOTS, NODE_SLOTS};

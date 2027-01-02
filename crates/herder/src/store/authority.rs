@@ -1,6 +1,10 @@
 //! Connection ownership for registered owner databases. Provisioning and migration
 //! tools which have not started an owner continue to use independent connections.
 use super::Writer;
+#[path = "authority_clients.rs"]
+mod clients;
+#[path = "authority_files.rs"]
+mod files;
 #[path = "authority_usage.rs"]
 mod usage;
 #[path = "authority_wal.rs"]
@@ -75,6 +79,9 @@ impl Role {
 
 #[derive(Default)]
 struct State {
+    files: Option<files::Files>,
+    recovery_warned: bool,
+    recovery_snapshot: Option<PathBuf>,
     readers: Lane,
     writer: Lane,
     stats: Stats,
@@ -104,7 +111,10 @@ fn identity(_: &Path) -> Option<Identity> {
 }
 
 struct Pool {
+    path: PathBuf,
     file: Identity,
+    maintenance: Mutex<Option<Connection>>,
+    owner: Option<clients::Owner>,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -115,16 +125,18 @@ pub(crate) fn register(path: &Path, file: Identity) -> Result<()> {
         return Err(Error::InvalidPath(path.into()));
     }
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if pools.get(path).is_none_or(|p| p.file != file) {
-        pools.insert(
-            path.into(),
-            Arc::new(Pool {
-                file,
-                state: Default::default(),
-                ready: Condvar::new(),
-            }),
-        );
+    if let Some(pool) = pools.get(path) {
+        return if pool.file == file { Ok(()) } else { Err(Error::InvalidPath(path.into())) };
     }
+    let owner = clients::Owner::claim(path)?;
+    let (connection, pinned) = files::keeper(path, file)?;
+    wal::monitor()?;
+    owner.publish(pinned)?;
+    pools.insert(path.into(), Arc::new(Pool {
+        path: path.into(), file, maintenance: Mutex::new(Some(connection)), owner: Some(owner),
+        state: Mutex::new(State { files: Some(pinned), ..State::default() }),
+        ready: Condvar::new(),
+    }));
     Ok(())
 }
 
@@ -360,11 +372,18 @@ impl Reservation {
         let remaining = || budget(self.wait, Instant::now()).ok_or_else(busy);
         remaining()?;
         let read = self.role == Role::Reader;
+        let client = if self.pool.is_none() {
+            Some(clients::Client::open(path, read)?)
+        } else {
+            None
+        };
         let cached = if let Some(pool) = &self.pool {
-            if identity(path) != Some(pool.file) {
-                return Err(Error::InvalidPath(path.into()));
-            }
             let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            if read {
+                files::check_paths(pool, &state)?;
+            } else {
+                pool.check_files(&mut state, true)?;
+            }
             let db = state.lane(self.role).idle.pop();
             if db.is_some() {
                 state.stats.reuses += 1;
@@ -395,6 +414,9 @@ impl Reservation {
                         OpenFlags::SQLITE_OPEN_READ_WRITE
                     },
                 )?;
+                // Even an independent writer must never unlink the sidecars
+                // on close, including during handover between serving releases.
+                files::no_close_checkpoint(&db)?;
                 if self.pool.is_some() && !read {
                     observe_transactions(&db);
                     wal::defer(&db);
@@ -417,17 +439,17 @@ impl Reservation {
         remaining()?;
         let db = Writer::configure(db, version)?;
         db.busy_timeout(remaining()?)?;
-        if self
-            .pool
-            .as_ref()
-            .is_some_and(|p| identity(path) != Some(p.file))
-        {
-            return Err(Error::InvalidPath(path.into()));
+        if let Some(pool) = &self.pool {
+            let state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            files::check_paths(pool, &state)?;
+        } else if let Some(client) = &client {
+            client.check_paths(path)?;
         }
         Ok(Writer {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
+                _client: client,
             },
         })
     }
@@ -477,12 +499,14 @@ impl Drop for Reservation {
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
+    _client: Option<clients::Client>,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
+            _client: None,
         }
     }
 }
@@ -519,12 +543,11 @@ impl Drop for Lease {
         if std::thread::panicking() || !db.is_autocommit() || super::durability::wait_again(&db).is_err() {
             return;
         }
-        pool.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lane(permit.role)
-            .idle
-            .push(db);
+        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lane(permit.role).idle.push(db);
+        if permit.role == Role::Writer {
+            let _ = pool.check_files(&mut state, true);
+        }
     }
 }
 
@@ -609,7 +632,10 @@ fn opening_site_counts_only_real_opens() {
 #[test]
 fn one_writer_queues_in_order_and_timeout_removes_its_ticket() {
     let pool = Arc::new(Pool {
+        path: PathBuf::new(),
         file: (0, 0),
+        maintenance: Mutex::new(None),
+        owner: None,
         state: Default::default(),
         ready: Condvar::new(),
     });
@@ -668,3 +694,7 @@ fn a_reservation_remembers_who_took_it() {
     assert!(site.file().ends_with("authority.rs"), "{}", site.file());
     assert_eq!(site.line(), taken_at);
 }
+
+#[cfg(all(test, unix))]
+#[path = "authority_wal_regression.rs"]
+mod wal_regression;
