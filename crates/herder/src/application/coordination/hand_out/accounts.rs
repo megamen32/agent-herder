@@ -182,7 +182,7 @@ fn keys<'a>(limits: &'a Value, model: Option<&str>) -> impl Iterator<Item = &'a 
 
 impl Slots {
     #[cfg(test)]
-    fn new(models: &WorkerModels, limits: Value, now: i64) -> Self {
+    pub(in crate::application::coordination) fn new(models: &WorkerModels, limits: Value, now: i64) -> Self {
         Self::with_targets(models, limits, now, &Targets::default())
     }
 
