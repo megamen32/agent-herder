@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from fnmatch import fnmatchcase
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
@@ -347,6 +347,35 @@ def list_lines(report: dict, marks: list[Mark], path: str | None) -> list[str]:
     ]
 
 
+def touch_lines(marks: list[Mark], path: str) -> list[str]:
+    duplicates = Counter(mark.ident for mark in marks)
+    return [
+        f"CI mark {mark.ident}: {path} is marked {mark.kind}; new work goes to "
+        + " ".join(mark.keys["to"].split()) + "."
+        for mark in marks
+        if mark.kind in FROZEN and scope_of(mark, path) and not problems_of(mark, duplicates)
+    ]
+
+
+def brief_lines(marks: list[Mark], selected: list[str], tree: Tree) -> list[str]:
+    duplicates = Counter(mark.ident for mark in marks)
+    paths = [*selected, *(path for path in tree if path != MANIFEST)]
+    lines = []
+    for mark in marks:
+        if problems_of(mark, duplicates):
+            continue
+        path = next((path for path in paths if scope_of(mark, path)), None)
+        if path is None and mark.path == MANIFEST:
+            path = next((pattern for pattern in mark.paths
+                         if any(pattern.startswith(path + "/") for path in selected)), None)
+        if path is None:
+            continue
+        replacement = " ".join(mark.keys.get("to", "").split())
+        line = f"CI mark {mark.ident}: {path} is marked {mark.kind}"
+        lines.append(line + (f"; new work goes to {replacement}." if replacement else "."))
+    return lines
+
+
 def line_edits(base: Tree, head: Tree, paths: set[str]) -> list[Edit]:
     edits = []
     for path in sorted(paths):
@@ -566,7 +595,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("scan").add_argument("--json", action="store_true")
-    commands.add_parser("list").add_argument("path", nargs="?")
+    listing = commands.add_parser("list")
+    listing.add_argument("--brief", action="store_true", help=argparse.SUPPRESS)
+    listing.add_argument("paths", nargs="*")
+    commands.add_parser("touch", help="show edit advice for the given paths").add_argument("paths", nargs="+", metavar="path")
     pr = commands.add_parser("pr")
     pr.add_argument("base", nargs="?", default="HEAD~1")
     pr.add_argument("--head", default="HEAD")
@@ -581,9 +613,11 @@ def main(argv: list[str] | None = None) -> int:
     def revision(ref: str) -> str:
         return git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
 
-    def tree(commit: str, cache: dict[str, str | None]) -> Tree:
+    def tree(commit: str, cache: dict[str, str | None], paths: tuple[str, ...] = (), *, recursive: bool = False) -> Tree:
         entries = {}
-        for record in git("ls-tree", "-r", "-z", commit).split(b"\0"):
+        selection = ("--", *paths) if paths else ()
+        recursion = ("-r",) if recursive or not paths else ()
+        for record in git("--literal-pathspecs", "ls-tree", *recursion, "-z", "--full-tree", commit, *selection).split(b"\0"):
             if not record:
                 continue
             meta, path = record.split(b"\t", 1)
@@ -613,7 +647,8 @@ def main(argv: list[str] | None = None) -> int:
         return {path: cache[oid] if oid else None for path, oid in entries.items()}
 
     try:
-        head = revision(args.head if args.command == "pr" else "HEAD")
+        # Touch reads a single tree; ls-tree can resolve HEAD itself.
+        head = "HEAD" if args.command == "touch" else revision(args.head if args.command == "pr" else "HEAD")
         cache = {}
         if args.command == "pr":
             def show_findings(before: str, after: str, text: str, number: int | None = None) -> bool:
@@ -650,6 +685,29 @@ def main(argv: list[str] | None = None) -> int:
                 base = git("merge-base", revision(args.base), head).decode().strip()
                 blocked = show_findings(base, head, args.text)
             return args.violation_exit_code if blocked else 0
+        brief = args.command == "list" and args.brief
+        if args.command == "touch" or brief:
+            root = Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve()
+            selected = []
+            for candidate in args.paths:
+                try:
+                    path = Path(candidate).resolve().relative_to(root).as_posix()
+                except (ValueError, OSError, RuntimeError):
+                    continue
+                if path != "." and path not in selected:
+                    selected.append(path)
+            if not selected:
+                return 0
+            # Read only requested scopes plus the manifest, and never run future tests.
+            snapshot = tree(head, cache, (MANIFEST, *selected), recursive=brief)
+            marks, _ = collect_marks(snapshot)
+            lines = (brief_lines(marks, selected, snapshot) if brief
+                     else [line for path in selected for line in touch_lines(marks, path)])
+            for line in lines:
+                print(line)
+            return 0
+        if args.command == "list" and len(args.paths) > 1:
+            listing.error("list expects at most one path unless --brief is used")
         snapshot = tree(head, cache)
         marks, _ = collect_marks(snapshot)
         repo = PurePosixPath(git("rev-parse", "--show-toplevel").decode().strip()).name
@@ -657,7 +715,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "scan" and args.json:
             print(json.dumps(report))
         else:
-            for line in list_lines(report, marks, getattr(args, "path", None)):
+            for line in list_lines(report, marks, args.paths[0] if args.command == "list" and args.paths else None):
                 print(line)
     except Exception as exc:
         detail = exc.stderr.decode(errors="replace").strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)

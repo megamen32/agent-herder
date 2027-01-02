@@ -47,6 +47,13 @@ pub fn builtins() -> Vec<Part> {
             700,
         ),
         (
+            "ci-marks",
+            "CI-метки",
+            "Подсказывает замену перед правкой замороженного кода, не запрещая её.",
+            &["PreToolUse"][..],
+            800,
+        ),
+        (
             "turn-end",
             "Вопрос в конце хода",
             "Один раз уточняет, что осталось сделать по открытому пункту.",
@@ -81,7 +88,7 @@ pub fn builtins() -> Vec<Part> {
         title: title.into(),
         description: description.into(),
         events: events.iter().map(|event| (*event).into()).collect(),
-        matcher: None,
+        matcher: (id == "ci-marks").then(|| "Edit|MultiEdit|Write|edit|multiedit|write|apply_patch|patch".into()),
         timeout_ms,
         enabled: true,
         command: Vec::new(),

@@ -24,10 +24,93 @@ size = "M"
 
 
 class PureTests(unittest.TestCase):
+    def test_touch_and_brief_lines_filter_marks_and_select_scope(self):
+        frozen = ci.Mark("frozen", "old", {"size": "S", "to": "new.py"},
+                         path="old.py", text="retire")
+        duplicate = ci.Mark("remove", "duplicate", {"size": "S", "to": "replacement.py"},
+                            path="legacy.py", text="retire")
+        duplicate_again = ci.Mark("remove", "duplicate", {"size": "S", "to": "replacement.py"},
+                                  path="legacy.py", text="retire")
+        invalid = ci.Mark("frozen", "bad", {"size": "S"}, path="bad.py", text="retire")
+        self.assertEqual(ci.touch_lines([frozen, invalid], "old.py"), [
+            "CI mark old: old.py is marked frozen; new work goes to new.py.",
+        ])
+        self.assertEqual(ci.touch_lines([frozen], "other.py"), [])
+        self.assertEqual(ci.touch_lines([duplicate, duplicate_again], "legacy.py"), [])
+        self.assertEqual(ci.brief_lines([frozen, duplicate, duplicate_again, invalid],
+                                        ["old.py"], {"old.py": "", "else.py": ""}), [
+            "CI mark old: old.py is marked frozen; new work goes to new.py.",
+        ])
+        scoped = ci.Mark("remove", "scoped", {"size": "M", "to": "replacement.py"},
+                         path=ci.MANIFEST, paths=("app/**/*.py",), text="retire")
+        self.assertEqual(ci.brief_lines([scoped], ["app"], {}), [
+            "CI mark scoped: app/**/*.py is marked remove; new work goes to replacement.py.",
+        ])
+
     def assertRule(self, rule, base, head, text=""):
         findings, _ = ci.pr_findings(base, head, text)
         self.assertTrue(any(f"({rule}," in line for line in findings), findings)
         return "\n".join(findings)
+
+    def test_touch_cli_warns_only_for_frozen_or_remove_paths(self):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+            (root / "old.py").write_text(FROZEN + "old()\n")
+            (root / "fresh.py").write_text("new()\n")
+            (root / "other.py").write_text("# CI-MARK no-new-use other size=S to=new sym=Old -- avoid\n")
+            (root / "nested").mkdir()
+            (root / "nested/legacy.py").write_text("old()\n")
+            (root / "ci-marks.toml").write_text(
+                '[[mark]]\nkind="remove"\nid="legacy"\nsize="M"\nto="replacement.py"\n'
+                'paths=["nested/**/*.py"]\n')
+            subprocess.run(["git", "add", "."], cwd=root, env=env, check=True)
+            subprocess.run(["git", "-c", "user.name=CI fixture", "-c",
+                            "user.email=ci@invalid", "-c", "commit.gpgsign=false",
+                            "commit", "-qm", "base"], cwd=root, env=env, check=True)
+            for cwd, path, expected in [
+                (root, "old.py", "new.py"),
+                (root / "nested", "../old.py", "new.py"),
+                (root, str(root / "nested/legacy.py"), "replacement.py"),
+                (root, "nested/new.py", "replacement.py"),
+                (root, "fresh.py", ""),
+                (root, "other.py", ""),
+                (root, "../outside.py", ""),
+            ]:
+                with self.subTest(path=path):
+                    result = subprocess.run([sys.executable, ci.__file__, "touch", path],
+                                            cwd=cwd, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    if expected:
+                        self.assertIn(expected, result.stdout)
+                        self.assertEqual(len(result.stdout.splitlines()), 1)
+                    else:
+                        self.assertEqual(result.stdout, "")
+
+            batch = subprocess.run(
+                [sys.executable, ci.__file__, "touch", "--",
+                 "old.py", "fresh.py", "nested/new.py", "./old.py"],
+                cwd=root, env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(batch.stderr, "")
+            self.assertEqual(batch.stdout.splitlines(), [
+                "CI mark old: old.py is marked frozen; new work goes to new.py.",
+                "CI mark legacy: nested/new.py is marked remove; new work goes to replacement.py.",
+            ])
+
+            brief = subprocess.run(
+                [sys.executable, ci.__file__, "list", "--brief", "--",
+                 "old.py", "other.py", "nested", "fresh.py", "../outside.py"],
+                cwd=root, env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(brief.stderr, "")
+            self.assertEqual(set(brief.stdout.splitlines()), {
+                "CI mark old: old.py is marked frozen; new work goes to new.py.",
+                "CI mark other: other.py is marked no-new-use; new work goes to new.",
+                "CI mark legacy: nested/legacy.py is marked remove; new work goes to replacement.py.",
+            })
 
     def test_parse_line_and_validate(self):
         mark = ci.parse_line('//! CI-MARK frozen old size=S to="new API" -- fake=key -- rest', "x.rs", 7)

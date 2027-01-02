@@ -1,4 +1,6 @@
 //! One hook entry point; local effects are bounded and the plan is pure.
+pub(in crate::application) mod ci_marks;
+mod ci_marks_prefilter;
 mod hand_out_watch;
 mod plan;
 mod process;
@@ -67,6 +69,10 @@ pub async fn run(text: &str) -> Value {
         eprintln!("{warning}");
     }
     settings::configured(&dir, &mut parts);
+    if input["agent_herder_opencode_edit"] == 1 {
+        // The OpenCode bridge requests advice only, not another profile's hooks.
+        parts.retain(|part| part.id == "ci-marks");
+    }
     let place = setting
         .account_places
         .get(profile_dir.to_string_lossy().as_ref())
@@ -190,6 +196,10 @@ async fn route(
                 Err(_) => Err("part timed out".into()),
             }
         };
+        // A quiet scan doesn't need an activity write on the edit path.
+        if part.id == "ci-marks" && result.as_ref().is_ok_and(|v| v == &json!({})) {
+            continue;
+        }
         let fault = result.as_ref().err();
         let last = json!({"at":at,"durationMs":started.elapsed().as_millis() as u64,"fault":fault,"event":event});
         if let Err(e) = settings::atomic(
@@ -239,6 +249,7 @@ async fn invoke(
                     found_keys_hook::try_run(&input)
                 }
                 "turn-end" => Ok(turn_end::run(&input)),
+                "ci-marks" => Ok(ci_marks::hook(&input, deadline)),
                 "account-rule" => account(&input, place.as_deref(), profile),
                 "loop-guard" => loop_guard(&input, &dir, profile),
                 "memory-brief" => {
