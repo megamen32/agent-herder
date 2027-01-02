@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn memory_cron_is_eligible_only_on_its_owner_profile() {
+    assert!(!allows_cron_on(NAME, Some("codex-local")));
+    assert!(!allows_cron_on(NAME, None));
+    assert!(allows_cron_on(NAME, Some(OWNER)));
+    assert!(allows_cron_on("daily-check", Some("codex-local")));
+}
+
+#[test]
 fn only_terminal_sessions_and_attributable_owner_prompts_supply_evidence() {
     let at = 1_798_600_000_000_u64;
     let mut row = json!({"status":"idle","lastActivity":at,"createdAt":at-5000,

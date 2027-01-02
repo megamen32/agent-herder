@@ -475,14 +475,14 @@ fn cron_automation_claim_survives_restart_and_fires_once() {
     drop(repository);
 
     let reopened = WorkflowRepository::open(path).unwrap();
-    let claimed = reopened.claim_due_cron(due).unwrap();
+    let claimed = reopened.claim_due_cron(due, |_| true).unwrap();
     assert_eq!(claimed.len(), 1);
     let occurrence = &claimed[0];
     assert_eq!(occurrence.automation_ref, automation.automation_ref);
     assert_eq!(occurrence.scheduled_at_ms, due);
     let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
     reopened.admit_cron(occurrence, &jobs, |_| Ok(cron_test_run(occurrence))).unwrap();
-    assert!(reopened.claim_due_cron(due).unwrap().is_empty());
+    assert!(reopened.claim_due_cron(due, |_| true).unwrap().is_empty());
 }
 
 #[test]

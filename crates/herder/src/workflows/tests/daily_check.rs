@@ -167,7 +167,8 @@ fn morning_using_reads(
                     assert_eq!(query["updated_since_ms"], at - DAY);
                     if query["state"] == "failed" && refused {
                         json!({"runs":[failed("job-1", "daily-check", at), failed("job-2", "gone-one-off", at),
-                             failed("job-3", "hand-out", at), failed("job-4", "hand-out", at)]})
+                             failed("job-3", "hand-out", at), failed("job-4", "hand-out", at),
+                             failed("wrong-owner", "memory-tidy-daily", at)]})
                     } else {
                         if query["state"] != "failed" {
                             assert_eq!(query["updated_until_ms"], at - 3_600_000);

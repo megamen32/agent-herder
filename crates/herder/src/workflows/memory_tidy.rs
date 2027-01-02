@@ -32,6 +32,10 @@ export default async function main() {
 }
 "#;
 
+pub(super) fn allows_cron_on(name: &str, owner: Option<&str>) -> bool {
+    name != NAME || owner == Some(OWNER)
+}
+
 pub(super) fn handles(tool: &str) -> bool {
     matches!(tool, PREPARE | APPLY)
 }

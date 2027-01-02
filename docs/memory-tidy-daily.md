@@ -3,7 +3,8 @@
 `memory-tidy-daily` is one durable saved workflow on `opencode-noticeplace-local`.
 The owner process saves it on first startup of the release, schedules it at
 03:15 UTC and respects a later manual disable or deletion. There is no separate
-scheduler or MCP tool. The operative source is the recipe in
+scheduler or MCP tool. Other profiles sharing the workflow store leave its cron
+slot for the OpenCode owner to admit. The operative source is the recipe in
 `crates/herder/src/workflows/memory_tidy.rs`.
 
 The Rust host reads registered sessions through Herder's normal scoped Fleet
