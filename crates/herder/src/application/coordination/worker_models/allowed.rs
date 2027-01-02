@@ -216,11 +216,37 @@ pub fn refused_model(models: &WorkerModels, topic: &str, model: &str) -> bool {
         .any(|(instance, _)| !takes(models, topic, instance, Some(model)))
 }
 
-/// The repository of a linked worktree, from the text of its `.git` file.
-fn main_repository(git_file: &str) -> Option<PathBuf> {
-    let git = git_file.trim().strip_prefix("gitdir:")?.trim();
+/// The repository of a linked worktree, from its absolute git directory.
+fn main_repository(git: &str) -> Option<PathBuf> {
     let (main, _) = git.split_once("/.git/worktrees/").or_else(|| git.split_once(".git/worktrees/"))?;
     Some(PathBuf::from(main)).filter(|path| path.is_absolute())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WorktreeGitDir {
+    Absolute(PathBuf),
+    NeedsCanonicalization(PathBuf),
+}
+
+/// Parse the .git file and anchor a relative gitdir at the directory containing it.
+fn worktree_git_dir(root: &Path, git_file: &str) -> Option<WorktreeGitDir> {
+    let git = Path::new(git_file.trim().strip_prefix("gitdir:")?.trim());
+    if git.is_absolute() {
+        Some(WorktreeGitDir::Absolute(git.to_path_buf()))
+    } else {
+        Some(WorktreeGitDir::NeedsCanonicalization(root.join(git)))
+    }
+}
+
+fn worktree_repository(root: &Path) -> Option<PathBuf> {
+    let git_file = std::fs::read_to_string(root.join(".git")).ok()?;
+    let git = match worktree_git_dir(root, &git_file)? {
+        WorktreeGitDir::Absolute(path) => path,
+        // Resolve the metadata directory before extracting the project path,
+        // including for linked worktrees of bare repositories.
+        WorktreeGitDir::NeedsCanonicalization(path) => path.canonicalize().ok()?,
+    };
+    main_repository(git.to_str()?)
 }
 
 /// The name of the repository behind the remote `origin`, from a git config.
@@ -237,7 +263,7 @@ fn origin(config: &str) -> Option<PathBuf> {
 pub fn paths(folder: &str) -> Vec<PathBuf> {
     let folder = PathBuf::from(folder);
     let root = folder.ancestors().find(|path| path.join(".git").exists());
-    let main = root.and_then(|root| std::fs::read_to_string(root.join(".git")).ok()).and_then(|text| main_repository(&text));
+    let main = root.and_then(worktree_repository);
     let config = main.as_deref().or(root).and_then(|main| std::fs::read_to_string(main.join(".git/config")).ok());
     let name = config.and_then(|text| origin(&text));
     [Some(folder), main, name].into_iter().flatten().collect()
@@ -393,11 +419,38 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_gitdir_is_anchored_at_each_worktree_root() {
+        use WorktreeGitDir::{Absolute, NeedsCanonicalization};
+
+        for (root, git_file, expected) in [
+            (
+                "/w/one",
+                " gitdir: ../films/.git/worktrees/one\n",
+                Some(NeedsCanonicalization("/w/one/../films/.git/worktrees/one".into())),
+            ),
+            (
+                "/w/elsewhere/two",
+                "gitdir: ../../films.git/worktrees/two\r\n",
+                Some(NeedsCanonicalization("/w/elsewhere/two/../../films.git/worktrees/two".into())),
+            ),
+            (
+                "/w/one",
+                "gitdir: /w/films/.git/worktrees/one",
+                Some(Absolute("/w/films/.git/worktrees/one".into())),
+            ),
+            ("/w/one", "not a gitdir", None),
+        ] {
+            assert_eq!(worktree_git_dir(Path::new(root), git_file), expected, "{git_file:?}");
+        }
+    }
+
+    #[test]
     fn a_worktree_names_its_repository() {
         for (text, expected) in [
-            ("gitdir: /w/broker/.git/worktrees/peers\n", Some("/w/broker")),
-            ("gitdir: /w/broker.git/worktrees/peers", Some("/w/broker")),
-            ("gitdir: ../.git/modules/x", None),
+            ("/w/broker/.git/worktrees/peers", Some("/w/broker")),
+            ("/w/broker.git/worktrees/peers", Some("/w/broker")),
+            ("../films/.git/worktrees/peers", None),
+            ("../.git/modules/x", None),
             ("", None),
         ] {
             assert_eq!(main_repository(text), expected.map(PathBuf::from), "{text}");
