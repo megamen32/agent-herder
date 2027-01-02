@@ -32,7 +32,7 @@ text = "Retire the TypeScript client in favor of the Rust OpenCode connection."
 [[mark]]
 kind = "no-new-use"
 id = "harness-name-in-http"
-count = 'HarnessKind::|"(codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent)"'
+count = 'HarnessKind::|(?:==|!=|=>|\bcase\s+|\bmatches!\(|\.includes\(|\.startsWith\()\s*["\x27](?:codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent|zai|deepseek)["\x27]|["\x27](?:codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent|zai|deepseek)["\x27]\s*=>'
 in = ["crates/herder-http/**"]
 to = "capabilities declared by the adapter"
 size = "M"
@@ -43,7 +43,7 @@ text = "Remove decisions by harness name; use the capability declared by the ada
 [[mark]]
 kind = "no-new-use"
 id = "harness-name-in-web-ui"
-count = 'HarnessKind::|"(codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent)"'
+count = 'HarnessKind::|(?:==|!=|=>|\bcase\s+|\bmatches!\(|\.includes\(|\.startsWith\()\s*["\x27](?:codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent|zai|deepseek)["\x27]|["\x27](?:codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent|zai|deepseek)["\x27]\s*=>'
 in = ["src/web-ui/**"]
 to = "capabilities declared by the adapter"
 size = "M"
