@@ -64,6 +64,7 @@ pub mod adapters {
     pub mod profiles;
     pub mod qoder;
     pub mod minimax_code {
+        pub mod archive;
         pub mod read;
     }
     pub mod acp_port;

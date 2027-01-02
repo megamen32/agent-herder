@@ -101,9 +101,9 @@ mod tests {
         assert!(row["session"].is_null());
         assert!(row["assigneeLink"].is_null());
 
-        let mut row = json!({});
+        let mut row = json!({"id":"g-other"});
         attach_session("https://herder.example", &mut row, "session:opaque");
-        assert_eq!(row, json!({"assigneeSessionRef":"session:opaque"}));
+        assert_eq!(row["assigneeSessionRef"], "session:opaque");
         assert_eq!(row["id"], "g-other");
         assert!(row["mark"].is_null());
         assert_ne!(row["thread"], "a");
