@@ -91,7 +91,7 @@ pub(super) fn after_cut(kind: &str, args: &Value) -> AfterCut {
     }
     let tool = args["tool"].as_str().unwrap_or_default();
     let repeats = match kind {
-        "git" => matches!(args["op"].as_str(), Some("pull" | "branches" | "diff")),
+        "git" => matches!(args["op"].as_str(), Some("pull" | "branches" | "diff" | "ci-observe" | "ci-fade")),
         "herder" => own_tool_repeats(tool, &args["args"]),
         "mcp" => args["target"].as_str().is_some_and(is_herder) && own_tool_repeats(tool, &args["args"]),
         // Its request key is the same in the second call, and the session's receipt answers for the first one.

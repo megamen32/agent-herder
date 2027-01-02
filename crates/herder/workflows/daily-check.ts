@@ -330,6 +330,8 @@ export default async function main() {
   if (waiting.length > told.length) told.push(`${waiting.length - told.length} more`);
   if (told.length) lines.push(`waiting: ${told.join('; ')}`);
   lines.push(...costLines);
+  try { lines.push(await git({op:'ci-fade', at:Number(await now())})); }
+  catch { lines.push('Затухание проверок: журнал недоступен; кандидатов нет.'); }
   // If the list failed, defer writes until open items can be checked again.
   if (!tasks) notes.push('Open items unavailable; filing deferred.');
   else for (const [key,detail] of Object.entries(faults)) {
