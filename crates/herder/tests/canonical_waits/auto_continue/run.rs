@@ -194,28 +194,28 @@ pub(super) async fn run(case: Case) {
             // Six checks in a row without a snapshot, but only seconds into the run: wait.
             for _ in 0..6 {
                 due();
-                watchdog.tick(&identity()).await;
+                watchdog.tick_on_wake(&identity()).await;
             }
             assert!(sent().is_empty(), "too soon after the run began");
             // The run has now lasted long enough: one continuation, not a question.
             o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.auto.blind_since',1) WHERE setting_key='session-auto' AND scope LIKE '%\"stall\"%'");
             due();
-            watchdog.tick(&identity()).await;
+            watchdog.tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1, "{case:?}");
             assert_eq!(sent()[0].1, "продолжай");
             assert!(requests().is_empty(), "no question to a person");
             due();
-            watchdog.tick(&identity()).await;
+            watchdog.tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1, "one blind continuation per run");
             return;
         }
-        watchdog.tick(&identity()).await;
+        watchdog.tick_on_wake(&identity()).await;
         assert_eq!(sent().len(), 1, "{case:?}");
         assert_eq!(sent()[0].1, "продолжай");
         return;
     }
     // The watchdog sees the turn run before it finishes.
-    tick().tick(&identity()).await;
+    tick().tick_on_wake(&identity()).await;
     *page.status.lock().unwrap() = "idle";
     due();
     if case == Case::Old {
@@ -231,11 +231,11 @@ pub(super) async fn run(case: Case) {
         });
         let watchdog = tick();
         for _ in 0..3 {
-            watchdog.tick(&identity()).await;
+            watchdog.tick_on_wake(&identity()).await;
         }
         holder.join().unwrap();
     } else {
-        tick().tick(&identity()).await;
+        tick().tick_on_wake(&identity()).await;
     }
     let continuations = match case {
         Case::Continue
@@ -282,11 +282,11 @@ pub(super) async fn run(case: Case) {
             assert_eq!(o.native.submits.load(Ordering::SeqCst), 2);
             *page.status.lock().unwrap() = "running";
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             *page.status.lock().unwrap() = "idle";
             answer("ГОТОВО: ✅ всё сделано");
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1, "nothing follows a completion report");
             let rows = readiness();
             assert_eq!(rows.len(), 1, "{rows:?}");
@@ -297,7 +297,7 @@ pub(super) async fn run(case: Case) {
         Case::Stalled => {
             for _ in 0..2 {
                 due();
-                tick().tick(&identity()).await;
+                tick().tick_on_wake(&identity()).await;
                 assert_eq!(sent().len(), 1);
                 let rows = readiness();
                 assert_eq!(rows.len(), 1);
@@ -319,7 +319,7 @@ pub(super) async fn run(case: Case) {
                 assert_eq!(rows, vec![("stop".to_owned(), "IDLE-gpt-oc-r1".to_owned())]);
                 assert!(sent().is_empty(), "a normal answer is not continued");
                 due();
-                tick().tick(&identity()).await;
+                tick().tick_on_wake(&identity()).await;
             }
             assert!(requests().is_empty());
         }
@@ -337,7 +337,7 @@ pub(super) async fn run(case: Case) {
             // A later look at the same input never replaces the settled result.
             answer("Что именно продолжить?");
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert!(sent().is_empty(), "nothing follows a finished answer");
             let detail: String = Connection::open(&o.store.db)
                 .unwrap()
@@ -350,7 +350,7 @@ pub(super) async fn run(case: Case) {
         Case::Unclear => {
             answer("Что именно продолжить?");
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1, "nothing follows");
             let rows: Vec<(String, String)> = Connection::open(&o.store.db)
                 .unwrap()
@@ -371,7 +371,7 @@ pub(super) async fn run(case: Case) {
         // The same failure again is no progress: on ChatGPT one «продолжай», then the parent is asked.
         Case::RepeatedFailure => {
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1);
             assert_eq!(readiness()[0].1, "ask");
         }
@@ -379,12 +379,12 @@ pub(super) async fn run(case: Case) {
         Case::Limit => {
             answer(&step("два"));
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 2);
             assert!(requests().is_empty());
             answer(&step("три"));
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 2);
             assert!(requests().is_empty());
             let rows = readiness();
@@ -397,12 +397,12 @@ pub(super) async fn run(case: Case) {
             assert_eq!(refused.len(), 1);
             assert!(sent().is_empty());
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1);
             assert_eq!(sent()[0].0, refused[0]);
             answer(&step("два"));
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 2);
             assert_ne!(sent()[1].0, refused[0]);
             assert!(requests().is_empty());
@@ -426,7 +426,7 @@ pub(super) async fn run(case: Case) {
                 let step = step(n);
                 answer(&step);
                 due();
-                tick().tick(&identity()).await;
+                tick().tick_on_wake(&identity()).await;
                 assert!(requests().is_empty(), "{step}");
             }
             assert_eq!(sent().len(), 4);
@@ -436,16 +436,16 @@ pub(super) async fn run(case: Case) {
         Case::GivesUp => {
             for attempt in 2..=8 {
                 due();
-                tick().tick(&identity()).await;
+                tick().tick_on_wake(&identity()).await;
                 assert_eq!(recording.refused.lock().unwrap().len(), attempt);
                 assert!(requests().is_empty(), "attempt {attempt}");
             }
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(recording.refused.lock().unwrap().len(), 8);
             assert!(requests().is_empty());
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert!(requests().is_empty());
             assert_eq!(recording.refused.lock().unwrap().len(), 8);
             assert!(sent().is_empty());
@@ -456,29 +456,29 @@ pub(super) async fn run(case: Case) {
             assert_eq!(refused.len(), 1);
             *mode.lock().unwrap() = Some("off");
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert!(sent().is_empty());
             *mode.lock().unwrap() = None;
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1);
             assert_eq!(sent()[0].0, refused[0]);
         }
         // Taken by the adapter without a receipt: neither ask nor resend.
         Case::LostAck => {
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1);
             assert!(requests().is_empty());
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert!(requests().is_empty());
             assert_eq!(sent().len(), 1);
         }
         // The acknowledgement is lost for good: the continuation stays unproven.
         Case::Unproven => {
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             // The lost acknowledgement never gets a receipt. Once the settling window is over the
             // watchdog goes on, binds the page to the message it shows, and the next answer is
             // continued by the ordinary path: no question to a person, one more «продолжай».
@@ -489,12 +489,12 @@ pub(super) async fn run(case: Case) {
                     "UPDATE intents SET updated_at='2000-01-01T00:00:00Z' WHERE state='unknown'",
                 );
                 due();
-                tick().tick(&identity()).await;
+                tick().tick_on_wake(&identity()).await;
             }
             assert!(readiness().is_empty());
             answer(&step("два"));
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             let auto = &auto_state();
             // The unproven continuation is let go and nobody is asked, however the page moves on.
             assert!(
@@ -509,14 +509,14 @@ pub(super) async fn run(case: Case) {
             assert!(requests().is_empty());
             deliver!("next");
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1);
         }
         // A claude.ai parent gets its run continued and one readiness record.
         Case::CloudParent => {
             answer("ГОТОВО: ✅ всё сделано");
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 1, "a completion report continues nothing");
             let rows = readiness();
             assert_eq!(rows.len(), 1, "{rows:?}");
@@ -533,7 +533,7 @@ pub(super) async fn run(case: Case) {
                 last_assistant: Some("ГОТОВО: ✅ всё сделано".into()),
             });
             due();
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(sent().len(), 0, "nothing continues a completion report");
             let rows = readiness();
             assert_eq!(rows.len(), 1, "{rows:?}");

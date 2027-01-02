@@ -113,6 +113,16 @@ use super::*;
             instance: &InstanceRef,
             native: &str,
         ) -> SessionAddress {
+            self.create_with_harness(principal, reference, instance, native, None)
+        }
+        pub(super) fn create_with_harness(
+            &self,
+            principal: &str,
+            reference: &str,
+            instance: &InstanceRef,
+            native: &str,
+            harness: Option<&str>,
+        ) -> SessionAddress {
             let address = SessionAddress {
                 instance: instance.clone(),
                 native_session_id: native.into(),
@@ -123,6 +133,10 @@ use super::*;
                 self.policy.generation.clone(),
             )
             .unwrap();
+            let authority = match harness {
+                Some(harness) => authority.with_owner_harness(harness),
+                None => authority,
+            };
             let grants = [Grant {
                 principal: PrincipalId(principal.into()),
                 action: Action::Write,
