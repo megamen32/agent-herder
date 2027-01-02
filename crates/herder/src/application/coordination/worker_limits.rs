@@ -633,6 +633,33 @@ mod start_tests {
     use super::*;
 
     #[test]
+    fn start_uses_cached_coding_ratings_for_fitting_unlimited_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        inputs::save(&dir.path().join(CACHE), &json!({"limits": {
+            "openrouter/vendor/d": {"remainingPercent": 25}
+        }}));
+        assert!(inputs::fresh(&dir.path().join(CACHE), TTL));
+        let models = super::super::worker_models::tidy(serde_json::from_value(json!({
+            "places": {
+                "low":{"instance":"oc","model":"openrouter/vendor/a"},
+                "high":{"instance":"oc","model":"openrouter/vendor/b"},
+                "finite":{"instance":"oc","model":"openrouter/vendor/c"},
+                "claimed":{"instance":"oc","model":"openrouter/vendor/d"}
+            },
+            "modelCapabilities": {
+                "low":{"quota":"unlimited"}, "high":{"quota":"unlimited"},
+                "claimed":{"quota":"unlimited"}
+            },
+            "codingRatingOverrides": {"vendor/a":70, "vendor/b":85, "vendor/d":99}
+        })).unwrap());
+        let (models, _, _) = for_start(&store, models, 0);
+        let mut places = ["finite", "low", "high", "claimed"].map(str::to_owned);
+        super::super::worker_models::unlimited::prioritize(&models, &mut places);
+        assert_eq!(places, ["high", "low", "finite", "claimed"]);
+    }
+
+    #[test]
     fn limits_are_kept_fresh_for_levels_and_for_numbers_per_account() {
         let place = json!({"A":{"instance":"oc","model":"p/a"}});
         for (settings, wanted) in [
