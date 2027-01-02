@@ -35,21 +35,23 @@ class IntegrationMacSelection(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value, encoding="utf-8")
 
-    def batch(self, name, text, *, marker=True, base=None):
+    def batch(self, name, text, *, marker=True, base=None, malformed=False):
         self.git("checkout", "-q", "--detach", self.base)
         self.write(name, text)
         self.git("add", ".")
         self.git("commit", "-qm", "member")
-        if marker:
+        if malformed:
+            body = MARKER + "{invalid"
+        elif marker:
             body = MARKER + json.dumps({"base": base or self.base, "group": [[1, self.git("rev-parse", "HEAD")]]})
         else:
             body = "not an integration manifest"
         self.git("commit", "-q", "--allow-empty", "-m", body)
         return self.git("rev-parse", "HEAD")
 
-    def select(self, head, *, ref="refs/heads/integration", event="push"):
+    def select(self, head, *, ref="refs/heads/integration", event="push", payload_ref=None):
         event_file = self.repo / ".git/event.json"
-        event_file.write_text(json.dumps({"ref": ref, "after": head, "before": self.base}))
+        event_file.write_text(json.dumps({"ref": payload_ref or ref, "after": head, "before": self.base}))
         env = dict(os.environ, GITHUB_EVENT_PATH=str(event_file), GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
         result = subprocess.run([sys.executable, str(SELECTOR)], cwd=self.repo, env=env,
                                 capture_output=True, text=True, check=True)
@@ -76,8 +78,15 @@ class IntegrationMacSelection(unittest.TestCase):
             with self.subTest(marker=marker, base=base):
                 head = self.batch("docs/guide.md", "changed\n", marker=marker, base=base)
                 self.assertEqual(self.select(head), ("true", "true", "true", "false", [ARM, INTEL]))
+        malformed = self.batch("docs/guide.md", "changed\n", malformed=True)
+        self.assertEqual(self.select(malformed), ("true", "true", "true", "false", [ARM, INTEL]))
+        # A valid commit ID that is not part of this candidate or main is not a base.
+        unrelated = self.batch("docs/other.md", "unrelated\n")
+        unrelated_base = self.batch("docs/guide.md", "changed\n", base=unrelated)
+        self.assertEqual(self.select(unrelated_base), ("true", "true", "true", "false", [ARM, INTEL]))
         head = self.batch("docs/guide.md", "changed again\n")
         self.assertNotEqual(head, self.base)
+        self.assertEqual(self.select(head, payload_ref="refs/heads/unrelated"), ("true", "true", "true", "true", [ARM, INTEL]))
         self.assertEqual(self.select(self.base), ("true", "true", "true", "false", [ARM, INTEL]))
 
     def test_main_and_release_remain_full_archive_builds(self):
