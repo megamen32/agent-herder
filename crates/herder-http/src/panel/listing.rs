@@ -314,8 +314,12 @@ impl Panel {
     pub(super) async fn listing(&self) -> Listing {
         let start = Instant::now();
         let sources = self.sources();
-        let local = futures_util::future::join_all(sources.iter().map(|s| s.observe(start)));
-        let (results, (rows, notes, held_neighbour_incomplete)) = tokio::join!(local, super::neighbour_rows::read());
+        let off = herder::application::switched_off::load();
+        let local = futures_util::future::join_all(
+            sources.iter().filter(|s| !off.instance(&s.instance)).map(|s| s.observe(start)),
+        );
+        let (results, (rows, notes, held_neighbour_incomplete)) =
+            tokio::join!(local, super::neighbour_rows::read(&off));
         let mut list = merge(results, Instant::now());
         list.rows.extend(rows);
         list.degraded.extend(notes);

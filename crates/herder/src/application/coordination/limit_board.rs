@@ -3,6 +3,7 @@
 //! the plan readings, the cached limits and `now` are arguments.
 use super::quota_targets::Targets;
 use crate::application::account_names::{Account, Names, identify};
+use crate::application::switched_off::SwitchedOff;
 use crate::domain::limit_period::{AHEAD_POINTS, mark, period, period_genitive, same_week, window_length};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -548,10 +549,19 @@ pub fn headline(subs: &[Value]) -> String {
     }
 }
 
-/// The answer of the page: every subscription and the line on top.
-pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], own: &Names, now: i64) -> Value {
-    let subs: Vec<Value> = entries(plans, limits, account_plans, names, own, now).into_iter().map(|(entry, _)| entry).collect();
-    json!({"headline":headline(&subs),"subscriptions":subs})
+/// The answer of the page: every subscription and the line on top. An account
+/// the owner switched off on the site is named apart, to switch it on again.
+pub fn board(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>, names: &[(String, i64)], own: &Names, off: &SwitchedOff, now: i64) -> Value {
+    finish_board(entries(plans, limits, account_plans, names, own, now)
+        .into_iter().map(|(entry, _)| entry).collect(), off)
+}
+
+/// The same account filter for both plain bars and rate/target-aware bars.
+fn finish_board(subs: Vec<Value>, off: &SwitchedOff) -> Value {
+    let (subs, gone): (Vec<_>, Vec<_>) = subs.into_iter()
+        .partition(|entry| !off.account(entry["accountId"].as_str().unwrap_or_default()));
+    let gone: Vec<Value> = gone.into_iter().map(|entry| json!({"id":entry["accountId"],"title":entry["title"],"account":entry["account"]})).collect();
+    json!({"headline":headline(&subs),"subscriptions":subs,"off":gone})
 }
 
 #[derive(Clone, Copy)]
@@ -572,11 +582,11 @@ pub struct WeeklyBoard<'a> {
 /// read evidence. Duplicate resolved account IDs cannot choose a rate.
 pub fn board_with_rates(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>,
     names: &[(String, i64)], own: &Names, now: i64, estimates: WeeklyEstimates<'_>) -> Value {
-    board_with_targets(plans, limits, account_plans, names, own, now, WeeklyBoard { estimates, targets: None })
+    board_with_targets(plans, limits, account_plans, names, own, now, WeeklyBoard { estimates, targets: None }, &SwitchedOff::default())
 }
 
 pub fn board_with_targets(plans: &Value, limits: &Value, account_plans: &BTreeMap<String, String>,
-    names: &[(String, i64)], own: &Names, now: i64, weekly: WeeklyBoard<'_>) -> Value {
+    names: &[(String, i64)], own: &Names, now: i64, weekly: WeeklyBoard<'_>, off: &SwitchedOff) -> Value {
     let mut subs: Vec<Value> = entries_with_rates(plans, limits, account_plans, names, own, now,
         Some(weekly)).into_iter().map(|(entry, _)| entry).collect();
     let mut counts = BTreeMap::new();
@@ -588,7 +598,7 @@ pub fn board_with_targets(plans: &Value, limits: &Value, account_plans: &BTreeMa
             if let Some(row) = sub.as_object_mut() { row.remove("left"); }
         }
     }
-    json!({"headline":headline(&subs),"subscriptions":subs})
+    finish_board(subs, off)
 }
 
 /// The length of a cached limit's week; a file from before it was kept means 7 days.

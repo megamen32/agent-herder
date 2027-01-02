@@ -57,9 +57,11 @@ pub(super) async fn directory(
     {
         return Err(invalid("inventory_cursor_invalid"));
     }
+    let off = herder::application::switched_off::load();
     let mut tasks = tokio::task::JoinSet::new();
     for (idx, peer) in peers.iter().enumerate() {
-        if query.get("hostId").is_some_and(|h| *h != peer.host)
+        if off.instance(&peer.instance)
+            || query.get("hostId").is_some_and(|h| *h != peer.host)
             || cursors
                 .as_ref()
                 .is_some_and(|c| !c.contains_key(&peer.host))
@@ -185,7 +187,11 @@ pub(super) async fn directory(
     Ok(Json(if inventory {
         json!({"hosts":hosts,"pages":pages,"scopeKey":scope})
     } else {
-        json!({"hosts":hosts,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,"sessionReadSupported":true})
+        let instances: std::collections::BTreeSet<_> = peers.iter()
+            .filter(|peer| !off.instance(&peer.instance))
+            .map(|peer| &peer.instance)
+            .collect();
+        json!({"hosts":hosts,"instanceRefs":instances,"complete":complete,"scopeKey":scope,"defaultHostId":fleet.local_host,"sessionReadSupported":true})
     }))
 }
 

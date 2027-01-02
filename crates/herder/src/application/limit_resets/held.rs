@@ -192,7 +192,7 @@ mod tests {
     fn week(plans: &Value, journal: &Journal, settings: &Settings, now: i64) -> Value {
         let mut plans = plans.clone();
         attach(&mut plans, Some(journal), settings, now);
-        limit_board::board(&plans, &Value::Null, &BTreeMap::new(), &[], &Names::default(), now)["subscriptions"][0]["windows"][0]
+        limit_board::board(&plans, &Value::Null, &BTreeMap::new(), &[], &Names::default(), &crate::application::switched_off::SwitchedOff::default(), now)["subscriptions"][0]["windows"][0]
             .clone()
     }
 

@@ -64,6 +64,8 @@ generated/*
 # data bin/herder_native_stdio/owner_native_opencode.rs: harness: "opencode".into(),
 # data bin/herder_opencode.rs: json!({"adapter":"rust-opencode","harness":"opencode","readOnly":false,"protocol":"v2","routes":{"sessionList":api.has_session_list,"sessionCreate":api.has_session_create,"eventStream":api.has_event_stream,"interrupt":true}}),
 # data bin/herder_opencode_read.rs: json!({"adapter":"rust-opencode-read","harness":"opencode","readOnly":true,"protocol":"v2","routes":{"sessionList":api.has_session_list,"sessionCreate":false,"eventStream":false}}),
+# The limits board names a GPT account `codex:…`, the hand-out settings name the same service `gpt/…`.
+# data application/coordination/worker_models/allowed.rs: let provider = if service == "gpt" { "codex" } else { service };
 # RAG default selection
 # data rag/mod.rs: "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
 # Shown product names of the plan providers, no branching on a harness.

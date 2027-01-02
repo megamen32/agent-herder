@@ -7,6 +7,7 @@ use crate::{
         limit_resets::Failure,
         plan_credentials::{self, Entry},
         router_quota::backend_id,
+        switched_off::SwitchedOff,
     },
 };
 use serde_json::Value;
@@ -206,22 +207,34 @@ fn zai_logins(own: Option<String>, routed: Vec<(String, String, Option<String>)>
 }
 
 /// The Claude profile folders herder knows; also listed on the sign-in page.
+/// A profile the owner switched off on the site is left out.
 pub(crate) fn claude_dirs() -> Vec<PathBuf> {
-    claude_folders(
+    let dirs = claude_folders(
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
-    )
+    );
+    shown(dirs, &crate::application::switched_off::load())
 }
 
-/// Pure: the folders named in the settings are the whole list, so that a profile
-/// left out of it is off; `~/.claude` stands in only when none is named.
+/// Pure: the folders of the profiles that are not switched off. The site
+/// knows a profile as `claude:<folder>`.
+fn shown(dirs: Vec<PathBuf>, off: &SwitchedOff) -> Vec<PathBuf> {
+    dirs.into_iter().filter(|dir| profile_is_on(dir, off)).collect()
+}
+
+/// Claude Web and the local CLI share the sign-in card's profile identity.
+pub(crate) fn profile_is_on(dir: &Path, off: &SwitchedOff) -> bool {
+    use crate::adapters::claude::signin::profile_id;
+    !off.account(&format!("claude:{}", profile_id(dir)))
+}
+
+/// Pure: named settings are the complete list; the home fallback is used only
+/// when no Claude folder was configured.
 fn claude_folders(listed: Option<&str>, single: Option<&str>, home: Option<&str>) -> Vec<PathBuf> {
     let named: Vec<PathBuf> = listed.unwrap_or_default().split(':').chain(single)
         .filter(|dir| !dir.is_empty()).map(PathBuf::from).collect();
-    if !named.is_empty() {
-        return named;
-    }
+    if !named.is_empty() { return named; }
     home.map(|home| PathBuf::from(home).join(".claude")).into_iter().collect()
 }
 
@@ -270,7 +283,8 @@ pub async fn logins(provider: &Provider) -> Vec<Login> {
     all.extend(omni);
     all.extend(zai_logins(plan_credentials::herder_glm_key(), routed));
     all.extend(minimax_login());
-    all
+    let off = crate::application::switched_off::load();
+    all.into_iter().filter(|login| !off.account(&format!("{}:{}", login.provider, login.id))).collect()
 }
 
 async fn listed_connections(
@@ -325,6 +339,18 @@ mod tests {
         ]}));
         let labels: Vec<_> = zai_logins(Some("k2".into()), rows).into_iter().map(|login| login.label).collect();
         assert_eq!(labels, ["Z.AI (OpenCode)", "Z.AI (OmniRoute 92e0c5d1)"]);
+    }
+
+    #[test]
+    fn a_switched_off_profile_is_not_a_folder_herder_knows() {
+        let dirs = || vec![PathBuf::from("/h/.claude"), PathBuf::from("/h/.claude-web"), PathBuf::from("/h/.claude-rc2")];
+        let names = |accounts: &[&str]| {
+            let off = SwitchedOff::read(Some(&json!({ "accounts": accounts })));
+            shown(dirs(), &off).iter().map(|dir| dir.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&[]), [".claude", ".claude-web", ".claude-rc2"]);
+        // The folder that is always added (`~/.claude`) leaves the same way as a listed one.
+        assert_eq!(names(&["claude:.claude", "claude:.claude-web2"]), [".claude-web", ".claude-rc2"]);
     }
 
     /// Only the end of the refresh token is a lost sign-in. An access token that

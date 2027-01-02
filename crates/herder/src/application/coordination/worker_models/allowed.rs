@@ -192,9 +192,26 @@ pub fn has_rules(models: &WorkerModels) -> bool {
     models.projects.values().any(|project| !project.only_accounts.is_empty() || !project.except_accounts.is_empty())
 }
 
+/// Whether the owner switched the place off on the site: its instance, or the
+/// account it runs on. The limits know an account as `provider:name` or
+/// `provider:key` (GPT is `codex` there), the settings as `service/name`.
+fn switched(models: &WorkerModels, instance: &str, account: Option<&str>) -> bool {
+    if models.switched_off.instance(instance) {
+        return true;
+    }
+    let Some((service, name)) = account.and_then(|account| account.split_once('/')) else { return false };
+    let provider = if service == "gpt" { "codex" } else { service };
+    let mut keys = std::iter::once(name).chain(models.accounts.get(name).into_iter().flatten().map(|(_, key)| key.as_str()).filter(|key| key.starts_with("key-")));
+    keys.any(|key| [provider, service].iter().any(|provider| models.switched_off.account(&format!("{provider}:{key}"))))
+}
+
 /// Whether the project takes this place of the hand-out.
 pub fn takes(models: &WorkerModels, topic: &str, instance: &str, model: Option<&str>) -> bool {
-    account(models, instance, model).is_none_or(|account| {
+    let account = account(models, instance, model);
+    if switched(models, instance, account.as_deref()) {
+        return false;
+    }
+    account.is_none_or(|account| {
         models.projects.iter().filter(|(name, project)| called(name, project, topic)).all(|(_, project)| permits(project, &account))
     })
 }
@@ -375,6 +392,62 @@ mod tests {
         let set = models();
         for (topic, place, expected) in [("video_watching", "maha-dot", false), ("film_tools", "maha-dot", false), ("video_watching", "pro100-dot", true), ("free", "maha-dot", true), ("new", "codex", true)] {
             assert_eq!(takes(&set, topic, place, None), expected, "{topic} {place}");
+        }
+    }
+
+    #[test]
+    fn a_switched_off_instance_or_account_takes_nothing() {
+        use crate::application::switched_off::SwitchedOff;
+        let with = |section: serde_json::Value| WorkerModels { switched_off: SwitchedOff::read(Some(&section)), ..models() };
+        for (place, model) in [("codex", None), ("maha-dot", None), ("oc", Some("pool/main/gpt-6")), ("oc", Some("pool/gpt-6")), ("claude-code", Some("opus"))] {
+            assert!(takes(&models(), "new", place, model), "{place} {model:?}");
+        }
+        // The site names an account as the limits do; the name of the settings counts too.
+        for account in ["codex:maha", "gpt:maha"] {
+            let set = with(json!({ "accounts": [account] }));
+            for (place, model) in [("codex", None), ("maha-dot", None), ("oc", Some("pool/main/gpt-6"))] {
+                assert!(!takes(&set, "new", place, model), "{account} {place} {model:?}");
+            }
+            for (place, model) in [("oc", Some("pool/gpt-6")), ("claude-code", Some("opus"))] {
+                assert!(takes(&set, "new", place, model), "{account} {place} {model:?}");
+            }
+        }
+        // A model prefix is not a key: only the exact quota key of an account names it.
+        assert!(takes(&with(json!({ "accounts": ["codex:main"] })), "new", "codex", None));
+        let glm = |off: &str| WorkerModels { switched_off: SwitchedOff::read(Some(&json!({ "accounts": [off] }))), ..super::super::tidy(serde_json::from_value(json!({
+            "accounts": { "glm-max": { "zai-coding-plan": "key-283" }, "glm-pro": { "zai-coding-plan": "key-cfc" } },
+            "accountPlaces": { "glm/glm-max": ["oc/zai-coding-plan/glm"], "glm/glm-pro": ["oc-pro/zai-coding-plan/glm"] },
+        })).unwrap()) };
+        assert!(!takes(&glm("glm:key-283"), "app", "oc", Some("zai-coding-plan/glm")));
+        assert!(takes(&glm("glm:key-283"), "app", "oc-pro", Some("zai-coding-plan/glm")));
+        // An instance leaves every route, whatever account it runs on.
+        let set = with(json!({ "instances": ["codex", "claude-code"] }));
+        assert!(!takes(&set, "new", "codex", None) && !takes(&set, "new", "claude-code", Some("opus")));
+        assert!(takes(&set, "new", "oc", Some("pool/main/gpt-6")));
+    }
+
+    #[test]
+    fn router_places_respect_runtime_switches() {
+        let routes = |off| {
+            let set = super::super::tidy(serde_json::from_value(json!({
+                "accountPlaces": {"gpt/maha": ["codex", "maha-dot"]},
+                "router": {"models": [{"instance": "codex"}, {"instance": "claude-code"},
+                    {"members": ["maha-dot", "other-dot"]}]}
+            })).unwrap());
+            super::super::router_route(&WorkerModels {
+                switched_off: crate::application::switched_off::SwitchedOff::read(Some(&off)),
+                ..set
+            }, "app").into_iter().map(|place| {
+                if place.instance.is_empty() { place.members.join(",") } else { place.instance }
+            }).collect::<Vec<_>>()
+        };
+        for (off, expected) in [
+            (json!({}), vec!["codex", "claude-code", "maha-dot,other-dot"]),
+            (json!({"instances": ["claude-code"]}), vec!["codex", "maha-dot,other-dot"]),
+            (json!({"accounts": ["codex:maha"]}), vec!["claude-code", "other-dot"]),
+            (json!({"instances": ["maha-dot", "other-dot"]}), vec!["codex", "claude-code"]),
+        ] {
+            assert_eq!(routes(off), expected);
         }
     }
 

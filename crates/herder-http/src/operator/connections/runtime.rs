@@ -1,4 +1,5 @@
 use super::{Error, Owner, error};
+use herder::application::switched_off::SwitchedOff;
 use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -238,6 +239,10 @@ fn update(
             }
         }
     }
+    if let Some(off) = fields.get("off") {
+        // Only the two lists as the site may write them; nothing else of the document moves.
+        after["off"] = SwitchedOff::checked(off).ok_or_else(invalid)?.to_value();
+    }
     let at: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
     after["changedAt"] = json!(at.to_rfc3339());
     after["changedBy"] = json!("owner");
@@ -322,6 +327,27 @@ mod tests {
     fn autopilot_view_without_section_is_unchanged() {
         for doc in [json!({"version": 1}), json!({"autopilot": "text"})] {
             assert_eq!(redact_view(doc.clone()), doc);
+        }
+    }
+
+    #[test]
+    fn a_switch_is_kept_as_the_site_wrote_it_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("harness-runtime-settings.json");
+        let off = json!({"accounts": ["claude:.claude-web", "codex:maha"], "instances": ["claude-code-local"]});
+        assert!(update(&path, "local", &HashMap::new(), &json!({"off": off})).is_ok());
+        let stored: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored.other["off"], off);
+        assert_eq!(redact_view(json!(stored))["off"], off);
+        let before = fs::read(&path).unwrap();
+        for wrong in [
+            json!({"off": {"accounts": "maha"}}),
+            json!({"off": {"accounts": ["a", "a"], "instances": []}}),
+            json!({"off": {"instances": ["x"], "robots": []}}),
+            json!({"off": {"accounts": [" padded"], "instances": []}}),
+        ] {
+            assert!(matches!(update(&path, "local", &HashMap::new(), &wrong), Err((StatusCode::BAD_REQUEST, _))), "{wrong}");
+            assert_eq!(fs::read(&path).unwrap(), before);
         }
     }
     #[test]

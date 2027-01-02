@@ -4,6 +4,7 @@
 //! here refuses an item.
 
 use super::channel::{Size, topic_for_workspace};
+use crate::application::switched_off::SwitchedOff;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -99,6 +100,10 @@ pub struct WorkerModels {
     /// `ranked` only.
     #[serde(skip)]
     pub standings: BTreeMap<String, pick::Standing>,
+    /// Accounts and instances the owner switched off on the site, read with
+    /// the file from the runtime settings; never written to it.
+    #[serde(skip)]
+    pub switched_off: SwitchedOff,
     /// Whether a letter of an agent in a project with bans to a member on a
     /// banned or unknown account or model waits for the owner's word
     /// (`mail_border`); a project may switch it off for itself.
@@ -222,7 +227,7 @@ impl Default for WorkerModels {
             (Size::M, list(&["ChatGPT Dot", "ChatGPT Instant", "GPT Astra", "GPT Luna", "GLM 5.4", "Claude Sonnet", "GPT Terra"])),
             (Size::L, list(&["GPT Astra", "MiniMax M4", "Claude Sonnet"])),
         ];
-        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), by_mark: true, parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), coding_rating_overrides: BTreeMap::new(), router: None, ladder: None, tried: BTreeMap::new(), standings: BTreeMap::new(), mail_asks_owner: true }
+        Self { planner: None, accounts: BTreeMap::new(), account_providers: BTreeMap::new(), account_places: BTreeMap::new(), account_parallel: BTreeMap::new(), archive_after_minutes: 0, off: Vec::new(), by_mark: true, parallel: default_parallel(), sizes: sizes.into(), projects: BTreeMap::new(), places: BTreeMap::new(), account_plans: BTreeMap::new(), plan_sizes: BTreeMap::new(), notes: BTreeMap::new(), coding_rating_overrides: BTreeMap::new(), router: None, ladder: None, tried: BTreeMap::new(), standings: BTreeMap::new(), mail_asks_owner: true, switched_off: SwitchedOff::default() }
     }
 }
 
@@ -308,7 +313,7 @@ pub fn tidy(models: WorkerModels) -> WorkerModels {
         known: ladder.known,
         models: ladder.models.into_iter().map(names).filter(|efforts| !efforts.is_empty()).collect(),
     }).filter(|ladder| !ladder.models.is_empty());
-    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), by_mark: models.by_mark, parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), coding_rating_overrides: models.coding_rating_overrides, router, ladder, tried: BTreeMap::new(), standings: BTreeMap::new(), mail_asks_owner: models.mail_asks_owner }
+    WorkerModels { planner: models.planner, accounts: models.accounts, account_providers: models.account_providers, account_places: models.account_places.into_iter().map(|(account, places)| (one_line(&account), names(places))).collect(), account_parallel: models.account_parallel, archive_after_minutes: models.archive_after_minutes, off: names(models.off), by_mark: models.by_mark, parallel: models.parallel.max(1), sizes, projects: projects.collect(), places: places.collect(), account_plans: models.account_plans, plan_sizes: models.plan_sizes, notes: notes(models.notes), coding_rating_overrides: models.coding_rating_overrides, router, ladder, tried: BTreeMap::new(), standings: BTreeMap::new(), mail_asks_owner: models.mail_asks_owner, switched_off: models.switched_off }
 }
 
 /// Whether a place runs on a GPT account: one that a `gpt/...` account names,
@@ -451,7 +456,15 @@ pub fn router_route(models: &WorkerModels, topic: &str) -> Vec<Place> {
     let Some(router) = &models.router else { return vec![]; };
     router.models.iter().flat_map(|model| match model {
         RouterModel::Name(name) => project_route(models, topic, std::slice::from_ref(name)),
-        RouterModel::Place(place) => vec![place.clone()],
+        RouterModel::Place(place) if !place.instance.is_empty() => {
+            allowed::takes(models, topic, &place.instance, place.model.as_deref())
+                .then(|| place.clone()).into_iter().collect()
+        }
+        RouterModel::Place(place) => {
+            let mut place = place.clone();
+            place.members.retain(|member| allowed::takes(models, topic, member, None));
+            if place.members.is_empty() { vec![] } else { vec![place] }
+        }
     }).collect()
 }
 
@@ -500,9 +513,8 @@ pub mod file {
         }
     }
 
-    /// The setting, and what is wrong with the file when the usual lists had
-    /// to stand in for all of it. Entries of a newer herder are no such fault.
-    pub fn read(store: &ChannelStore) -> (WorkerModels, Option<String>) {
+    /// The file as it is kept; a missing file is the usual setting.
+    fn stored(store: &ChannelStore) -> (WorkerModels, Option<String>) {
         let parsed = match fs::read(path(store)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Default::default(),
             Err(error) => Err(error.to_string()),
@@ -515,6 +527,14 @@ pub mod file {
             }
             Err(error) => (WorkerModels::default(), Some(error)),
         }
+    }
+
+    /// The setting, and what is wrong with the file when the usual lists had
+    /// to stand in for all of it. Entries of a newer herder are no such fault.
+    pub fn read(store: &ChannelStore) -> (WorkerModels, Option<String>) {
+        let (mut models, fault) = stored(store);
+        models.switched_off = crate::application::switched_off::load();
+        (models, fault)
     }
 
     pub fn write(store: &ChannelStore, models: WorkerModels) -> io::Result<WorkerModels> {

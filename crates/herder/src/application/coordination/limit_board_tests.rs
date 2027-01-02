@@ -136,11 +136,29 @@ fn every_named_key_is_listed_and_only_its_owner_sees_the_mail() {
         emails: BTreeMap::from([("glm/direct".into(), BTreeMap::from([("glm:key-1".into(), "me@mail.example".into())]))]),
         aliases: BTreeMap::from([("glm:key-1".into(), "Главный".into())]),
     };
-    let page = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, NOW);
+    let page = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, &SwitchedOff::default(), NOW);
     let rows: Vec<_> = page["subscriptions"].as_array().unwrap().iter().map(|s| (s["account"].as_str(), s["reason"].as_str())).collect();
     assert_eq!(rows, [(Some("Главный"), None), (Some("small"), Some("Ключ больше не подходит"))]);
     assert!(!page.to_string().contains('@'));
     assert_eq!(accounts(&plans, &[], &own, NOW)[0], json!({"id":"glm:key-1","title":"GLM","name":"big","alias":"Главный","email":"me@mail.example"}));
+}
+
+#[test]
+fn a_switched_off_account_leaves_the_bars_and_the_line_on_top() {
+    let plans = json!([{"provider":"codex","accounts":[
+        {"backend_id":"key-main","plan_type":"pro","windows":[{"window":"weekly","used_percent":96,"reset_at":NOW + DAY}]},
+        {"backend_id":"key-side","plan_type":"prolite","windows":[{"window":"weekly","used_percent":10,"reset_at":NOW + DAY}]}]}]);
+    let own = Names { aliases: BTreeMap::from([("codex:key-main".into(), "Главный".into())]), ..Names::default() };
+    let on = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, &SwitchedOff::default(), NOW);
+    assert_eq!(on["subscriptions"].as_array().unwrap().len(), 2);
+    assert!(on["headline"].as_str().unwrap().contains("Главный") && on["off"].as_array().unwrap().is_empty());
+    let off = SwitchedOff::read(Some(&json!({ "accounts": ["codex:key-main"] })));
+    let page = board(&plans, &Value::Null, &BTreeMap::new(), &[], &own, &off, NOW);
+    let rows: Vec<_> = page["subscriptions"].as_array().unwrap().iter().map(|s| s["accountId"].as_str().unwrap()).collect();
+    assert_eq!(rows, ["codex:key-side"]);
+    assert_eq!(page["off"], json!([{"id":"codex:key-main","title":"ChatGPT","account":"Главный"}]));
+    let line = page["headline"].as_str().unwrap();
+    assert!(!line.contains("Главный"));
 }
 
 #[test]
@@ -240,6 +258,35 @@ fn tokens_left_uses_only_week_and_exact_account_and_keeps_model_versions() {
     ]));
     assert!(subs.iter().filter(|s| s["accountId"] != "codex:maha")
         .all(|s| s.get("left").is_none()));
+}
+
+#[test]
+fn switched_off_accounts_leave_weekly_estimates_and_targets_of_other_accounts_intact() {
+    let source = plans();
+    let reading = read_weekly(&source, NOW);
+    let weeks = target_weeks(&source, NOW);
+    let targets = Targets::default();
+    let rates = json!([{"accountId":"codex:maha","models":[measured_rate("fixture-model",100.)]}]);
+    let weekly = WeeklyBoard {
+        estimates: WeeklyEstimates { rates: &rates, read: &reading, medium_costs: &Value::Null },
+        targets: Some((&targets, &weeks)),
+    };
+    let page = |off: &SwitchedOff| board_with_targets(&source, &limits(), &BTreeMap::new(),
+        &named(), &Names::default(), NOW, weekly, off);
+    let on = page(&SwitchedOff::default());
+    let rows = on["subscriptions"].as_array().unwrap();
+    let codex = rows.iter().find(|row| row["accountId"] == "codex:maha").unwrap();
+    assert_eq!(codex["left"], json!([{"model":"fixture-model","tokens":8000.}]));
+    assert_eq!(codex["windows"][1]["targetControl"]["canSet"], true);
+    let minimax = rows.iter().find(|row| row["title"] == "MiniMax").unwrap();
+    assert_eq!(minimax["windows"][1]["targetControl"]["canSet"], true);
+
+    let switched = page(&SwitchedOff::read(Some(&json!({"accounts":["codex:maha"]}))));
+    let expected: Vec<_> = rows.iter().filter(|row| row["accountId"] != "codex:maha").cloned().collect();
+    assert_eq!(switched["subscriptions"], json!(expected));
+    assert_eq!(switched["off"], json!([{"id":"codex:maha","title":"ChatGPT","account":"maha"}]));
+    assert_eq!(switched["headline"], headline(&expected));
+    assert_eq!(page(&SwitchedOff::default()), on);
 }
 
 #[test]

@@ -203,9 +203,11 @@ async fn subscriptions(store: Store, costs: ItemCosts) -> Answer {
         targets: targets.as_ref().map(|settings| (settings, &snapshot["quotaWeeks"])),
     };
     let mut board = limit_board::board_with_targets(&snapshot["plans"], &snapshot["limits"],
-        &models.account_plans, &names, &own, unix_now(), weekly);
+        &models.account_plans, &names, &own, unix_now(), weekly, &models.switched_off);
     board["checkedAt"] = snapshot["checkedAt"].clone();
-    board["modelRates"] = limit_board::named_rates(snapshot["modelRates"].clone(), &board["subscriptions"]);
+    // The measured rates of a switched-off account leave with its bars.
+    let rates: Vec<Value> = snapshot["modelRates"].as_array().into_iter().flatten().filter(|rate| !models.switched_off.account(rate["accountId"].as_str().unwrap_or_default())).cloned().collect();
+    board["modelRates"] = limit_board::named_rates(Value::Array(rates), &board["subscriptions"]);
     Ok(Json(board))
 }
 

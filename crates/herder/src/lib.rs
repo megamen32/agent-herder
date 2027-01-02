@@ -233,6 +233,7 @@ pub mod application {
     pub mod session_children;
     pub mod settings;
     pub mod started_by;
+    pub mod switched_off;
     pub mod target;
     pub mod target_gate;
     pub mod text_commands;

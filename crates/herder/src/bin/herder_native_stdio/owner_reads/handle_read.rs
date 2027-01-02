@@ -290,6 +290,9 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
         )
         .and_then(|mut value| {
             if value.get("code").is_some() { return Ok(value); }
+            if herder::application::switched_off::load().instance(&instance.instance_id) {
+                value["sessions"] = json!([]);
+            }
             let warning =
                 super::super::registry_archive::apply(policy, *archived == Some(true), &mut value);
             paginate_listing(

@@ -65,11 +65,13 @@ impl Owner {
         let value = self
             .discover("discover_instances", json!({"node_ref":self.host}))
             .await?;
+        let off = herder::application::switched_off::load();
         Ok(value["instances"]
             .as_array()
             .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid_inventory"))?
             .iter()
-            .filter(|i| i["node_ref"] == self.host.as_str())
+            .filter(|i| i["node_ref"] == self.host.as_str()
+                && off.shows_instance(i["instance_ref"].as_str()))
             .cloned()
             .collect())
     }

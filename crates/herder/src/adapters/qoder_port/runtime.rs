@@ -294,10 +294,20 @@ async fn serve_cli(claude: bool) -> io::Result<()> {
                 "stopSession" | "init" | "listModels" => Sessions::new(),
                 _ => state.sessions(&key, &external),
             };
-            if route == Route::Web || (route == Route::Both && !web.is_empty()) {
-                if !web.is_empty() {
+            let web_for_call = if claude && matches!(method, "listSessions" | "createSession") {
+                use crate::adapters::limit_resets::logins::profile_is_on;
+                let off = crate::application::switched_off::load();
+                if method == "listSessions" && !profile_is_on(&state.root, &off) {
+                    rows.clear();
+                }
+                web.iter().filter(|dir| profile_is_on(dir, &off)).cloned().collect()
+            } else {
+                web.clone()
+            };
+            if route == Route::Web || (route == Route::Both && !web_for_call.is_empty()) {
+                if !web_for_call.is_empty() {
                     let local = rows.into_values().map(|r| r.0).collect();
-                    let request = native::request(web.clone(), rpc, call, local);
+                    let request = native::request(web_for_call, rpc, call, local);
                     let slots = &web_slots;
                     // Its own deadlines start with its turn; the caller has one for the whole wait.
                     requests.push(async move {

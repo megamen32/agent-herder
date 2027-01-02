@@ -73,3 +73,8 @@
 .claude-signin .row-top { flex-wrap: wrap; }
 .claude-signin .row-top > .state { white-space: normal; }
 .claude-signin-code > .btn { justify-self: start; }
+
+/* «Выключить» / «Включить» beside an account or an instance, and the lines of them on the limits card */
+.switched-off { display: grid; gap: var(--space-3); }
+.switched-off-item { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
+.switched-off-list { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); font-size: var(--text-sm); }

@@ -6,6 +6,7 @@ import "./model-results.css";
 import { LimitBar, share, type LimitWindow } from "./quota-bar.js";
 import { QuotaTargetControls, type QuotaRequest } from "./quota-target.js";
 import { AccountOwner, accountMail, useAccountNames, type AccountName } from "./codex-quota-settings.js";
+import { SwitchButton, SwitchedOffLine, useSwitchedOff, type SwitchedOffTitle } from "./switched-off.js";
 export { LimitBar, resetText, type LimitMark, type LimitWindow } from "./quota-bar.js";
 export type ActivitySource={harness:'codex'|'opencode'|'zcode';state:'ready'|'unavailable'|'partial'|'pending';reason?:string};
 export type ActivityProgress={processed:number;total:number;harness:'codex'|'opencode'|'zcode'};
@@ -90,8 +91,8 @@ type ModelRate = {
 };
 /** One subscription of crates/herder/src/application/limit_rates.rs. `timeline`: pieces of [time, percent], cut at each reset. */
 export type AccountRates = { account: string; accountId?: string; title: string; steps: number; days: number; outsideUse: number; models: ModelRate[]; timeline?: Array<Array<[number, number]>> };
-/** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs). */
-export type LimitBoard = { headline: string; subscriptions: Subscription[]; modelRates?: AccountRates[]; checkedAt?: string | null };
+/** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs); `off`: the accounts switched off on the site. */
+export type LimitBoard = { headline: string; subscriptions: Subscription[]; off?: SwitchedOffTitle[]; modelRates?: AccountRates[]; checkedAt?: string | null };
 
 export const subscriptionName = (s: Pick<Subscription, "title" | "account">): string => s.account ? `${s.title} · ${s.account}` : s.title;
 
@@ -219,8 +220,8 @@ export function LimitPeekBody({ board, accounts = [], now = new Date() }: { boar
 
 const boardStore: { board?: LimitBoard | null; at: number; reading: boolean; tell: Set<() => void> } = { at: 0, reading: false, tell: new Set() };
 /** One reading for every ring on the page; the server itself reads the plans at most every 3 minutes. */
-function readBoard() {
-  if (boardStore.reading || Date.now() - boardStore.at < 60_000) return;
+function readBoard(again = false) {
+  if (boardStore.reading || (!again && Date.now() - boardStore.at < 60_000)) return;
   boardStore.reading = true;
   void getJson<LimitBoard>("/api/settings/worker-models/subscriptions")
     .then(data => Array.isArray(data?.subscriptions) ? data : undefined, () => undefined)
@@ -231,11 +232,13 @@ function readBoard() {
     });
 }
 function useLimitBoard() {
+  const off = useSwitchedOff();
   React.useEffect(() => {
-    readBoard();
+    // A switch on the site reads the board again, so a switched-off account leaves the rings at once.
+    readBoard(true);
     const timer = setInterval(() => { if (!document.hidden) readBoard(); }, 180_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [off]);
   return React.useSyncExternalStore(tell => { boardStore.tell.add(tell); return () => boardStore.tell.delete(tell); }, () => boardStore.board, () => undefined);
 }
 
@@ -285,7 +288,7 @@ export function LimitRing({ model }: { model?: string }) {
 export function SubscriptionLimits({ request }: { request: QuotaRequest }) {
   const [board, setBoard] = React.useState<LimitBoard | null>();
   const [saved, setSaved] = React.useState(0);
-  const accounts = useAccountNames();
+  const accounts = useAccountNames(), off = useSwitchedOff();
   React.useEffect(() => {
     let active = true;
     const load = () => request<LimitBoard>("/api/settings/worker-models/subscriptions")
@@ -295,15 +298,16 @@ export function SubscriptionLimits({ request }: { request: QuotaRequest }) {
     // The server reads the plans at most every 3 minutes.
     const timer = setInterval(() => { void load(); }, 180_000);
     return () => { active = false; clearInterval(timer); };
-  }, [request, saved]);
+  }, [request, saved, off]);
   return <section className="card limit-board">
     <h2 className="section-title">Подписки</h2>
+    <SwitchedOffLine titles={board?.off} />
     {board === undefined ? <p role="status">Читаю лимиты подписок…</p>
       : !board ? <p className="empty">Лимиты подписок сейчас не прочитать. Страница попробует снова через 3 минуты.</p>
       : <>
         <p className="limit-headline">{board.headline}</p>
         {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
-          <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
+          <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}{s.accountId && <SwitchButton kind="account" id={s.accountId} />}</div>
           <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={() => setSaved(count => count + 1)} />
           {s.known && s.windows.length ? s.windows.map(w => <React.Fragment key={w.name}><LimitBar window={w} />{w.targetControl && <QuotaTargetControls target={w.targetControl} request={request} onSaved={() => setSaved(count => count + 1)} />}</React.Fragment>) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
         </div>)}
