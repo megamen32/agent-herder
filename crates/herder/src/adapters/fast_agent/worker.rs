@@ -206,6 +206,58 @@ fn usage(trace: &Value, session: &Value, spec: &str) -> Option<Value> {
     )
 }
 
+/// Where OpenCode keeps the key of a coding plan.
+#[derive(Debug, PartialEq)]
+enum KeyAt {
+    /// A file in OpenCode's config folder, one per account.
+    File(String),
+    /// The database of OpenCode, by the provider's name.
+    Database(&'static str),
+}
+
+/// The variable a model overlay reads its key from, for a model of a coding plan.
+fn plan_key(spec: &str) -> Option<(String, KeyAt)> {
+    let (provider, model) = spec.split_once('/')?;
+    if provider == "minimax-coding-plan" {
+        return Some(("HERDER_MINIMAX_API_KEY".into(), KeyAt::Database("minimax")));
+    }
+    let account = provider.strip_prefix("zai-coding-plan-herder-")?;
+    let plain = !account.is_empty()
+        && account.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (plain && model.split('/').next() == Some(account)).then(|| {
+        let name = account.to_ascii_uppercase().replace('-', "_");
+        (format!("HERDER_{name}_API_KEY"), KeyAt::File(format!("{account}.key")))
+    })
+}
+
+#[test]
+fn only_a_coding_plan_model_asks_for_a_key() {
+    assert_eq!(
+        plan_key("zai-coding-plan-herder-side-two/side-two/glm-x"),
+        Some(("HERDER_SIDE_TWO_API_KEY".into(), KeyAt::File("side-two.key".into())))
+    );
+    assert_eq!(
+        plan_key("minimax-coding-plan/Model-1"),
+        Some(("HERDER_MINIMAX_API_KEY".into(), KeyAt::Database("minimax")))
+    );
+    for spec in ["opencodex/side/gpt-x", "zai-coding-plan-herder-../../glm-x", "zai-coding-plan-herder-a/b/glm-x", "glm-x"] {
+        assert_eq!(plan_key(spec), None, "{spec}");
+    }
+}
+
+fn read_key(at: &KeyAt) -> Option<String> {
+    let key = match at {
+        KeyAt::File(name) => {
+            let home = PathBuf::from(env::var_os("HOME")?);
+            fs::read_to_string(home.join(".config/opencode").join(name)).ok()?
+        }
+        KeyAt::Database(provider) => {
+            crate::adapters::opencode_auth::read(provider, |path| fs::read(path).ok())?
+        }
+    };
+    Some(key.trim().to_owned()).filter(|key| !key.is_empty())
+}
+
 fn load(path: &Path) -> io::Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
@@ -254,6 +306,15 @@ fn execute(
         .arg(prompt.path());
     if let Some(id) = previous {
         cmd.args(["--resume", id]);
+    }
+    // Only this run, and only the plan it asks for.
+    if let Some((variable, at)) = plan_key(spec) {
+        let Some(key) = read_key(&at) else {
+            return Ok(Outcome::Failed(
+                "OpenCode keeps no key for this coding plan on this machine".into(),
+            ));
+        };
+        cmd.env(variable, key);
     }
     let mut child = cmd
         .process_group(0)

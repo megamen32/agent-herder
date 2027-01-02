@@ -51,6 +51,6 @@ connection:
   api_key_env: HERDER_MINIMAX_API_KEY
 ```
 
-Point `FAST_AGENT_BIN` at a launcher that runs `exec python3 .../deploy/fast-agent/plan_keys.py /path/to/fast-agent "$@"`. It gives a run the key of the plan it asks for, from where OpenCode keeps it. The run's own commands can read that key, as they can read any key FastAgent itself uses. Usage is recorded under the plan's provider, so job costs count it on that plan. To let an account restriction of a project apply, add the instance and provider to `accountPlaces`. **Undo:** set `instance` of the place back in the worker settings.
+The worker gives a run the key of the plan its model asks for, from where OpenCode keeps it: `HERDER_<ACCOUNT>_API_KEY` from `~/.config/opencode/<account>.key` for `zai-coding-plan-herder-<account>/<account>/<model>`, and `HERDER_MINIMAX_API_KEY` from OpenCode's database for `minimax-coding-plan/<model>`. The run's own commands can read that key, as they can read any key FastAgent itself uses. Usage is recorded under the plan's provider, so job costs count it on that plan. To let an account restriction of a project apply, add the instance and provider to `accountPlaces`. **Undo:** set `instance` of the place back in the worker settings.
 
 **Undo:** remove the places, let active turns finish or stop them, then unregister `fast-agent-local`. Keep both directories for recovery. For older native histories, select `kind: fast-agent-archive` on a separate read-only profile with `FAST_AGENT_HOME` pointing at the old home.
