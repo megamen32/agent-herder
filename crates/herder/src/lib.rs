@@ -42,6 +42,7 @@ pub mod adapters {
     pub mod quota_envelope;
     pub mod plan_pool;
     pub mod quota_providers;
+    pub mod session_record;
     pub mod skill_review;
     #[cfg(unix)]
     pub mod worker_accounts;
@@ -62,6 +63,7 @@ pub mod adapters {
     pub mod profiles;
     pub mod qoder;
     pub mod minimax_code {
+        pub mod archive;
         pub mod read;
     }
     pub mod acp_port;
@@ -77,6 +79,7 @@ pub mod adapters {
         #[cfg(target_os = "linux")]
         pub mod isolated_worker;
         pub mod read;
+        pub(crate) mod rollout_watch;
     }
     pub mod harness_files;
     pub(crate) mod skill_scope;
@@ -220,6 +223,7 @@ pub mod application {
     pub mod project_release_bridge;
     #[cfg(unix)]
     pub mod provider_failure;
+    pub mod read_cache;
     pub mod recent;
     pub mod reconcile;
     pub mod resource;

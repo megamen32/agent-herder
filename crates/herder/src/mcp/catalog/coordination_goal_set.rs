@@ -35,6 +35,8 @@ pub(super) struct GoalSet {
     title: Option<String>,
     /// Shared item: hand it to this member. Empty string: to nobody.
     assignee: Option<String>,
+    /// The owner's word, in quotes, that lets a held assignee through.
+    owner_said: Option<String>,
     /// Shared item: it waits for the owner. Pass question instead, it says for
     /// what; without one only the project's coordinator hears of it.
     needs_owner: Option<bool>,
@@ -52,6 +54,9 @@ pub(super) struct GoalSet {
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
     due: Option<String>,
+    /// Reserved for the hand-out: `due` is its own look-again time and is
+    /// discarded when the item is explicitly opened for work again without a due.
+    due_for_hand_out: Option<bool>,
     /// Shared item: ids to close first. Until then nobody is asked to do it;
     /// then its assignee gets a letter with their results. Name only items
     /// whose result it needs or that touch the same files.

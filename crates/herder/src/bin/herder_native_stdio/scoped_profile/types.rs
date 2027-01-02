@@ -1,4 +1,4 @@
-use super::{adapter, Reader, THREAD_OWNER};
+use super::{adapter, THREAD_OWNER};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -57,6 +57,8 @@ pub struct OwnerProfile {
     pub kind: String,
     #[serde(default)]
     pub ahap_script: Option<PathBuf>,
+    /// Literal argv for a protected, direct AHAP executable (even `[]` opts in).
+    pub ahap_args: Option<Vec<String>>,
     #[serde(default)]
     pub ahap_base_url: Option<String>,
     #[serde(default)]
@@ -85,10 +87,6 @@ pub(super) fn owner_request_limit<'de, D: serde::Deserializer<'de>>(
     Ok(herder::mcp::limits::resolve_limit(Some(&value.to_string()), default_owner_request_limit(), 1, herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT))
 }
 impl OwnerProfile {
-    pub fn is_extra_harness(&self) -> bool {
-        adapter(&self.kind).reader != Reader::None
-    }
-
     /// The writer lease this adapter's runner declares; `None` when it writes without one.
     pub fn lease_writer(&self) -> Option<super::super::owner_enroll::profiles::LeaseWriter> {
         adapter(&self.kind).lease_writer
@@ -97,6 +95,7 @@ impl OwnerProfile {
     /// The protected profile has already selected and validated the child.
     pub fn has_ahap_runner(&self) -> bool {
         self.ahap_script.is_some()
+            || self.ahap_args.is_some()
             || adapter(&self.kind).browser
             || adapter(&self.kind).native_runner
             || adapter(&self.kind).lease_writer.is_some()

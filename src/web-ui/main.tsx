@@ -10,10 +10,10 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { SESSION_LIST_REFRESH_MS, sessionListRefreshDelay, sessionKey, sessionTurnLinkFromHash, selectionAfterSessionRefresh, type SessionListSession, type SessionListSettings } from "./session-list.js";
 import { CodexQuotaSettings } from "./codex-quota-settings.js";
-import { ClaudeSigninPanel, JobCosts, QuotaPanel, StatisticsView, SubscriptionLimits, useStatistics } from "./quota-panel.js";
+import { ClaudeSigninPanel, JobCosts, QuotaPanel, StatisticsView, SubscriptionLimits, useStatistics } from "./quota-panel.js"; import { ClaudeCoveragePanel } from "./claude-web-coverage.js";
 import { JobsView, useJobs, type HerderJob } from "./scheduled-tasks.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
-import { AppErrorBoundary, ProgressScreen, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalDetails, retainLocalDetailTail, canAdoptLocalDetailScope, readAdoptedLocalPrefix, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
+import { AppErrorBoundary, DetailsReadGate, detailsHostId, nextListSettings, sameLocalDetail, mergeLocalDetailTail, readCachedLocalCopy, retainLocalDetailTail, canAdoptLocalDetailScope, cacheableLocalDetails, cacheableChatPage, type SessionDetails } from "./session-metadata.js"; import { AutopilotChoiceStatus } from "./state-separation-rows.js";
 import { useServiceTierControl } from "./service-tier-control.js";
 import { parseComposerGoal, supportsComposerGoal, composerGoalDecision, prefillComposerGoal } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip, decodeReadonlyPermissionMode } from "./native-permission.js";
@@ -23,11 +23,10 @@ import { pausesDetailPolling } from "./session-error-text.js";
 import { AutomationSettingsDialog, useAutomationSettings, AUTOPILOT_HARNESS_LABELS, AUTOCONTINUE_HARNESSES, type AutopilotHarness } from "./harness-automation-settings.js";
 import "./tokens.css"; import "./styles.css"; import "./statistics-page.css"; import "./jobs-schedule.css";
 import "./codex-theme.css";
-import "./interface-polish.css"; import "./projects-screen.css";
-import { ResourcesPage } from "./resources/page.js";
-import { HumanQuestionInbox } from "./human-question-inbox.js";
+import "./interface-polish.css";
+import "./projects-screen.css";
+import { WorkSectionView } from "./work-section-view.js";
 import { CodexNavigation, createApi, PageFrame, SECTIONS, phoneMenuSections, legacyPagePath, pageFromLocation, pageFromSearch, pagePath, readProblem, screensOf, sectionOfPage, type HerderPage } from "./codex-navigation.js";
-import { LogsConsole } from "./logs-console.js";
 import "./chat-empty.css";
 import {useFleetDirectory} from './fleet/use-directory.js';
 import {isFleetSessionLink,localSessionReadKey} from './session-list.js'; import {sessionReference,useSessionReference} from './session-reference.js';
@@ -38,14 +37,13 @@ import {type SessionStatusFilter, listStillComing, shouldClearSelection} from '.
 import {useSessionFacts} from './use-session-facts.js';
 import {initialPanelLayout, isEmbeddedLhc, writePanelLayout, type PanelLayout} from './ui-layout.js';
 import {HistoryRoleWarning,RemoteSessionView,TranscriptRequestOwner,fetchIntegratorTranscriptPage,firstEventIndexForTurn,integratorEventDisplay,localTranscriptAddressFor,mergeTranscriptPageIfCurrent,transcriptForAddress,transcriptValueIfCurrent,type TranscriptUpdate,type TranscriptView} from './fleet/RemoteSessionView.js';
-import {SessionViewCache,indexedViewCacheStore,readViewCacheSettings,writeViewCacheSettings,type ViewCacheSettings} from './fleet/view-cache.js';
+import {SessionViewCache,indexedViewCacheStore,readViewCacheSettings,writeViewCacheSettings,storedCopyLabel,useCacheIdentity,useStoredList,type CacheIdentity,type ViewCacheSettings} from './fleet/FleetCabinet.js';
 import type {MeshAddress} from '../mesh/protocol.js';
 import { FleetCabinet } from "./fleet/FleetCabinet.js";
 import { RagSearchView } from "./rag-search-view.js";
-import { WorkflowScreen } from "./workflow-screen.js";
 import { shouldRestoreSessionLink } from "./workflow-policy.js";
 import { isLongVisibleMessage, readCollapseLongMessages, writeCollapseLongMessages } from "./message-collapse.js";
-import { ChatRead, waitingQuestion, turnRows, chatParts, activitySummary, MessageActivityRows, MessageAttachment, visibleMessageAttachment, groupMessagePartSegments } from "./message-activity.js";
+import { ChatRead, readingMarker, useReadingAnchor, waitingQuestion, turnRows, chatParts, activitySummary, MessageActivityRows, MessageAttachment, visibleMessageAttachment, groupMessagePartSegments } from "./message-activity.js";
 import { groupSessionMessages, joinAssistantTurnMessages } from "./message-groups.js";
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
@@ -231,7 +229,8 @@ function ServiceNote({ label, message }: { label: string; message: SessionMessag
   </div>;
 }
 
-function App() {
+type ViewSettings = {viewCache:SessionViewCache;identity?:CacheIdentity;viewCacheSettings:ViewCacheSettings;setViewCacheSettings:(settings:ViewCacheSettings)=>void};
+function App({viewCache,identity,viewCacheSettings,setViewCacheSettings}:ViewSettings) {
   const [listSettings, setListSettings] = React.useState<SessionListSettings>(() => readSessionListSettings(window.localStorage));
   React.useEffect(() => { writeSessionListSettings(window.localStorage, listSettings); }, [listSettings]);
   // Срез и среда живут в раскладке панели и в настройках списка. Здесь они
@@ -244,16 +243,13 @@ function App() {
   const activity=useActiveActivity();
   const sessionPins = useSessionPins(directory.scope);
   const [remoteSelection,setRemoteSelection]=React.useState<MeshAddress>();
-  const [viewCacheSettings,setViewCacheSettings]=React.useState(()=>readViewCacheSettings(window.localStorage));
-  const cacheSettingsRef=React.useRef(viewCacheSettings);cacheSettingsRef.current=viewCacheSettings;
-  const viewCache=React.useRef(new SessionViewCache(indexedViewCacheStore(),()=>cacheSettingsRef.current)).current;
-  const [cacheEpoch,setCacheEpoch]=React.useState(0);
+  const copyScope=identity?.scope??'', cacheHost=identity?.localHostId??'', [cacheEpoch,setCacheEpoch]=React.useState(0);
+  const [copyTime,setCopyTime]=React.useState<number>();
   const [detailsVerified,setDetailsVerified]=React.useState(false);
   const [detailsFullVerified,setDetailsFullVerified]=React.useState(false);
   const scopeRef=React.useRef({scope:directory.scope,hostId:directory.localHostId});
-  React.useEffect(()=>{const prior=scopeRef.current;scopeRef.current={scope:directory.scope,hostId:directory.localHostId};if(prior.scope!==directory.scope){const exactLocal=canAdoptLocalDetailScope(details,linkedLocalKey,directory.localHostId,prior.hostId,detailPin.current,!prior.scope&&detailsVerified&&!cachedDetails&&!detailsError&&!remoteSelection);if(detailsReadGateRef.current.adoptInitialScope(directory.scope,linkedLocalKey,selectionRevision,exactLocal))return;detailsReadGateRef.current.invalidate();setDetails(null);setDetailsVerified(false);setDetailsFullVerified(false);setCachedDetails(false);}},[directory.scope,directory.localHostId]);
+  React.useEffect(()=>{const prior=scopeRef.current;scopeRef.current={scope:directory.scope,hostId:directory.localHostId};if(prior.scope!==directory.scope){const identityRoute=Boolean(copyScope&&cacheHost===directory.localHostId&&linkedLocalKey&&(!detailPin.current||detailPin.current.key!==linkedLocalKey||detailPin.current.hostId===cacheHost)), exactLocal=identityRoute||canAdoptLocalDetailScope(details,linkedLocalKey,directory.localHostId,prior.hostId,detailPin.current,!prior.scope&&detailsVerified&&!cachedDetails&&!detailsError&&!remoteSelection);if(detailsReadGateRef.current.adoptInitialScope(directory.scope,linkedLocalKey,selectionRevision,exactLocal))return;detailsReadGateRef.current.invalidate();setDetails(null);setDetailsVerified(false);setDetailsFullVerified(false);setCachedDetails(false);}},[directory.scope,directory.localHostId]);
   const [cachedDetails,setCachedDetails]=React.useState(false);
-  React.useEffect(()=>{void viewCache.prune();},[viewCache]);
   const changeCacheSettings=(next:ViewCacheSettings)=>{setViewCacheSettings(next);try{writeViewCacheSettings(window.localStorage,next);}catch{}void viewCache.prune();};
   const [sessions, setSessions] = React.useState<HerderSession[]>([]);
   const sessionCatalogRef = React.useRef(sessions);
@@ -284,10 +280,10 @@ function App() {
   const [detailsError, setDetailsError] = React.useState<string>();
   const linkedKey=externalSessionLink?(deepLinkKey??activeKey):(activeKey?.startsWith('mesh:')?activeKey:undefined);
   const linkedHost=linkedKey && pinnedHost(detailPin.current,linkedKey,directory.scope);
-  const linkedResolution=React.useMemo(()=>linkedKey?resolveAddressLink(linkedKey,linkedHost,directory.rows.map(row=>row.address),directory.localHostId,!directory.pending&&!directory.partial&&!directory.more,detailsVerified&&details?.session?[...sessions,details.session]:sessions):undefined,[linkedKey,linkedHost,directory.rows,directory.localHostId,directory.pending,directory.partial,directory.more,sessions,detailsVerified,details?.session]);
+  const linkedResolution=React.useMemo(()=>linkedKey?resolveAddressLink(linkedKey,linkedHost,directory.rows.map(row=>row.address),identity?.localHostId||directory.localHostId,!directory.pending&&!directory.partial&&!directory.more,detailsVerified&&details?.session?[...sessions,details.session]:sessions):undefined,[linkedKey,linkedHost,directory.rows,directory.localHostId,identity?.localHostId,directory.pending,directory.partial,directory.more,sessions,detailsVerified,details?.session]);
   const linkedLocalKey=sessionReference(activeKey)?undefined:localSessionReadKey(linkedKey??activeKey,linkedResolution);
   const detailsReadGateRef = React.useRef(new DetailsReadGate());
-  const [mobileView, setMobileView] = React.useState<"sessions" | "chat">(() => readPage() !== "chat" || readSessionFromHash() ? "chat" : "sessions");
+  const [mobileView, setMobileView] = React.useState<"sessions" | "chat">(() => readPage() !== "chat" || /^#\/session(?:\/|$)/.test(window.location.hash) || readSessionFromHash() ? "chat" : "sessions");
   // На телефоне панель открывается тем, чем владелец закончил: открытая
   // сессия — это чат, а не список, который пришлось бы искать заново.
   const mobileStartRef = React.useRef(false);
@@ -339,11 +335,11 @@ function App() {
   const [workSection, setWorkSection] = React.useState<WorkSection>(() => screensOf(readPage()).work);
   const [showQuota, setShowQuota] = React.useState(() => readPage() === "quota");
   const [showSearch, setShowSearch] = React.useState(() => readPage() === "search");
-  const [showProjects, setShowProjects] = React.useState(() => ["projects","settings","harnesses","hooks"].includes(readPage()));
+  const [showProjects, setShowProjects] = React.useState(() => screensOf(readPage()).settingsTab !== undefined);
   // The screen of the settings has two tabs: the settings of the herder
   // and the models of the projects. The second tab belongs to the
   // Projects contour; the herder only gives it a place.
-  const [settingsTab, setSettingsTab] = React.useState<"settings" | "harnesses" | "projects" | "hooks">(() => readPage() === "projects" ? "projects" : readPage() === "harnesses" ? "harnesses" : readPage() === "hooks" ? "hooks" : "settings");
+  const [settingsTab, setSettingsTab] = React.useState(() => screensOf(readPage()).settingsTab ?? "settings");
   const [advancedSearchQuery, setAdvancedSearchQuery] = React.useState<string | undefined>(() => new URLSearchParams(window.location.search).get("q") || undefined);
   const consumeAdvancedSearchInitialQuery = React.useCallback(() => setAdvancedSearchQuery(undefined), []);
   const [showFleet, setShowFleet] = React.useState(() => readPage() === "machines");
@@ -495,34 +491,35 @@ function App() {
   const [chatMenuOpen, setChatMenuOpen] = React.useState(false);
   const [showScrollToLatest, setShowScrollToLatest] = React.useState(false);
   const chatScrollRef = React.useRef<HTMLDivElement>(null);
-  const shouldFollowRef = React.useRef(true);
+  const shouldFollowRef = React.useRef(true), captureReading=React.useRef(()=>{});
   const [chatPage,setChatPage]=React.useState<ChatPage>();
   const [chatError,setChatError]=React.useState("");
   const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch,startedBy:sessionSearch.trim()?"":listSettings.startedBy??"mine"});
   for(const pin of sessionPins.pins)params.append("pin",pin);
   const query=params.toString();
-  const question=React.useRef(query);
-  question.current=query;
-  const chatPageRef=React.useRef<{key:string;page:ChatPage}|undefined>(undefined);
+  const question=React.useRef(query), listScope=React.useRef(copyScope);
+  question.current=query;listScope.current=copyScope;
+  const storedList=useStoredList<ChatPage>(viewCache,copyScope,query,viewCacheSettings.hours>0,cacheEpoch);
+  const chatPageRef=React.useRef<{key:string;scope:string;page:ChatPage}|undefined>(undefined);
   const requestNumber=React.useRef(0);
   const pendingKey=React.useRef<string|undefined>(undefined);
   const sessionsLastReadRef = React.useRef(0);
   const loadSessions = React.useCallback(async (append=false):Promise<boolean> => {
-    const key=question.current;
-    const previous=chatPageRef.current?.key===key?chatPageRef.current.page:undefined;
-    if(pendingKey.current===key || append && !previous?.nextCursor)return false;
-    pendingKey.current=key;
+    const key=question.current, requestedScope=listScope.current, pending=JSON.stringify([requestedScope,key]);
+    const previous=chatPageRef.current?.key===key&&chatPageRef.current.scope===requestedScope?chatPageRef.current.page:undefined;
+    if(pendingKey.current===pending || append && !previous?.nextCursor)return false;
+    pendingKey.current=pending;
     const id=++requestNumber.current;
     sessionsLastReadRef.current=Date.now();
     setSessionsRefreshing(true);
-    const current=()=>question.current===key&&requestNumber.current===id;
+    const current=()=>question.current===key&&requestNumber.current===id&&listScope.current===requestedScope;
     const read=async(limit:number,cursor?:string):Promise<ChatPage>=>{const query=new URLSearchParams(key);query.set("limit",String(limit));if(cursor)query.set("cursor",cursor);try{return await api<ChatPage>("/api/fleet/chats?"+query);}catch(error){if(!current())throw error;return api<ChatPage>("/api/sessions?panel=1&"+query);}};
     try {
       const answer=append?await read(SESSION_LIST_WINDOW,previous!.nextCursor!):await readSessionListWindow(previous?.sessions.length??0,read,current);
       if(!current()||!answer)return false;
       const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[draftKey(keyOf(row),row.hostId),row])).values()] : answer.sessions;
-      chatPageRef.current={key,page:{...answer,sessions:rows}};
-      setChatPage(chatPageRef.current.page);
+      chatPageRef.current={key,scope:requestedScope,page:{...answer,sessions:rows}};
+      setChatPage(chatPageRef.current.page);if(requestedScope&&!answer.warming&&!answer.partial)void viewCache.put(requestedScope,['chat-list',key],cacheableChatPage(chatPageRef.current.page));
       setSessions(rows);
       setChatError("");
       setListSettings(current=>nextListSettings(current,answer));
@@ -534,12 +531,12 @@ function App() {
       if(question.current===key && requestNumber.current===id){setChatError(`Не удалось обновить список чатов. ${readProblem(error)}`.trim());setLoading(false);}
       return false;
     } finally {if(requestNumber.current===id){pendingKey.current=undefined;setSessionsRefreshing(false);}}
-  },[]);
+  },[viewCache]);
   React.useEffect(()=>{
     const timer=setTimeout(()=>{void loadSessions();},100);
     const refresh=setInterval(()=>{if(!document.hidden)void loadSessions();},SESSION_LIST_REFRESH_MS);
     return ()=>{clearTimeout(timer);clearInterval(refresh);};
-  },[query,loadSessions]);
+  },[query,copyScope,loadSessions]);
   const loadMoreSessions=()=>loadSessions(true);
   const {jobs, jobsLoading, jobsError, cancelWarnings, cancellingJobIds, loadJobs, cancelJob, activeJobsCount} = useJobs(api);
 
@@ -559,29 +556,29 @@ function App() {
     const host = activeKey ? pinnedHost(detailPin.current,activeKey,directory.scope) : undefined;
     if (activeKey) window.localStorage.setItem("agent-herder.active-session", sessionAddress(activeKey,host));
     else window.localStorage.removeItem("agent-herder.active-session");
-    writeSessionToHash(activeKey,host);
+    if(activeKey||!/^#\/session(?:\/|$)/.test(window.location.hash))writeSessionToHash(activeKey,host);
   }, [activeKey,selectionRevision,draftHost,directory.scope,detailsVerified]);
   React.useEffect(() => {
     const followHash = () => {
       const {key,hostId} = restoreAddress(window.location.hash);
       setLinkedTurnId(readTurnFromHash());
-      selectSession(key,hostId);
+      if(key||!/^#\/session(?:\/|$)/.test(window.location.hash))selectSession(key,hostId);else {setActiveKey(undefined);setDeepLinkKey(undefined);}
       setRemoteSelection(undefined);
-      setMobileView(key ? "chat" : "sessions");
+      setMobileView(key||/^#\/session(?:\/|$)/.test(window.location.hash) ? "chat" : "sessions");
     };
     window.addEventListener("hashchange", followHash);
     return () => window.removeEventListener("hashchange", followHash);
   }, []);
-  const loadDetails = React.useCallback(async (key: string, hydrateFull = true, pendingLookup = false, poll = false) => {
+  const routingHost=cacheHost||directory.localHostId; const loadDetails = React.useCallback(async (key: string, hydrateFull = true, pendingLookup = false, poll = false) => {
     const requestId = detailsReadGateRef.current.begin(key, hydrateFull, poll);
     if (requestId === undefined) return;
-    const { harness, id } = splitKey(key);
+    const { harness, id } = splitKey(key), requestScope=scopeRef.current.scope;
     const base = `/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/details`;
-    const runtimeHostId = pinnedHost(detailPin.current, key, directory.scope, resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId));
-    const cached = readCachedLocalDetails(viewCache,directory.scope,directory.localHostId,runtimeHostId,harness,id);
+    const runtimeHostId = pinnedHost(detailPin.current, key, requestScope, resolveDetailHost(sessionCatalogRef.current, harness, id, routingHost));
+    const stored=readCachedLocalCopy(viewCache,copyScope,cacheHost,runtimeHostId,harness,id), cached=stored.then(row=>row?.value);
     let liveLoaded=false, fullLoaded=false, readyCache:SessionDetails|undefined; setDetailsError(undefined);
     if(hydrateFull)setDetailsVerified(false);
-    void cached.then(r=>{readyCache=r;if(hydrateFull&&r&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails(r);setCachedDetails(true);setDetailsLoading(false);}});
+    void stored.then(row=>{readyCache=row?.value;if(hydrateFull&&row&&detailsReadGateRef.current.isCurrent(requestId)&&!liveLoaded){setDetails(row.value);setCachedDetails(true);setCopyTime(row.savedAt);setDetailsLoading(false);}});
     // Keep the open transcript visible during background refreshes.
     if (hydrateFull) {
       setDetailsFullVerified(false);
@@ -597,29 +594,28 @@ function App() {
       latest.messages = normalizeSessionMessages(latest.messages);
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       if(latest.session?.id!==id||latest.session?.harness!==harness||(runtimeHostId!==undefined&&latest.session?.hostId!==runtimeHostId))throw new Error('Не удалось подтвердить выбранную сессию');
-      const priorCache = runtimeHostId === latest.session.hostId ? cached : readCachedLocalDetails(viewCache,directory.scope,directory.localHostId,latest.session.hostId,harness,id);
-      const priorPin = detailPin.current, merged = mergeLocalDetailTail(readyCache,latest);
-      detailPin.current = {key, scope:directory.scope, hostId:latest.session.hostId};
-      liveLoaded=true;setCachedDetails(false);setDetailsVerified(true);
+      const priorCache = runtimeHostId === latest.session.hostId ? cached : readCachedLocalCopy(viewCache,copyScope,cacheHost,latest.session.hostId,harness,id).then(row=>row?.value);
+      const priorPin = detailPin.current;
+      detailPin.current = {key, scope:scopeRef.current.scope, hostId:latest.session.hostId};
+      captureReading.current();liveLoaded=true;setCachedDetails(false);setDetailsVerified(true);
       setLatestTimingMs(performance.now() - latestStartedAt);
-      setDetails(current=>!hydrateFull&&priorPin?.scope===directory.scope&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(mergeLocalDetailTail(readyCache,current),latest):merged);
+      setDetails(current=>mergeLocalDetailTail(priorPin?.scope===scopeRef.current.scope&&sameLocalDetail(current,latest.session.hostId,harness,id)?current:readyCache,latest));
       const tailCurrent = () => detailsReadGateRef.current.isCurrent(requestId)&&!fullLoaded;
-      retainLocalDetailTail(viewCache,directory.scope,directory.localHostId,latest,priorCache,tailCurrent,prefix=>setDetails(current=>tailCurrent()&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(prefix,current):current));
-      detailsReadGateRef.current.onInitialScope(requestId,scope=>readAdoptedLocalPrefix(viewCache,scope,latest,tailCurrent,prefix=>setDetails(current=>tailCurrent()&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(prefix,current):current)));
+      retainLocalDetailTail(viewCache,copyScope,cacheHost,latest,priorCache,tailCurrent,prefix=>setDetails(current=>tailCurrent()&&sameLocalDetail(current,latest.session.hostId,harness,id)?mergeLocalDetailTail(prefix,current):current));
       setDetailsLoading(false);
       if (!hydrateFull) return;
       setDetailsHydrating(true);
       await new Promise((resolve) => window.setTimeout(resolve, 40));
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
-      const hydrateStartedAt = performance.now(), fullDirectory=scopeRef.current;
+      const hydrateStartedAt = performance.now();
       const full = await api<SessionDetails>(`${base}?${detailQuery(50, false, latest.session.hostId)}`);
       full.messages = normalizeSessionMessages(full.messages);
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setHydrateTimingMs(performance.now() - hydrateStartedAt);
       if(full.session?.id!==id||full.session?.harness!==harness||full.session?.hostId!==latest.session.hostId)throw new Error('Не удалось подтвердить выбранную сессию');
-      fullLoaded=true;setDetails(full);
+      captureReading.current();fullLoaded=true;setDetails(full);
       setDetailsFullVerified(true);
-      if(fullDirectory.scope&&fullDirectory.scope===scopeRef.current.scope&&fullDirectory.hostId===scopeRef.current.hostId&&full.session.hostId&&full.session.hostId===fullDirectory.hostId)void viewCache.put(fullDirectory.scope,{hostId:full.session.hostId,harness,nativeSessionId:id},full);
+      if(copyScope&&full.session.hostId===cacheHost)void viewCache.put(copyScope,{hostId:cacheHost,harness,nativeSessionId:id},cacheableLocalDetails(full));
     } catch (error) {
       if (!detailsReadGateRef.current.isCurrent(requestId)) return;
       setDetailsError(pendingLookup&&!liveLoaded?'Определяю машину сессии. Часть списка ещё не загружена.':(error as Error).message);
@@ -627,7 +623,7 @@ function App() {
       if (detailsReadGateRef.current.isCurrent(requestId)) { setDetailsLoading(false); setDetailsHydrating(false); }
       if (detailsReadGateRef.current.finish(requestId)) void loadDetails(key, false);
     }
-  }, [directory.scope,directory.localHostId,viewCache]);
+  }, [routingHost,viewCache,copyScope,cacheHost]);
   // Browser histories are stale-while-revalidate in BezHarness. A cached
   // transcript is shown immediately; this light poll paints newer replies
   // without reloading the remote Chrome tab or clearing the old messages.
@@ -644,7 +640,7 @@ function App() {
       return;
     }
     void loadDetails(linkedLocalKey,true,linkedResolution?.kind==='pending');
-  }, [linkedLocalKey, loadDetails, selectionRevision]); useSessionReference(activeKey, selectionRevision, api, selectSession, setDetailsError);
+  }, [linkedLocalKey, loadDetails, selectionRevision, directory.scope]); useSessionReference(activeKey, selectionRevision, api, selectSession, setDetailsError);
   React.useEffect(() => {
     let sessionTimer = 0;
     let jobTimer = 0;
@@ -764,7 +760,7 @@ function App() {
   const localTranscriptOwnerRef=React.useRef<TranscriptRequestOwner|null>(null);if(!localTranscriptOwnerRef.current)localTranscriptOwnerRef.current=new TranscriptRequestOwner(localTranscriptKey);localTranscriptOwnerRef.current.setSession(localTranscriptKey);
   const [localTranscript,setLocalTranscript]=React.useState<TranscriptView>(),[localTranscriptError,setLocalTranscriptError]=React.useState(""),[localTranscriptLoading,setLocalTranscriptLoading]=React.useState(false);
   const currentLocalTranscript=localTranscriptAddress?transcriptForAddress(localTranscript,localTranscriptAddress):undefined;
-  const {rememberPosition,scrolledUp}=useHistoryScroll(chatScrollRef,currentLocalTranscript);
+  const {rememberPosition,scrolledUp}=useHistoryScroll(chatScrollRef,currentLocalTranscript), capture=useReadingAnchor(chatScrollRef,activeKey,currentLocalTranscript??details); captureReading.current=()=>{if(!shouldFollowRef.current)capture();};
   const readLocalTranscript=React.useCallback(async(cursor?:string,update:TranscriptUpdate=cursor===undefined?"replace":"older")=>{
     const address=localTranscriptAddress;if(!address)return;
     const key=JSON.stringify([address.hostId,address.harness,address.nativeSessionId]),owner=localTranscriptOwnerRef.current!;
@@ -775,7 +771,7 @@ function App() {
     try{
       const response=await fetchIntegratorTranscriptPage({address,expectedHostId:address.hostId,cursor,latest:latestHistoryHarnesses.has(address.harness)});
       if(!owns())return;
-      if(response.transcript.order==="latest" && (cursor || update==="refresh"))rememberPosition(update==="refresh");
+      captureReading.current();if(response.transcript.order==="latest" && (cursor || update==="refresh"))rememberPosition(update==="refresh");
       setLocalTranscript(current=>mergeTranscriptPageIfCurrent(current,response.transcript,owner,token,update));
     }catch(error){if(owns()){const message=error instanceof Error?error.message:"Свежая история сессии недоступна.";setLocalTranscriptError(current=>transcriptValueIfCurrent(current,message,owner,token));}}
     finally{if(owner.finish(token))setLocalTranscriptLoading(current=>transcriptValueIfCurrent(current,false,owner,token));}
@@ -811,7 +807,7 @@ function App() {
   },[turnFocusKey,currentLocalTranscript,linkedTurnId,localTranscriptLoading,readLocalTranscript]);
   const {autopilotSession, autopilotSessionSaving, autopilotSessionError, toggleAutopilotSession, inheritAutopilotSession, refreshAutopilotSession,
     sessionAutostart, sessionAutostartSaving, sessionAutostartError, toggleSessionAutostart, inheritSessionAutostart, refreshSessionAutostart} = useSessionAutomation(api, activeSession);
-  const currentPage=chatPageRef.current?.key===query?chatPage:undefined;
+  const freshPage=chatPageRef.current?.key===query&&chatPageRef.current.scope===copyScope&&!(chatPage?.warming&&storedList)?chatPage:undefined, currentPage=freshPage??storedList?.value;
   const listOptions=chatPage?.options??{hosts:[],cwds:[],projects:[],harnesses:[]};
   const effectiveListSettings=currentPage?.applied??chatFilters(params,listOptions);
   const visibleSessionEntries=React.useMemo(()=>{
@@ -889,7 +885,7 @@ function App() {
     if (page !== "search") for (const key of ["q","harness","from","to","project"]) url.searchParams.delete(key);
     history.pushState(null, "", url);
   }, [page]);
-  React.useEffect(() => { const path = window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
+  React.useEffect(() => { const path = window.location.pathname === "/hooks" ? pagePath("skills") : window.location.pathname === "/" ? legacyPagePath(window.location.search) : undefined; if (!path) return; const url = new URL(window.location.href); url.pathname = path; url.searchParams.delete("page"); history.replaceState(null, "", url); }, []);
   React.useEffect(() => {
     const followPage = () => {
       const next = readPage(); pageRef.current = next; goToRef.current(next);
@@ -1426,7 +1422,7 @@ function App() {
   };
   const goalCommandUnavailable = !!goalCommandIssue && goalCommandIssue === (goalScope ?? activeKey) && parseComposerGoal(composer) !== null;
 
-  const dedicatedSection = page !== "chat";
+  const dedicatedSection = page !== "chat", remoteHost=remoteSelection && (directory.hosts.find(h=>h.hostId===remoteSelection.hostId)??{hostId:remoteSelection.hostId,label:remoteSelection.hostId,state:"stale" as const,fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[]});
   const sectionPage = dedicatedSection && !automationSettings;
   const showSessionList = (toggle = false) => {
     setWorkSection(undefined);
@@ -1447,15 +1443,15 @@ function App() {
       onNew={() => { goTo("chat"); void openCreateSession(); }}
       onMenu={() => setChatMenuOpen((value) => !value)} />
     {chatMenuOpen && <div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close" aria-label="Закрыть меню" title="Закрыть меню" onClick={() => setChatMenuOpen(false)}>×</button>{chatMenuContent}</div>}
-    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={listStillComing(currentPage)} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны чаты машин, которые на связи.":"") ||(directory.pending?"Обновляю названия чатов…":directory.stale?"Показан сохранённый список, свежий подтягивается.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
+    {!dedicatedSection && <SessionList activityRows={activity.error ? [] : activity.snapshot.confirmed} scope={scope} onScope={setScope} onClearFilters={clearSessionFilters} onCreate={openCreateSession} error={chatError} pending={listStillComing(currentPage)} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{if(cachedDetails)setDetails(null);void viewCache.clear().then(()=>setCacheEpoch(n=>n+1));}} directoryStatus={(!freshPage&&storedList?storedCopyLabel(storedList.savedAt):"") || directory.error || (currentPage?.partial?"Показаны чаты машин, которые на связи.":"") ||(directory.pending?"Обновляю названия чатов…":directory.stale?"Показан сохранённый список, свежий подтягивается.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading&&!currentPage} refreshing={sessionsRefreshing && (!loading||!!currentPage)} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter}
       activeHost={remoteSelection?.hostId ?? draftHost} isSessionOnAutopilot={isSessionOnAutopilot} onSelect={openListed} />}
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
 {showSearch && <PageFrame section="search"><RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} /></PageFrame>}
     {showFleet && <PageFrame section="machines"><FleetCabinet defaultHostId={selectedCreationHostId} onSelectedHostChange={setSelectedCreationHostId} onNewChat={openCreateSession} onOpenChat={(chat) => { goTo("chat"); selectSession(`${chat.harness}:${chat.nativeSessionId}`, chat.hostId); }} activityRows={activity.snapshot.confirmed} /></PageFrame>}
-    {remoteSelection&&directory.hosts.find(h=>h.hostId===remoteSelection.hostId)&&<RemoteSessionView key={JSON.stringify(remoteSelection)+cacheEpoch} groupWork={groupThinkingTools} renderMessage={(message,elapsedMs)=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={directory.hosts.find(h=>h.hostId===remoteSelection.hostId)!} scope={directory.scope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
-    {workSection && <PageFrame section={workSection}>{workSection === "workflows" ? <WorkflowScreen /> : workSection === "logs" ? <LogsConsole /> : workSection === "questions" ? <HumanQuestionInbox request={api} /> : workSection === "resources" ? <ResourcesPage request={api} /> : <ProgressScreen />}</PageFrame>}
+    {remoteSelection&&remoteHost&&<RemoteSessionView key={JSON.stringify(remoteSelection)+copyScope+cacheEpoch} groupWork={groupThinkingTools} renderMessage={(message,elapsedMs)=>!hasVisibleMessage(message,showReasoning,showTools)?null:serviceNoteLabel(message)?<ServiceNote label={serviceNoteLabel(message)!} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>} address={remoteSelection} host={remoteHost} scope={copyScope} cache={viewCache} onClose={()=>{setRemoteSelection(undefined);setMobileView("sessions");}}/>}
+    {workSection && <WorkSectionView section={workSection} request={api} cache={viewCache} scope={copyScope} />}
     {showJobs && <PageFrame section="jobs"><JobsView jobs={jobs} loading={jobsLoading} error={jobsError} cancelWarnings={cancelWarnings} cancellingJobIds={cancellingJobIds} onRefresh={() => void loadJobs()} onCancel={(jobId) => void cancelJob(jobId)} /></PageFrame>}
-    {showQuota && <PageFrame section="quota"><ClaudeSigninPanel /><SubscriptionLimits request={api} /><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
+    {showQuota && <PageFrame section="quota"><ClaudeSigninPanel /><SubscriptionLimits request={api} /><ClaudeCoveragePanel request={api} /><QuotaPanel /><JobCosts request={api} /><CodexQuotaSettings /></PageFrame>}
     {showStatistics && <PageFrame section="statistics"><StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} /></PageFrame>}
     {!sectionPage && <section className="chat-pane" {...detailAttributes} style={remoteSelection?{display:'none'}:undefined}>
       {activeSession?.hostId && !activeSession.remote && activeSession.meta?.humanStopHeld !== true && !remoteSelection && !showCreateSession &&
@@ -1471,8 +1467,8 @@ function App() {
         onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>
         <div className="message-column" role="log" aria-busy={detailsHydrating} aria-live="polite" aria-relevant="additions text" aria-label="Переписка">
           {!details && detailsError && <ChatOpenProblem error={detailsError} onRetry={()=>sessionReference(activeKey) ? reselect() : linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
-          {!details && !detailsError && activeKey && <ChatRead key={activeKey} retry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
-          {!details && !detailsError && !activeKey && <ChatWelcome entries={visibleSessionEntries} total={listStillComing(currentPage)?undefined:currentPage?.total} filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters} onOpen={openListed}/>}
+          {cachedDetails&&details&&copyTime!==undefined&&<p className="cached-view-notice" role="status">{storedCopyLabel(copyTime)}</p>}{!details && !detailsError && activeKey && <ChatRead key={activeKey} retry={()=>linkedLocalKey ? void loadDetails(linkedLocalKey) : void loadSessions()}/>}
+          {!details && !detailsError && !activeKey && /^#\/session(?:\/|$)/.test(window.location.hash) ? <ChatOpenProblem error="Некорректная ссылка на чат."/> : !details && !detailsError && !activeKey && <ChatWelcome entries={visibleSessionEntries} total={listStillComing(currentPage)?undefined:currentPage?.total} filtered={hasSessionFilters} onCreate={openCreateSession} onShowAll={clearSessionFilters} onOpen={openListed}/>}
           {detailsHydrating && details && !details.messages.length && activeKey && <ChatRead retry={()=>void loadDetails(activeKey)}/>}
           {!detailsLoading&&!detailsHydrating&&!cachedDetails&&!detailsFullVerified&&detailsVerified&&activeKey&&detailTarget&&sameLocalDetail(details,pinnedHost(detailPin.current,activeKey,directory.scope),detailTarget.harness,detailTarget.id)&&!currentLocalTranscript&&<p role="status" className="cached-view-notice">История загружена не полностью. <button type="button" onClick={()=>void loadDetails(activeKey)}>Повторить</button></p>}
           {currentLocalTranscript?.order==="latest"&&currentLocalTranscript.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>readOlderLocalPage()}>Загрузить более ранние события</button>}
@@ -1485,13 +1481,13 @@ function App() {
             if(!hasVisibleMessage(message,showReasoning,showTools))return null;
             const noteLabel=serviceNoteLabel(message);
             const transcriptCaption = modelCaption(message);
-            return <article className={`message ${visualRole}`} key={message.id??index} data-turn-id={event.turnId} data-event-id={event.eventId}><div className="message-meta" tabIndex={0}><span>{attribution}</span><time>{formatTime(message.timestamp||"")}</time>{transcriptCaption && <span className="message-model" title={transcriptCaption.full}>{transcriptCaption.short}</span>}</div>{noteLabel?<ServiceNote label={noteLabel} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>}</article>;
+            return <article className={`message ${visualRole}`} key={message.id??index} data-turn-id={event.turnId} data-event-id={event.eventId} {...readingMarker(message)}><div className="message-meta" tabIndex={0}><span>{attribution}</span><time>{formatTime(message.timestamp||"")}</time>{transcriptCaption && <span className="message-model" title={transcriptCaption.full}>{transcriptCaption.short}</span>}</div>{noteLabel?<ServiceNote label={noteLabel} message={message}/>:<CollapsibleMessage elapsedMs={elapsedMs} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools}/>}</article>;
           }) : groupSessionMessages(turnRows(chatDelivery.messages.map(message=>({message})),groupThinkingTools).map(r=>({...r.message,elapsedMs:r.elapsedMs}))).map((group, groupIndex, groups) => {
             const visible = joinAssistantTurnMessages(group.messages.filter((message) => hasVisibleMessage(message, showReasoning, showTools)), (message) => Boolean(serviceNoteLabel(message)));
             if (visible.length === 0) return null;
             const isLastAssistant = group.role === "assistant" && groupIndex === groups.length - 1;
             const groupCaption = modelCaption(visible[0], group.timestamp);
-            return <article className={`message ${group.role}`} key={group.id}><div className="message-meta" tabIndex={0}><span>{group.role === "user" ? "Вы" : group.role === "tool" ? "Инструмент" : "Агент"}</span><time>{formatTime(group.timestamp || "")}</time>{groupCaption && <span className="message-model" title={groupCaption.full}>{groupCaption.short}</span>}</div>{visible.map((message, index) => {
+            return <article className={`message ${group.role}`} key={group.id} {...readingMarker(visible[0])}><div className="message-meta" tabIndex={0}><span>{group.role === "user" ? "Вы" : group.role === "tool" ? "Инструмент" : "Агент"}</span><time>{formatTime(group.timestamp || "")}</time>{groupCaption && <span className="message-model" title={groupCaption.full}>{groupCaption.short}</span>}</div>{visible.map((message, index) => {
               const noteLabel = serviceNoteLabel(message);
               return noteLabel ? <ServiceNote key={message.id} label={noteLabel} message={message} /> : <CollapsibleMessage key={message.id} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools} elapsedMs={(message as SessionMessage & {elapsedMs?:number}).elapsedMs} forceExpanded={isLastAssistant && index === visible.length - 1} />;
             })}</article>;
@@ -1519,6 +1515,5 @@ function App() {
   </main>;
 }
 
-createRoot(document.getElementById("root")!).render(
-  <AppErrorBoundary><App /></AppErrorBoundary>,
-);
+function BrowserViewCache(){const [viewCacheSettings,setViewCacheSettings]=React.useState(()=>readViewCacheSettings(window.localStorage));const settings=React.useRef(viewCacheSettings);settings.current=viewCacheSettings;const [viewCache]=React.useState(()=>new SessionViewCache(indexedViewCacheStore(),()=>settings.current));const {identity,generation}=useCacheIdentity(viewCache);return <App key={generation} {...{viewCacheSettings,setViewCacheSettings,viewCache,identity}}/>;}
+createRoot(document.getElementById("root")!).render(<AppErrorBoundary><BrowserViewCache/></AppErrorBoundary>);

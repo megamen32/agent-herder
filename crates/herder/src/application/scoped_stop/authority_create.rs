@@ -27,9 +27,16 @@ impl ScopedAuthority {
             gate,
             generation,
             migration_epoch,
+            owner_harness: None,
             caller_session: None,
             account_limits: crate::application::coordination::channel_store::ChannelStore::from_env(),
         })
+    }
+
+    /// Pin native create receipts to the harness chosen by the trusted launcher.
+    pub fn with_owner_harness(mut self, harness: &str) -> Self {
+        self.owner_harness = Some(harness.into());
+        self
     }
 
     /// Trusted launcher-only parent session. MCP callers cannot set it.
@@ -104,7 +111,9 @@ impl ScopedAuthority {
         options: &CodexCreateOptions,
     ) -> Result<crate::application::target::CreateResult, GateError> {
         use crate::{
-            application::target::CreateResult,
+            application::{
+                coordination::worker_models::allowed::CreateAdmission, target::CreateResult,
+            },
             store::{intents::PrepareResult, lineage::NewCreateLineageIntent},
         };
         let instance = control.instance();
@@ -123,64 +132,78 @@ impl ScopedAuthority {
         if request.request_key.is_empty() || specification.is_empty() {
             return Err(GateError::Invalid);
         }
-        let (gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
-        let held: bool = writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL) OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",[],|r|r.get(0)).map_err(|_|GateError::Store)?;
-        if held {
-            return Err(GateError::Invalid);
-        }
         let payload = options.payload_hash(instance, specification);
-        if create_recovery::queued_create_payload(
-            writer.connection(),
-            &principal.id,
-            instance,
-            request.request_key,
-        )?
-        .is_some_and(|bound| bound != payload)
-        {
-            return Err(GateError::IdempotencyConflict);
-        }
-        // Recovery of an existing exact request is observational. Quarantine
-        // must prevent a fresh intent and native creation, never replay one.
-        let existing: Option<String> = writer.connection().query_row(
-            "SELECT payload_hash FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3",
-            params![principal.id.0, target, request.request_key], |r| r.get(0),
-        ).optional().map_err(|_| GateError::Store)?;
-        if let Some(existing) = existing {
-            return if existing == payload {
-                Ok(CreateResult::Existing)
-            } else {
-                Err(GateError::IdempotencyConflict)
-            };
-        }
-        if migration_quarantine::check_locked(
-            writer.connection(),
-            &self.generation,
-            self.migration_epoch.as_deref(),
-            instance,
-            None,
-            Some(request.request_key),
-        )?
-        .blocked
-        {
-            return Err(GateError::Invalid);
-        }
-        let parent = if let Some(reference) = &options.parent {
-            let session = SessionRef(reference.clone());
-            let (address, _) = self.resolve_session(identity, grants, &session, instance)?;
-            if !control.supports_child_create() || self.human_stop_held(identity, grants, &session, instance)? {
-                return Ok(CreateResult::DefinitelyNotSent {reason:"Parent unavailable or stopped".into()});
+        let mut catalog = None;
+        let (gate, mut writer, parent, account_model) = loop {
+            let (gate, writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
+            let held: bool = writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL) OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",[],|r|r.get(0)).map_err(|_|GateError::Store)?;
+            if held {
+                return Err(GateError::Invalid);
             }
-            Some(address)
-        } else { None };
-        // A child runs where its parent does; the first message is checked at
-        // the handoff as well, with the model it names.
-        let refused = self.account_refusal(instance, options.model.as_deref(), || match &parent {
-            Some(parent) => control.parent_place(parent),
-            None => SessionPlace { folder: options.cwd.clone(), model: None },
-        });
-        if let Some(reason) = refused {
-            return Ok(CreateResult::DefinitelyNotSent { reason });
-        }
+            if create_recovery::queued_create_payload(
+                writer.connection(),
+                &principal.id,
+                instance,
+                request.request_key,
+            )?
+            .is_some_and(|bound| bound != payload)
+            {
+                return Err(GateError::IdempotencyConflict);
+            }
+            // Recovery of an existing exact request is observational. Quarantine
+            // must prevent a fresh intent and native creation, never replay one.
+            let existing: Option<String> = writer.connection().query_row(
+                "SELECT payload_hash FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3",
+                params![principal.id.0, target, request.request_key], |r| r.get(0),
+            ).optional().map_err(|_| GateError::Store)?;
+            if let Some(existing) = existing {
+                return if existing == payload {
+                    Ok(CreateResult::Existing)
+                } else {
+                    Err(GateError::IdempotencyConflict)
+                };
+            }
+            if migration_quarantine::check_locked(
+                writer.connection(),
+                &self.generation,
+                self.migration_epoch.as_deref(),
+                instance,
+                None,
+                Some(request.request_key),
+            )?
+            .blocked
+            {
+                return Err(GateError::Invalid);
+            }
+            let parent = if let Some(reference) = &options.parent {
+                let session = SessionRef(reference.clone());
+                let (address, _) = self.resolve_session(identity, grants, &session, instance)?;
+                if !control.supports_child_create() || self.human_stop_held(identity, grants, &session, instance)? {
+                    return Ok(CreateResult::DefinitelyNotSent {reason:"Parent unavailable or stopped".into()});
+                }
+                Some(address)
+            } else { None };
+            match self.create_account_admission(
+                control,
+                options,
+                parent.as_ref(),
+                catalog.as_deref(),
+            ) {
+                CreateAdmission::Proceed(model) => {
+                    break (gate, writer, parent, model.map(str::to_owned));
+                }
+                CreateAdmission::Refuse(refusal) => {
+                    return Ok(CreateResult::DefinitelyNotSent { reason: refusal.text() });
+                }
+                CreateAdmission::ReadCatalog => {
+                    // This adapter call may block. No intent has been claimed;
+                    // repeat the guards and read fresh account rules after it.
+                    drop(writer);
+                    drop(gate);
+                    catalog = Some(control.account_create_models());
+                }
+            }
+        };
         let intent = NewCreateLineageIntent {
             intent_id: request.intent_id,
             task_id: request.task_id,
@@ -245,7 +268,13 @@ impl ScopedAuthority {
                 receipt.target
             })
         } else {
-            control.create_root_with_options(request.request_key, specification.text, options)
+            let selected = account_model.map(|model| CodexCreateOptions {
+                model: Some(model),
+                ..options.clone()
+            });
+            control.create_root_with_options(
+                request.request_key, specification.text, selected.as_ref().unwrap_or(options),
+            )
         };
         // Re-acquire the gate to commit the mapping of the created session.
         let (gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
@@ -273,6 +302,9 @@ impl ScopedAuthority {
         };
         // Native nesting is independent of the caller's delegation and callback lineage.
         let mut receipt=serde_json::json!({"version":1,"request_key":request.request_key,"instance":address.instance,"native_session_id":address.native_session_id,"session_ref":session.0,"parent_ref":null});
+        if let Some(harness) = &self.owner_harness {
+            receipt["harness"] = serde_json::json!(harness);
+        }
         if let Some(input) = input {
             receipt["native_parent"] = serde_json::json!(options.parent);
             receipt["native_input"] = serde_json::json!(input);

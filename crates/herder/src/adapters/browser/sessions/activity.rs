@@ -90,42 +90,43 @@ impl Sessions {
         id: &str,
         target: Option<&str>,
     ) -> Result<BrowserActivity, RpcError> {
+        let chatgpt_bridge = config.provider == Provider::ChatGpt && config.bezbrowser.is_some();
         self.release_finished_writer(config).await;
         self.take_up(config, id).await;
         if let Some((route, page)) = &mut self.writer
             && route == id
         {
-            match page.activity(id).await {
-                Err(RpcError::Unavailable) => self.release_writer().await,
-                result => return result,
+            if chatgpt_bridge && page.on_route(config.provider, id).await != Ok(true) {
+                self.release_writer().await;
+            } else {
+                match page.activity(id).await {
+                    Err(RpcError::Unavailable) => self.release_writer().await,
+                    result => return result,
+                }
+            }
+        }
+        // An existing runner can have an anchor unrelated to this request.
+        // On the bridge read the conversation's own tab before shared inventory.
+        if chatgpt_bridge {
+            let saved = match target {
+                Some(target) => Some(target.to_owned()),
+                None => self.saved_target(config, id)?,
+            };
+            if let Some(target) = saved
+                && let Some(status) = self.activity_on_saved_tab(config, id, &target).await?
+            {
+                return Ok(status);
             }
         }
         let status = self.anchor.activity(id).await?;
-        if status == BrowserActivity::Unknown
-            && let Some(target) = target.filter(|t| *t != self.anchor.target())
-            && let Ok(mut page) = Page::attach(config, target).await
+        if status == BrowserActivity::Unknown && !chatgpt_bridge
+            && let Some(target) = target
+            && let Some(status) = self.activity_on_saved_tab(config, id, target).await?
         {
-            match page.on_route(config.provider, id).await {
-                Ok(true) => {
-                    let observed = match page.activity(id).await {
-                        Ok(observed) => observed,
-                        Err(error) => {
-                            page.release().await;
-                            return Err(error);
-                        }
-                    };
-                    self.cache_writer(config, id, page).await;
-                    return Ok(observed);
-                }
-                Ok(false) => page.release().await,
-                Err(error) => {
-                    page.release().await;
-                    return Err(error);
-                }
-            }
+            return Ok(status);
         }
         // No saved tab of ours: a tab of the profile that shows the chat can still be asked (the page, not the site).
-        if status == BrowserActivity::Unknown && config.provider == Provider::ChatGpt && config.bezbrowser.is_some()
+        if status == BrowserActivity::Unknown && chatgpt_bridge
             && let Some(tab) = super::completed::tab_showing(config, id).await
             && let Ok(mut page) = Page::attach(config, &format!("bezbrowser-tab-{tab}")).await
         {
@@ -139,6 +140,26 @@ impl Sessions {
             }
         }
         Ok(status)
+    }
+
+    async fn activity_on_saved_tab(
+        &mut self, config: &Config, id: &str, target: &str,
+    ) -> Result<Option<BrowserActivity>, RpcError> {
+        if target == self.anchor.target() {
+            return Ok(None);
+        }
+        let Ok(mut page) = Page::attach(config, target).await else { return Ok(None) };
+        let activity = match page.on_route(config.provider, id).await {
+            Ok(true) => page.activity(id).await.map(Some),
+            Ok(false) => Ok(None),
+            Err(error) => Err(error),
+        };
+        if matches!(activity, Ok(Some(_))) {
+            self.cache_writer(config, id, page).await;
+        } else {
+            page.release().await;
+        }
+        activity
     }
 
 }

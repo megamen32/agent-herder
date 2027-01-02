@@ -20,7 +20,7 @@ fixtures. Nothing in this inventory changes that policy.
 | ZCode | `adapters/zcode/`; existing `zcode_ahap`, `zcode_create_stdio`, `zcode_ts_parity`, `zcode_owner_first_message`, `zcode_app_server_protocol` | Keep full impacted suite. Queue/approval, native receipt and shared owner routes do not form an isolated provider leaf. |
 
 Common boundaries such as `adapters/ahap_contract*`, `ahap_dispatch/`,
-`owner_extra_harnesses/ports.rs`, `application/scoped_stop`, manifests and any
+`herder_native_stdio/scoped_profile/`, `application/scoped_stop`, manifests and any
 unmapped source stay full. The shared connector tests are not a phantom
 `connector_contract` binary: they are the existing named ignored tests included
 by `launcher_scoped_profile` (see `fleet-session.yml` for their precise

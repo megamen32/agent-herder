@@ -243,10 +243,9 @@ fn owner_identity_table() {
 
 #[test]
 fn launch_mode_table() {
-    use super::super::Reader;
     let cases = [
         (
-            Reader::Archive,
+            true,
             false,
             false,
             false,
@@ -257,10 +256,10 @@ fn launch_mode_table() {
             false,
             false,
             false,
-            LaunchMode::Reader,
+            LaunchMode::Direct,
         ),
         (
-            Reader::None,
+            false,
             true,
             false,
             false,
@@ -274,7 +273,7 @@ fn launch_mode_table() {
             LaunchMode::ThreadNative,
         ),
         (
-            Reader::None,
+            false,
             true,
             false,
             false,
@@ -288,7 +287,7 @@ fn launch_mode_table() {
             LaunchMode::Scripted,
         ),
         (
-            Reader::None,
+            false,
             false,
             true,
             false,
@@ -302,7 +301,7 @@ fn launch_mode_table() {
             LaunchMode::BrowserNative,
         ),
         (
-            Reader::None,
+            false,
             false,
             false,
             true,
@@ -316,7 +315,7 @@ fn launch_mode_table() {
             LaunchMode::HttpNative,
         ),
         (
-            Reader::None,
+            false,
             false,
             false,
             false,
@@ -330,7 +329,7 @@ fn launch_mode_table() {
             LaunchMode::LeaseNative,
         ),
         (
-            Reader::None,
+            false,
             false,
             false,
             false,
@@ -344,7 +343,7 @@ fn launch_mode_table() {
             LaunchMode::NativeRunner,
         ),
         (
-            Reader::None,
+            false,
             false,
             false,
             false,
@@ -358,7 +357,7 @@ fn launch_mode_table() {
             LaunchMode::Scripted,
         ),
         (
-            Reader::None,
+            false,
             false,
             false,
             false,
@@ -372,7 +371,7 @@ fn launch_mode_table() {
             LaunchMode::Reject,
         ),
         (
-            Reader::None,
+            false,
             true,
             true,
             true,
@@ -385,6 +384,9 @@ fn launch_mode_table() {
             true,
             LaunchMode::ThreadNative,
         ),
+        (false, false, false, false, false, false, false, false, true, false, false, LaunchMode::Scripted),
+        (true, false, false, false, false, false, false, false, true, false, false, LaunchMode::Reject),
+        (true, true, false, false, false, false, false, false, false, false, true, LaunchMode::Reject),
     ];
     for (r, t, b, h, l, n, q, w, script, base, empty, expected) in cases {
         assert_eq!(

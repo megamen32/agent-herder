@@ -3,7 +3,11 @@ use super::*;
 pub use crate::application::coordination::worker_models::allowed::SessionPlace;
 use crate::application::coordination::{
     channel_store::ChannelStore,
-    worker_models::{allowed, file},
+    worker_models::{
+        WorkerModels,
+        allowed::{self, CreateAdmission, CreateCatalog},
+        file,
+    },
 };
 
 impl ScopedAuthority {
@@ -12,18 +16,13 @@ impl ScopedAuthority {
         self
     }
 
-    /// Why this session may not run, or nothing. `place` is asked only when
-    /// some project could refuse the instance. A folder that nobody can tell
-    /// is let through with a line in the journal.
-    pub(super) fn account_refusal(
+    fn account_context(
         &self,
-        instance: &crate::domain::address::InstanceRef,
-        model: Option<&str>,
+        instance: &str,
         place: impl FnOnce() -> SessionPlace,
-    ) -> Option<String> {
+    ) -> Option<(WorkerModels, Vec<PathBuf>, Option<String>)> {
         let (models, _) = file::read(self.account_limits.as_ref()?);
-        let instance = instance.instance_id.as_str();
-        if !allowed::concerns(&models, instance) {
+        if !allowed::has_rules(&models) {
             return None;
         }
         let place = place();
@@ -31,7 +30,50 @@ impl ScopedAuthority {
             crate::application::log_queue::line(format!("account_limit instance={instance} folder=unknown let_through"));
             return None;
         };
-        allowed::refusal(&models, &allowed::paths(folder), instance, model.or(place.model.as_deref()))
+        Some((models, allowed::paths(folder), place.model))
+    }
+
+    pub(super) fn account_refusal(
+        &self,
+        instance: &crate::domain::address::InstanceRef,
+        model: Option<&str>,
+        place: impl FnOnce() -> SessionPlace,
+    ) -> Option<String> {
+        let instance = instance.instance_id.as_str();
+        let (models, paths, observed) = self.account_context(instance, place)?;
+        allowed::start_refusal(&models, &paths, instance, model.or(observed.as_deref()))
             .map(|refusal| refusal.text())
+    }
+
+    /// The selected model is an execution detail, not a change to the caller's
+    /// request key or payload binding. Recovery never selects an account again.
+    pub(super) fn create_account_admission<'a, C: BoundedFreshRootCreate>(
+        &self,
+        control: &C,
+        options: &CodexCreateOptions,
+        parent: Option<&crate::domain::address::SessionAddress>,
+        catalog: Option<&'a [String]>,
+    ) -> CreateAdmission<'a> {
+        let instance = control.instance().instance_id.as_str();
+        let Some((models, paths, observed)) = self.account_context(instance, || match parent {
+            Some(parent) => control.parent_place(parent),
+            None => SessionPlace {
+                folder: options.cwd.clone().or_else(|| control.default_create_folder()),
+                model: None,
+            },
+        }) else {
+            return CreateAdmission::Proceed(None);
+        };
+        // Child creation submits to the parent's native context. Its options
+        // do not set a model, so do not treat a caller's hint as account proof.
+        let (model, catalog) = if parent.is_some() {
+            (observed.as_deref(), CreateCatalog::NotApplicable)
+        } else {
+            (
+                options.model.as_deref(),
+                catalog.map_or(CreateCatalog::Unread, CreateCatalog::Models),
+            )
+        };
+        allowed::create_admission(&models, &paths, instance, model, catalog)
     }
 }
