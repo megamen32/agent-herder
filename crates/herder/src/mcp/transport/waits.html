@@ -326,7 +326,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     const row = el("span", "line"), words = el("span", "", i.title);
     row.append(mark(i.kind), el("span", "sr", WORDS[i.kind]));
     if (i.key.startsWith("callback-session/") && i.topic) words.append(el("small", "still", i.topic));
-    if (i.why || i.said) words.append(el("small", "", i.why || i.said));
+    if (i.why || i.said) words.append(el("small", i.why ? "wait-reason" : "", i.why || i.said));
     [i.loop && "ждут друг друга по кругу", i.still,
       also > 1 && "ждёт ещё " + (also - 1)].filter(Boolean).forEach(t => words.append(el("small", "still", t)));
     row.append(words); return row;
@@ -334,6 +334,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
   const more = (b, i) => {
     const part = el("div");
     if (b.items.length > 1) part.append(el("p", "", i.title));
+    if (b.items.length > 3 && i.why) part.append(el("p", "wait-reason", i.why));
     [i.topic, i.who, i.question, i.until && "Пока не: " + i.until, i.note, i.detail].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
     for (const q of arr(i.questions).slice(0,2)) part.append(el("p", "what", q));
     if (arr(i.questions).length > 2) {

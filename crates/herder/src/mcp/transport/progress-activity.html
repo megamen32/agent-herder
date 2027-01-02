@@ -29,7 +29,7 @@ function activity(goals, tasks, now) {
     const status = row.state === "active" && age >= 3 * 3600000 ? "quiet" : row.state;
     const todos = arr(row.todos).filter(t => t.state !== "cancelled");
     const progress = todos.length ? [todos.filter(t => t.state === "completed" || t.state === "done").length, todos.length] : null;
-    const out = { ...row, status, progress };
+    const out = { ...row, why: row.why?.line || "", status, progress };
     if (status === "done" && now - time(row.at) < 864e5) done.push(out);
     else if (["active", "blocked", "quiet"].includes(status)) live.push(out);
   };
@@ -42,7 +42,7 @@ function activity(goals, tasks, now) {
     if (item) mirrored.add(activityKey(item.topic, item.id));
     const waits = item && (item.needsOwner || item.state === "blocked");
     const lastAt = [goal.lastAt, goal.at, item?.at].sort((a, b) => time(b) - time(a))[0];
-    add({ ...goal, item: item?.id, lastAt, session: goal.session || item?.session,
+    add({ ...goal, item: item?.id, why: item?.why, lastAt, session: goal.session || item?.session,
       state: waits ? "blocked" : goal.state, note: goal.note || (waits ? blockedText(item) || item.question?.text || item.note : "") });
   }
   for (const items of shared.values()) for (const item of items) {
@@ -68,6 +68,7 @@ function person(r, el, openChat) {
   }
   top.append(author, el("span", "chip status-" + r.status, statusWords[r.status]));
   li.append(top, el("p", "dim", r.item ? r.topic + " · " + r.item : r.topic), el("p", "what", r.text));
+  if (r.why) li.append(el("p", "wait-reason", r.why));
   const note = r.note || (r.status === "blocked" ? "Причина не указана" : r.status === "done" ? "Подтверждение не указано" : "");
   if (note) li.append(el("p", "what", note));
   li.append(el("p", "dim", "С " + when(r.since || r.at) + " · Последний сигнал: " + when(r.lastAt || r.at)));

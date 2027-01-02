@@ -416,3 +416,11 @@ test("idle rows prefer the actual goal_list explanation over browser guesses", (
     assert.equal(out[section].find(r=>r.id===id)?.why, reason.line);
   }
 });
+
+test("the activity board preserves the wait reason when a personal goal mirrors the item", () => {
+  const why = { line: "Дело застряло, им занимается координатор проекта · Когда: не знаю." };
+  const shared = task("broken", { state: "blocked", assignee: "dot", why });
+  const goal = { topic: "t", from: "dot", text: shared.text, state: "active", at };
+  const { live } = people.activity([goal], [shared], now);
+  assert.deepEqual(live.map(row => [row.item, row.why]), [["broken", why.line]]);
+});

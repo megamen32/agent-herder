@@ -37,7 +37,7 @@ button:disabled{cursor:default;opacity:.4}.picked,.picked:disabled{background:va
 .tree ul{background:none;border:0;border-radius:0}.tree li{border:0;position:relative}
 .knot{position:relative;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--k,var(--line));border-radius:8px;padding:10px 12px}
 .goal{padding:14px 16px;border-width:2px 2px 2px 6px}.goal .face b{font-size:18px;line-height:1.25}
-.face{display:flex;gap:8px;align-items:flex-start;width:100%;min-height:0;padding:0;border:0;background:none;text-align:left;line-height:1.3}
+.wait-reason{display:block;color:var(--dim);font-weight:400;overflow-wrap:anywhere}.face{display:flex;gap:8px;align-items:flex-start;width:100%;min-height:0;padding:0;border:0;background:none;text-align:left;line-height:1.3}
 .face::after{content:"";flex:none;margin:6px 2px 0 auto;width:7px;height:7px;border:solid var(--dim);border-width:0 2px 2px 0;transform:rotate(45deg)}.face[aria-expanded=true]::after{transform:rotate(225deg);margin-top:9px}
 .k-ask{--k:var(--hot)}.k-stuck{--k:var(--bad)}.k-think{--k:var(--wait)}.k-active,.k-done{--k:var(--ok)}
 .mark{flex:none;display:inline-grid;place-items:center;width:16px;height:16px;margin-top:2px;border-radius:50%;border:2px solid var(--dim);font:700 11px/1 system-ui,sans-serif;color:var(--panel)}
@@ -470,7 +470,7 @@ const decide = r => {
   const li = el("li");
   if (r.title) li.append(el("b", "", r.title), el("p", "dim", [r.topic, r.id, "ждёт " + r.age].filter(Boolean).join(" · ")), el("p", "ask", r.question));
   else li.append(el("p", "ask", r.question), el("p", "dim", about(r)));
-  if (r.why) li.append(el("p", "dim", r.why)); choices(li, r);
+  if (r.why) li.append(el("p", "wait-reason", r.why)); choices(li, r);
   forms.set(key, li);
   return li;
 };
@@ -533,8 +533,8 @@ const toggles = (button, key, apply) => {
 const knot = (n, cls, onOpen = () => {}) => {
   const box = el("div", "knot" + (n.context ? "" : " k-" + n.kind) + cls), face = el("button", "face"), more = el("div", "more"), { did, rest } = dotsOf(n);
   if (!n.context) face.append(mark(n.kind));
-  face.append(el("b", "", n.title || n.id));
-  if (!n.context) { face.append(el("span", "sr", n.status)); if (n.why) face.append(el("small", "dim", n.why)); }
+  const title = el("b", "", n.title || n.id); if (!n.context && n.why) title.append(el("small", "wait-reason", n.why)); face.append(title);
+  if (!n.context) face.append(el("span", "sr", n.status));
   box.append(face);
   if (n.gauge) box.append(gaugeOf(n.gauge));
   if (cls !== " goal" && did + rest.length) {
@@ -555,8 +555,8 @@ const twigs = (key, kids) => {
   kids.forEach((k, i) => {
     const li = el("li"), face = el("button", "leaf"), note = el("div", "more");
     if (!k.context) face.append(mark(k.kind));
-    face.append(el("span", "", k.title || k.id));
-    if (!k.context) { face.append(el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status)); if (k.why) face.append(el("small", "dim", k.why)); }
+    const title = el("span", "", k.title || k.id); if (!k.context && k.why) title.append(el("small", "wait-reason", k.why)); face.append(title);
+    if (!k.context) face.append(el("span", ["ask", "stuck"].includes(k.kind) ? "warn" : "sr", k.status));
     [!k.context && k.status, k.measure, k.note, k.detail].filter(Boolean).forEach(text => note.append(el("p", "what detail", text)));
     toggles(face, k.key, open => { note.hidden = !open; });
     li.append(face, note); if (k.kids.length) li.append(twigs(k.key, k.kids));
@@ -649,15 +649,15 @@ function draw() {
   planned(box, filterPlan(roots, hidden));
   section(box, "Сейчас в работе", distinct(v.work), r => {
     const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
-    if (r.why) li.append(el("p", "dim", r.why)); if (!noRuns && r.step !== null) {
+    if (r.why) li.append(el("p", "wait-reason", r.why)); if (!noRuns && r.step !== null) {
       li.append(track(r));
       if (r.said) li.append(el("p", r.warn ? "warn" : "dim", r.said));
       if (r.pr) li.append(link(r.pr));
     }
     return li;
   }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
-  section(box, "Застряло", distinct(v.stuck), r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
-  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
+  section(box, "Застряло", distinct(v.stuck), r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "wait-reason" : "warn wait-reason", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
+  const waiting = r => { const li = line(r, r.topic); li.append(el("p", "wait-reason", r.why)); return li; };
   folded(box, "В очереди", v.queue.filter(r => r.kind === "open"), waiting);
   folded(box, "Отложено", v.queue.filter(r => r.kind === "later"), waiting);
   folded(box, "Агенты ведут сами", distinct(v.rest), waiting);
