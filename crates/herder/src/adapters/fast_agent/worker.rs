@@ -343,6 +343,13 @@ fn execute_cli(dir: &Path, row: &mut Value) -> io::Result<Outcome> {
         }
         Err(error) => return Err(error),
     };
+    #[cfg(target_os = "linux")]
+    {
+        // Persist both identities in the same write so the replacement runner
+        // can distinguish an orphan from a CLI whose supervisor is cleaning up.
+        row["fastAgentSupervisor"] =
+            json!(crate::process::capture_process(std::process::id(), "local").ok());
+    }
     record_process(dir, row, &mut child)?;
     let pid = child.id();
     let mut discover = |force| {

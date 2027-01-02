@@ -4,6 +4,9 @@ use super::*;
 use super::super::owner_binding::OwnerLaunchBinding;
 use std::sync::{mpsc,Mutex};
 
+#[cfg(target_os = "linux")]
+mod survivor;
+
 #[derive(Debug, PartialEq)]
 enum Recovery {
     Wait,
@@ -241,7 +244,12 @@ pub(super) fn snapshot(
     let guard = lock(dir)?;
     match guard.try_lock() {
         Ok(()) => reconcile(interruption_failure, dir, &guard, question_owner, registry),
-        Err(fs::TryLockError::WouldBlock) => Ok(while_owned(read(dir)?)),
+        Err(fs::TryLockError::WouldBlock) => {
+            let row = read(dir)?;
+            #[cfg(target_os = "linux")]
+            survivor::cancel_if_orphaned(dir, &row);
+            Ok(while_owned(row))
+        }
         Err(fs::TryLockError::Error(error)) => Err(error),
     }
 }

@@ -207,7 +207,9 @@ print('ok')
             rpc = runner(root);
             let active = rpc("getSession", key.clone());
             assert_eq!(active["status"], "running", "{active}");
-            assert_eq!(active["nativeLastTurn"]["turnId"], sent["nativeInputMessageId"]);
+            assert_eq!(
+                active["nativeLastTurn"]["turnId"], sent["nativeInputMessageId"]
+            );
             assert_eq!(rpc("sendMessage", send(id, msg)), sent);
             if msg != "orphan" {
                 fs::write(root.join(format!("{msg}.exit")), "").unwrap();
@@ -244,7 +246,9 @@ print('ok')
                 assert_eq!(stored["recoveryAttempts"], 2);
             } else {
                 assert_eq!(stored["recoveryAttempts"], 0);
-                assert_eq!(stored["info"]["nativeLastTurn"]["turnId"], sent["nativeInputMessageId"]);
+                assert_eq!(
+                    stored["info"]["nativeLastTurn"]["turnId"], sent["nativeInputMessageId"]
+                );
             }
         }
         if msg == "mismatch" {

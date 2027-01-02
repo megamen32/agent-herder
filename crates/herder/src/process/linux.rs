@@ -228,7 +228,7 @@ fn child_from_snapshot(
     })
 }
 /// Linux pidfds close the PID-reuse race between identity validation and signal.
-fn signal_identity(expected: &ProcessIdentity, signal: i32) -> io::Result<()> {
+pub(super) fn signal_identity(expected: &ProcessIdentity, signal: i32) -> io::Result<()> {
     if observe_process(expected) == ProcessObservation::Gone {
         return Ok(());
     }
