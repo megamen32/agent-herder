@@ -1,10 +1,11 @@
-//! Private bounded registration-metadata sweep over one existing pager.
-//! Counts only member/project-qualified metadata, not visible, indexed or
-//! refused sessions. The candidate-row budget includes every lookahead and
+//! Bounded registration-metadata sweep. The candidate-row budget includes every lookahead and
 //! is not a claim about SQLite's internal scan work. No transcript read,
-//! SourcePermit, indexing or public coverage/authority change.
+//! SourcePermit or authority change.
+use crate::domain::address::{InstanceRef, SessionRef};
+use rusqlite::Connection;
+
 use super::{
-    metadata_paging::{MetadataPage, MetadataPager, PageRequest},
+    metadata_paging::{CandidatePager, PageRequest, RegistrationPage},
     REGISTRY_LIMIT,
 };
 
@@ -51,9 +52,9 @@ impl MetadataSweep {
     }
 
     /// Do not count any inconsistent page or let a missing cursor imply tail.
-    pub(super) fn account_page(
+    pub(super) fn account_page<T>(
         &mut self,
-        page: &MetadataPage<'_, '_>,
+        page: &RegistrationPage<'_, '_, T>,
         limit: usize,
         remaining: usize,
     ) -> Result<(), &'static str> {
@@ -79,7 +80,26 @@ impl MetadataSweep {
 
 /// Bounded internal driver only. An error stops this sweep; it cannot start
 /// again at the first page or yield an apparently complete metadata report.
-pub(super) fn sweep(pager: &MetadataPager<'_>, budget: SweepBudget) -> MetadataSweep {
+#[cfg(test)]
+pub(super) fn sweep(
+    pager: &super::metadata_paging::MetadataPager<'_>,
+    budget: SweepBudget,
+) -> MetadataSweep {
+    sweep_pages(
+        budget,
+        |request, limit| pager.page(request, limit),
+        |_| Ok(()),
+    )
+}
+
+fn sweep_pages<'p, 'a: 'p, T>(
+    budget: SweepBudget,
+    mut read_page: impl FnMut(
+        PageRequest<'_, 'p, 'a>,
+        usize,
+    ) -> Result<RegistrationPage<'p, 'a, T>, &'static str>,
+    mut visit_page: impl FnMut(Vec<T>) -> Result<(), &'static str>,
+) -> MetadataSweep {
     let mut report = MetadataSweep::new();
     if !(1..=REGISTRY_LIMIT).contains(&budget.page_size)
         || !(1..=MAX_PAGES).contains(&budget.max_pages)
@@ -108,7 +128,7 @@ pub(super) fn sweep(pager: &MetadataPager<'_>, budget: SweepBudget) -> MetadataS
             PageRequest::Continue(cursor.as_ref())
         };
         report.pages_attempted += 1;
-        let page = match pager.page(request, limit) {
+        let page = match read_page(request, limit) {
             Ok(page) => page,
             Err(reason) => {
                 report.end = SweepEnd::Unavailable(reason);
@@ -119,10 +139,71 @@ pub(super) fn sweep(pager: &MetadataPager<'_>, budget: SweepBudget) -> MetadataS
             report.end = SweepEnd::Unavailable(reason);
             return report;
         }
+        if let Err(reason) = visit_page(page.members) {
+            report.end = SweepEnd::Unavailable(reason);
+            return report;
+        }
         if !page.has_more {
             report.end = SweepEnd::SnapshotTail;
             return report;
         }
         cursor = page.next;
+    }
+}
+
+const STOPPED: &str = "registration_walk_budget";
+
+/// Visit raw registrations on the caller's pinned, authorized read snapshot.
+/// The callback must apply membership and exact binding checks; this walk
+/// grants nothing. The returned flag means partial (row, page or time budget).
+/// The rowid is only a recency hint for refresh ordering, never a cursor.
+pub fn walk_registration_candidates(
+    db: &Connection,
+    principal: &str,
+    instance: &InstanceRef,
+    generation: &str,
+    should_stop: impl Fn() -> bool,
+    mut visit: impl FnMut(SessionRef, &str, i64) -> Result<(), &'static str>,
+) -> Result<bool, &'static str> {
+    let pager = CandidatePager {
+        db,
+        principal,
+        instance,
+        generation,
+    };
+    let report = sweep_pages(
+        SweepBudget {
+            page_size: REGISTRY_LIMIT,
+            max_pages: MAX_PAGES,
+            max_candidate_rows: MAX_CANDIDATE_ROWS,
+        },
+        |request, limit| {
+            if should_stop() {
+                return Err(STOPPED);
+            }
+            match pager.page(request, limit) {
+                Err("scope_unavailable") if should_stop() => Err(STOPPED),
+                other => other,
+            }
+        },
+        |candidates| {
+            for (session, native, rowid) in candidates {
+                if should_stop() {
+                    return Err(STOPPED);
+                }
+                match visit(session, &native, rowid) {
+                    Err("scope_unavailable") if should_stop() => return Err(STOPPED),
+                    outcome => outcome?,
+                }
+            }
+            Ok(())
+        },
+    );
+    match report.end {
+        SweepEnd::SnapshotTail => Ok(false),
+        SweepEnd::IncompletePageBudget
+        | SweepEnd::IncompleteCandidateBudget
+        | SweepEnd::Unavailable(STOPPED) => Ok(true),
+        SweepEnd::Unavailable(reason) => Err(reason),
     }
 }

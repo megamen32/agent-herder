@@ -1,6 +1,6 @@
 use super::super::super::{
     authority::{
-        bounded_candidate, bounded_workspace, read_selected, registered_visible,
+        exact_registered_candidate, bounded_workspace, read_selected, registered_visible,
         resolve_exact_for_test, resolve_with,
     },
     corpus,
@@ -74,8 +74,8 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
     assert!(truncated);
     assert_eq!(visible.len(), 1);
     let registry = FixtureRegistry(&tx);
-    let bounded = |native: &str| {
-        bounded_candidate(
+    let select = |native: &str| {
+        exact_registered_candidate(
             &tx,
             &registry,
             "synthetic-owner",
@@ -86,20 +86,22 @@ fn first_page_and_beyond_page_require_identical_revision_evidence() {
             &[],
         )
     };
-    let (session, address_in_bound, workspace) = bounded("native-recent-2048").unwrap();
+    let (session, address_in_bound, workspace) = select("native-recent-2048").unwrap();
     assert_eq!(workspace.project(&tx, &session).unwrap(), PathBuf::new());
     let shared = current_revision(&tx, &session, &address_in_bound).unwrap();
     assert_eq!(shared.revision, "fixture-revision");
-    assert_eq!(bounded("native-old").err(), Some("RAG scope denied"));
+    let (old, _, workspace) = select("native-old").unwrap();
+    assert_eq!(old, SessionRef("old".into()));
+    assert_eq!(workspace.project(&tx, &old).unwrap(), PathBuf::from("/fixture/project/nested"));
     assert_eq!(
-        bounded("native-foreign-owner").err(),
+        select("native-foreign-owner").err(),
         Some("RAG scope denied")
     );
     assert_eq!(
-        bounded("native-foreign-generation").err(),
+        select("native-foreign-generation").err(),
         Some("RAG scope denied")
     );
-    assert_eq!(bounded("native-deleted").err(), Some("RAG scope denied"));
+    assert_eq!(select("native-deleted").err(), Some("RAG scope denied"));
 
     for (native, partial) in [("native-recent-2048", false), ("native-old", true)] {
         let CandidatePreparation::PendingFreshResolution(candidate) =
@@ -290,8 +292,8 @@ fn filtered_workspace_reuse_is_same_snapshot_and_session_only() {
     let blocked = [PathBuf::from("/fixture/project")];
     let registry = FixtureRegistry(&tx);
     let instance = instance();
-    let bounded = |native: &str, denied: &[PathBuf]| {
-        bounded_candidate(
+    let select = |native: &str, denied: &[PathBuf]| {
+        exact_registered_candidate(
             &tx,
             &registry,
             "synthetic-owner",
@@ -302,7 +304,7 @@ fn filtered_workspace_reuse_is_same_snapshot_and_session_only() {
             denied,
         )
     };
-    let (session, address, workspace) = bounded("native-recent-2048", &allowed).unwrap();
+    let (session, address, workspace) = select("native-recent-2048", &allowed).unwrap();
     assert_eq!(session, SessionRef("recent-2048".into()));
     assert_eq!(address.native_session_id, "native-recent-2048");
     assert_eq!(
@@ -310,16 +312,15 @@ fn filtered_workspace_reuse_is_same_snapshot_and_session_only() {
         PathBuf::from("/fixture/project/nested")
     );
     assert_eq!(
-        bounded("native-recent-2048", &blocked).err(),
+        select("native-recent-2048", &blocked).err(),
         Some("RAG scope denied")
     );
     for native in [
-        "native-old",
         "native-foreign-owner",
         "native-foreign-generation",
         "native-deleted",
     ] {
-        assert_eq!(bounded(native, &allowed).err(), Some("RAG scope denied"));
+        assert_eq!(select(native, &allowed).err(), Some("RAG scope denied"));
     }
     let witness = || {
         bounded_workspace(&tx, &registered, &allowed)

@@ -1,12 +1,9 @@
 //! Canonical owner-visible session scope for semantic indexing. The text of a
 //! session comes from herder's own word index, never a native transcript.
 mod authority;
-// Bounded metadata traversal only; not wired into indexing/source permits.
-#[allow(dead_code)]
 mod metadata_paging;
-// Private bounded snapshot traversal; no background/index activation.
-#[allow(dead_code)]
 mod metadata_sweep;
+pub use metadata_sweep::walk_registration_candidates;
 mod corpus;
 mod injected;
 mod paths;

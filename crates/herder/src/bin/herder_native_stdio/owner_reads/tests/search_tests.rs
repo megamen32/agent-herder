@@ -501,3 +501,91 @@ use super::*;
         }
         assert_eq!(collect(inflight, true)["results"], json!([]));
     }
+
+#[test]
+fn registered_search_finds_position_2049_but_not_foreign_or_unproved_matches() {
+    let f = Fixture::new();
+    let instance = &f.policy.instance;
+    let old = f.create("alice", "old", instance, "z-old");
+    let foreign = f.create("bob", "foreign", instance, "a-foreign");
+    let unproved = SessionAddress {
+        instance: instance.clone(),
+        native_session_id: "a-0001".into(),
+    };
+    {
+        let metadata = fs::metadata(&f.policy.gate).unwrap();
+        let _gate = acquire_pinned(&f.policy.gate, metadata.dev(), metadata.ino()).unwrap();
+        let mut db = Connection::open(&f.policy.db).unwrap();
+        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3))
+            .unwrap();
+        let tx = db.transaction().unwrap();
+        // These are correctly sealed bindings but have no member receipt.
+        // Old is the 2049th candidate by both recency and immutable key.
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO session_bindings SELECT printf('a-%04d',i),?2,?3,printf('a-%04d',i) FROM n",
+            params![REGISTRY_LIMIT as i64, instance.node.0, instance.instance_id],
+        ).unwrap();
+        tx.execute_batch(
+            "INSERT INTO lineage
+                SELECT session_ref,'alice',NULL,NULL,'now' FROM session_bindings WHERE session_ref LIKE 'a-%';
+             INSERT INTO humanstop_scopes
+                SELECT session_ref,'global' FROM session_bindings WHERE session_ref LIKE 'a-%';
+             INSERT INTO humanstop_scopes
+                SELECT session_ref,'session:'||session_ref FROM session_bindings WHERE session_ref LIKE 'a-%';",
+        ).unwrap();
+        tx.execute(
+            "INSERT INTO humanstop_sessions
+             SELECT session_ref,?1,'fixture:'||session_ref,'now'
+             FROM session_bindings WHERE session_ref LIKE 'a-%'",
+            [&f.policy.generation],
+        ).unwrap();
+        tx.commit().unwrap();
+    }
+    f.index(&[
+        (old, "zirconneedle permitted"),
+        (foreign, "zirconneedle foreign"),
+        (unproved, "zirconneedle unproved"),
+    ]);
+
+    let run = |load_registry| {
+        let started = std::time::Instant::now();
+        let reply = payload(handle_read::handle_with_registry(
+            &identity("alice"),
+            None,
+            &search("zirconneedle"),
+            &f.policy,
+            instance,
+            &f.root,
+            &|method, params: Value| -> Result<Value, ReadError> {
+                assert_eq!(method, "getRawTranscript");
+                assert_eq!(params["id"], "z-old");
+                Err(ReadError("use cached index in this fixture".into()))
+            },
+            &|corpus| {
+                let rows = corpus.sessions.iter().map(|(_, address)| {
+                    assert_eq!(address.native_session_id, "z-old");
+                    ("z-old".to_owned(), json!({"id":"z-old"}))
+                }).collect();
+                Ok(SearchMetadata { rows, complete: true })
+            },
+            load_registry,
+        ).unwrap());
+        (reply, started.elapsed())
+    };
+    let (previous, before) = run(|identity, policy, instance| {
+        registered_corpus_with_limit(identity, policy, instance, REGISTRY_LIMIT, None)
+    });
+    let (result, after) = run(search_registry::search_corpus);
+    println!("full fixture search: before={before:?}; after={after:?}");
+    assert_eq!(previous["registry_truncated"], true, "{previous}");
+    assert_eq!(previous["coverage"], "partial", "{previous}");
+    assert_eq!(previous["total_hits"], 0, "{previous}");
+    assert_eq!(result["registry_truncated"], false, "{result}");
+    assert_eq!(result["authorized_sessions"], 1, "{result}");
+    assert_eq!(result["total_hits"], 1, "{result}");
+    assert_eq!(result["hits"][0]["session_ref"], "old", "{result}");
+    assert!(result["hits"][0]["excerpt"].as_str().unwrap().contains("zirconneedle"));
+    assert!(!result.to_string().contains("foreign"));
+    assert!(!result.to_string().contains("unproved"));
+}

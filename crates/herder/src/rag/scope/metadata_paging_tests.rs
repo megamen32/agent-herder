@@ -39,7 +39,7 @@ fn exact_candidate_continuity_for_page_sizes_and_foreign_scope() {
         let mut observed = Vec::new();
         loop {
             let (page, more) = read_candidates(&tx, "owner", &instance, "g", &after, size).unwrap();
-            observed.extend(page.iter().map(|(_, native)| native.clone()));
+            observed.extend(page.iter().map(|(_, native, _)| native.clone()));
             if !more {
                 break;
             }
@@ -260,4 +260,28 @@ fn actual_lookahead_without_cursor_is_not_a_tail_or_count() {
         (report.candidate_rows, report.examined, report.members),
         (0, 0, 0)
     );
+}
+
+#[test]
+fn exhausted_walk_keeps_visited_rows_but_does_not_claim_tail() {
+    use super::super::walk_registration_candidates;
+    use std::cell::Cell;
+
+    let db = fixture();
+    let tx = db.unchecked_transaction().unwrap();
+    let visited = Cell::new(0);
+    let partial = walk_registration_candidates(
+        &tx,
+        "owner",
+        &instance(),
+        "g",
+        || visited.get() == 2,
+        |_, _, _| {
+            visited.set(visited.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(partial);
+    assert_eq!(visited.get(), 2);
 }

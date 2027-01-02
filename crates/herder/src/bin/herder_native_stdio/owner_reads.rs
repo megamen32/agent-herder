@@ -76,6 +76,8 @@ mod dispatch;
 mod observe;
 #[path = "owner_reads/handle_read_decide.rs"]
 mod handle_read_decide;
+#[path = "owner_reads/search_registry.rs"]
+mod search_registry;
 #[path = "owner_reads/handle_read.rs"]
 mod handle_read;
 #[path = "owner_reads/dated.rs"]
