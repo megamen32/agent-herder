@@ -32,7 +32,7 @@ class MacRunner(unittest.TestCase):
     def test_watcher_checks_actual_pr_head_and_merge_not_job_name(self):
         run = {"event": "pull_request", "id": 42, "run_attempt": 2, "head_sha": "b" * 40,
                "head_repository": {"id": 4}, "pull_requests": [{"number": 45}]}
-        pr = {"number": 45, "state": "open", "head": {"repo": {"id": 4}, "sha": "b" * 40},
+        pr = {"number": 45, "state": "open", "draft": False, "head": {"repo": {"id": 4}, "sha": "b" * 40},
               "base": {"repo": {"id": 4}}, "merge_commit_sha": "a" * 40}
         job = {"name": f"macos (macos-15, {ARM}) / Mac request {ARM} 45 {'a' * 40} true false",
                "status": "in_progress", "started_at": NOW.isoformat()}

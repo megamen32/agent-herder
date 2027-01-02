@@ -23,6 +23,17 @@ def age(now, timestamp):
     return (now - datetime.fromisoformat(timestamp.replace("Z", "+00:00"))).total_seconds()
 
 
+def direct_pr_ready(pr):
+    # Mirror the workflow's live draft/full-ci admission. The triggering event
+    # is a snapshot and its job can remain in progress after the label changes.
+    draft = pr.get("draft")
+    labels = pr.get("labels")
+    return draft is False or (
+        draft is True and isinstance(labels, list)
+        and any(isinstance(label, dict) and label.get("name") == "full-ci" for label in labels)
+    )
+
+
 def candidate(run, job, pr, repo_id, now):
     match = REQUEST.fullmatch(job["name"].rsplit(" / ", 1)[-1])
     if not match or job["status"] != "in_progress":
@@ -42,6 +53,7 @@ def candidate(run, job, pr, repo_id, now):
         pr["number"] == int(number)
         and any(link["number"] == int(number) for link in run.get("pull_requests", ()))
         and pr["state"] == "open"
+        and direct_pr_ready(pr)
         and (pr.get("head", {}).get("repo") or {}).get("id") == repo_id
         and (pr.get("base", {}).get("repo") or {}).get("id") == repo_id
         and (run.get("head_repository") or {}).get("id") == repo_id
