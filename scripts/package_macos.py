@@ -20,7 +20,7 @@ BINS = (
     ("deploy/fleet/owner-bootstrap/Cargo.toml", ("ahap-owner-bootstrap",)),
     ("crates/herder-rollout/Cargo.toml", ("herder-rollout",)),
     ("crates/herder/Cargo.toml",
-     ("herder_native_stdio", "herder_process_worker", "herder_state_migrate", "herder_zcode_ahap")),
+     ("herder_native_stdio", "herder_process_worker", "herder_state_migrate", "herder_zcode_ahap", "herder_ahap_mcp")),
 )
 
 
@@ -30,16 +30,10 @@ def native_target(system, machine):
 
 
 def version_for(repo, sha, explicit=None):
-    if explicit is not None:
-        if release_channel.parse_version(explicit) is None:
-            raise ValueError("stable/trial version must be vX.Y.Z[-rc.N]")
-        return explicit
-    stamp = subprocess.check_output(
-        ["git","-C",str(repo),"show","-s","--format=%cd","--date=format-local:%Y%m%d.%H%M",sha],
-        text=True,env={**os.environ,"TZ":"UTC"}).strip()
-    if not re.fullmatch(r"\d{8}\.\d{4}",stamp):
-        raise ValueError("invalid source commit timestamp")
-    return f"dev-{stamp}-{sha[:8]}"
+    args = ["python3", str(Path(__file__).with_name("herder_version.py")), "build", "--head", sha]
+    if explicit:
+        args.extend(("--tag", explicit))
+    return subprocess.check_output(args, cwd=repo, text=True).strip()
 
 
 def cargo_commands(target, check=False):
@@ -62,7 +56,7 @@ def package(repo, sha, target, web, output, version=None, check=False):
     version=version_for(repo,sha,version)
     target_dir=repo/"target-rust-core"
     env={**os.environ,"CARGO_TARGET_DIR":str(target_dir),
-         "HERDER_RELEASE_VERSION":version if release_channel.parse_version(version) else f"dev-{sha}"}
+         "HERDER_RELEASE_VERSION":version}
     for args in cargo_commands(target,check):
         subprocess.run(args,cwd=repo,env=env,check=True)
     if check:
@@ -76,6 +70,7 @@ def package(repo, sha, target, web, output, version=None, check=False):
             if arches != [platform.machine()]:
                 raise ValueError(f"{binary.name}: wrong native architecture")
             shutil.copy2(binary,stage/binary.name)
+        (web / "VERSION").write_text(version + "\n")
         release_channel.pack(stage,web,version,sha,output,target=target)
     print(f"Native {target} release bundle for {sha}: {release_channel.bundle_name(target,sha)}")
 

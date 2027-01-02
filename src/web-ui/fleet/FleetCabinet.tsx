@@ -11,7 +11,20 @@ import {harnessLabel} from '../session-list-quick-filters.js';
 import {failedSessionSnapshot,type FleetSessionSnapshot} from './session-snapshot.js';
 import {activeActivityIndex,type ActiveActivityRow} from '../active-activity.js';
 // Public machine catalog only: names to show while the first answer is on its way.
-const fleetCatalog:FleetHost[]=[
+type VersionedHost = FleetHost & {
+ herder?: {version?:string|null;protocolVersion?:string|null;compatibility?:string};
+};
+
+export function fleetVersionLabel(info: VersionedHost["herder"]): string {
+ if (!info) return "";
+ const status = ({
+  compatible:"Совместимо",legacy:"Прежний протокол, версия не сообщена",unknown:"Совместимость не подтверждена",
+  update_peer:"Несовместимо: обновите этот узел",update_local:"Несовместимо: обновите Herder на этой машине",
+ } as Record<string,string>)[info.compatibility ?? ""] ?? "Совместимость не подтверждена";
+ return [info.version, info.protocolVersion && `протокол ${info.protocolVersion}`, status].filter(Boolean).join(" · ");
+}
+
+const fleetCatalog:VersionedHost[]=[
  {hostId:'roomhacker-server-100',label:'Сервер 100',uiUrl:'https://agent.bezrabotnyi.com',state:'stale',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[]},
  {hostId:'server-44',label:'Сервер 44',uiUrl:'https://agent44.bezrabotnyi.com',state:'stale',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[]},
  {hostId:'roomhacker-server-88',label:'Сервер 88',uiUrl:'https://agent88.bezrabotnyi.com',state:'stale',fetchedAt:null,expiresAt:null,generation:null,createHarnesses:[]},
@@ -37,7 +50,8 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
  // The catalog of a machine says which chats it holds; the activity says which of them work right now.
  const activity=useMemo(()=>activeActivityIndex(activityRows??[]),[activityRows]);
  const working=(a:MeshAddress)=>Boolean(activity.get(`${a.hostId.toLowerCase()}|${a.harness}|${a.nativeSessionId}`));
- const [hosts,setHosts]=useState<FleetHost[]>(fleetCatalog),[hostId,setHostId]=useState(defaultHostId??'');
+ const [hosts,setHosts]=useState<VersionedHost[]>(fleetCatalog),[hostId,setHostId]=useState(defaultHostId??'');
+ const [localVersion,setLocalVersion]=useState<string>();
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(true),[complete,setComplete]=useState(true);
  const [hostsError,setHostsError]=useState(''),[chatsError,setChatsError]=useState(''),[refresh,setRefresh]=useState(0);
  const [silent,setSilent]=useState(''),[chats,setChats]=useState<FleetSessionSnapshot<FleetSession>|null>(null),[loadingMore,setLoadingMore]=useState(false);
@@ -51,6 +65,8 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
    // Only the button asks the machines anew; the timer reads what the server already knows.
    client.hosts(abort.signal,forced).then(r=>{
     if(abort.signal.aborted)return;
+    const version = (r as {localVersion?: unknown}).localVersion;
+    setLocalVersion(typeof version === "string" ? version : undefined);
     setHosts(r.hosts);setComplete(r.complete);setHostsError('');setLoaded(true);
    }).catch(cause=>{if(!abort.signal.aborted)setHostsError(hostsProblem(cause));})
     .finally(()=>{if(active===abort)active=undefined;if(!abort.signal.aborted)setLoading(false);});
@@ -85,7 +101,9 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
  const counted=chats?all.map(s=>({hostId:s.address.hostId,working:working(s.address)})):null;
  const nameOf=(id:string)=>{const host=shown.find(h=>h.hostId===id);return host?machineName(host):id;};
  return <section className="fleet-cabinet" aria-label="Машины и чаты">
-  <header><button type="button" className="btn" disabled={loading} onClick={()=>setRefresh(r=>r+1)}>{loading?'Обновляю…':'Обновить'}</button></header>
+  <header><button type="button" className="btn" disabled={loading} onClick={()=>setRefresh(r=>r+1)}>{loading?'Обновляю…':'Обновить'}</button>
+   {localVersion&&<p className="hint">Herder на этой машине: {localVersion}</p>}
+  </header>
   {hostsError&&<p className="notice bad" role="alert">{hostsError}{loaded&&' Ниже последнее известное состояние.'}</p>}
   {loaded&&!complete&&<p className="notice wait" role="status">Не все машины ответили. Проверяю связь каждые 30 секунд.</p>}
   <ul className="rows fleet-machines" aria-label="Машины">{shown.map(host=>{
@@ -93,6 +111,7 @@ export function FleetCabinet({defaultHostId,onSelectedHostChange,onOpenChat,onNe
    return <li key={host.hostId}><button type="button" className="fleet-machine" aria-pressed={hostId===host.hostId} disabled={!loaded} onClick={()=>pick(hostId===host.hostId?'':host.hostId)}>
     <span className="row-top"><strong>{machineName(host)}</strong><span className={`state ${loaded?machineTone(host):''}`}>{loaded?machineStatus(host):'Проверяю…'}</span></span>
     <span className="row-sub">{loaded&&host.state!=='ready'?machineReason(host):machineCountsLabel(counts)}</span>
+    {loaded&&<span className="row-sub">{fleetVersionLabel(host.herder??{})}</span>}
    </button></li>;})}</ul>
   {loaded&&<section className="fleet-chats" aria-label="Последние чаты">
    <div className="fleet-chats-head"><h2 className="section-title">{selected?`Чаты: ${machineName(selected)}`:'Последние чаты'}</h2>

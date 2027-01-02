@@ -107,7 +107,8 @@ def build(source, target, jobs, tool_paths, herder, watch, owner_home):
     }
     options = dict(cwd=repo, env=env, timeout=60, stdin=subprocess.DEVNULL)
     run("/usr/bin/git", "init", "-q", **options)
-    run("/usr/bin/git", "fetch", "--no-tags", "--depth=1",
+    # The dev version uses first-parent history of this exact source.
+    run("/usr/bin/git", "fetch", "--no-tags",
         "https://github.com/megamen32/agent-herder.git", source, **options)
     run("/usr/bin/git", "checkout", "--detach", "FETCH_HEAD", **options)
     if subprocess.check_output(["/usr/bin/git", "rev-parse", "HEAD"], text=True, **options).strip() != source:

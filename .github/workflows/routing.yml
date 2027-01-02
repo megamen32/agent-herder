@@ -107,6 +107,7 @@ jobs:
           python3 -m unittest discover -s deploy/build-keeper -p "test_build_*.py"
           python3 -m unittest discover -s deploy/pg-virtualenv
           python3 -m unittest discover -s tests/native -p test_release_channel.py
+          python3 -m unittest discover -s tests/native -p test_versioning.py
           python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py
           python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_platform_service.py

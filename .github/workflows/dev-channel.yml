@@ -26,6 +26,7 @@ jobs:
     permissions:
       actions: read
       contents: write
+      pull-requests: read
       id-token: write
       attestations: write
     env:
@@ -48,6 +49,7 @@ jobs:
           }
           published=$(sed -n 's/^dev //p' <<< "$title")
           python3 scripts/release_channel.py dev "$SHA" "$published" | tee -a "$GITHUB_OUTPUT"
+          echo "published=$published" >> "$GITHUB_OUTPUT"
           echo "exists=$([ -n "$title" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Pack
         if: steps.decide.outputs.publish == 'true'
@@ -57,7 +59,9 @@ jobs:
           gh run download "${{ github.event.workflow_run.id }}" -n web-static -D in/web
           tar --zstd -C in/bin -xf in/release-binaries.tar.zst
           (cd in/bin && sha256sum -c SHA256SUMS && test "$(cat SOURCE_SHA)" = "$SHA")
-          version="dev-$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d.%H%M "$SHA")-${SHA:0:8}"
+          version="$(python3 scripts/herder_version.py build --head "$SHA")"
+          test "$(cat in/bin/VERSION)" = "$version"
+          test "$(cat in/web/VERSION)" = "$version"
           python3 scripts/release_channel.py pack in/bin in/web "$version" "$SHA" out
       - uses: actions/attest-build-provenance@v2
         if: steps.decide.outputs.publish == 'true'
@@ -65,12 +69,19 @@ jobs:
           subject-path: out/*
       - name: Publish
         if: steps.decide.outputs.publish == 'true'
+        env:
+          PREVIOUS: ${{ steps.decide.outputs.published }}
+          CI_RUN: ${{ github.event.workflow_run.html_url }}
         run: |
-          notes="Latest build of main that passed the full CI: commit $SHA. The tag and the source archives below stay at the first dev build; only the attached files are updated. Stable versions: https://github.com/$GH_REPO/releases/latest
-
-          $(python3 scripts/release_reliability.py unmeasured "${{ github.event.workflow_run.html_url }}")"
+          set -o pipefail
+          printf 'Main commit: %s. The dev tag is fixed; the assets below are the checked build.\n\n' "$SHA" > notes.md
+          base="${PREVIOUS:-$(git tag --merged "$SHA" --sort=-version:refname 'v[0-9]*' | sed -n '1p')}"
+          python3 scripts/herder_version.py notes --head "$SHA" --base "$base" --version "$(cat out/VERSION)" \
+            --github-repository "$GH_REPO" --repo "$GITHUB_SERVER_URL/$GH_REPO" |
+            python3 scripts/release_channel.py notes >> notes.md
+          python3 scripts/release_reliability.py unmeasured "$CI_RUN" >> notes.md
           if [ "${{ steps.decide.outputs.exists }}" != true ]; then
-            gh release create dev --prerelease --latest=false --target "$SHA" --title "dev" --notes "$notes"
+            gh release create dev --prerelease --latest=false --target "$SHA" --title "dev" --notes-file notes.md
           fi
           gh release upload dev out/* --clobber
-          gh release edit dev --title "dev $SHA" --notes "$notes" --prerelease --latest=false
+          gh release edit dev --title "dev $SHA" --notes-file notes.md --prerelease --latest=false

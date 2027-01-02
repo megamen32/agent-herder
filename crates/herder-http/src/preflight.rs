@@ -231,7 +231,13 @@ fn local_peer((host, instance, harness): (String, String, String), server: Prima
         harness,
         call: Box::new(move |name, args| {
             let server = server.clone();
-            Box::pin(async move { read_local(&server, name, args, prepare).await })
+            Box::pin(async move {
+                let mut reply = read_local(&server, name, args, prepare).await?;
+                if name == "discover_instances" {
+                    herder::application::fleet::compat::describe_instances(&mut reply);
+                }
+                Ok(reply)
+            })
         }),
     }
 }

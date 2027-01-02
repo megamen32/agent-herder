@@ -4,6 +4,7 @@ use super::super::{BrowserSubmitError, Config, drafts::SendState, Provider, Reco
 use super::capabilities::*;
 use super::options::*;
 use super::*;
+use crate::adapters::ahap_contract::negotiation;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -115,11 +116,13 @@ impl Runner {
         let config = &self.config;
         if method == "initialize" {
             if self.initialized
-                || params["ahapVersion"] != "0.1"
+                || params["ahapVersion"] != negotiation::LEGACY_VERSION
                 || params["harness"] != config.provider.name()
             {
                 return Err(RpcError::Protocol);
             }
+            negotiation::check_client(params["protocolVersion"].as_str())
+                .map_err(|(code, message)| RpcError::Compatibility(code, message))?;
             self.initialized = true;
             // Browser owners defer `init` until the first request, which may never come.
             self.resume_kept();

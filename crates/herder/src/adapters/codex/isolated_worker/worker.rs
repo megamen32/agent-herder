@@ -177,7 +177,7 @@ impl IsolatedWorker {
         let hello = connection.request(
             "initialize",
             json!({
-                "clientInfo": {"name":"herder-isolated-worker","version":env!("CARGO_PKG_VERSION")},
+                "clientInfo": {"name":"herder-isolated-worker","version":crate::VERSION},
                 "capabilities":{"experimentalApi":true},
             }),
             Duration::from_secs(10),

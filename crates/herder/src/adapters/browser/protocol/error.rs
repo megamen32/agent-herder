@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 pub(in crate::adapters::browser) enum RpcError {
     Invalid,
     Protocol,
+    Compatibility(i32, &'static str),
     Unsupported,
     Identity,
     Missing,
@@ -41,6 +42,7 @@ impl RpcError {
         let (code, message) = match self {
             Self::Parse => (-32700, "invalid JSON"),
             Self::Protocol => (-32600, "invalid request or adapter initialization sequence"),
+            Self::Compatibility(code, message) => (code, message),
             Self::Unsupported => (-32601, "method is not supported by this browser adapter"),
             Self::Invalid => (-32602, "invalid browser adapter parameters"),
             Self::Identity | Self::Missing | Self::RateLimited(_) | Self::Paused(..) => return super::methods::read_error(self, id),

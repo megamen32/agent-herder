@@ -2,7 +2,7 @@ use super::*;
 #[test]
 fn portable_contract_has_standalone_schemas() {
     let doc = contract_document();
-    assert_eq!(doc["ahapVersion"], "0.1");
+    assert_eq!(doc["ahapVersion"], negotiation::VERSION);
     assert_eq!(doc["methods"].as_object().unwrap().len(), METHODS.len());
     assert_eq!(doc["methods"]["sendMessage"]["effect"], "once");
     assert_eq!(doc["methods"]["getSession"]["required"], true);

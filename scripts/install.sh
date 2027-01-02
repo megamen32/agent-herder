@@ -86,7 +86,7 @@ main() {
         # A retained symlink is not a retained release. Refuse a cleaned or
         # incomplete previous version before changing either link.
         case "$back" in releases/*) version=${back#releases/} ;; *) fail "invalid previous version; installed version is unchanged" ;; esac
-        case "$version" in ''|.*|*[!A-Za-z0-9._-]*) fail "invalid previous version; installed version is unchanged" ;; esac
+        case "$version" in ''|.*|*[!A-Za-z0-9._+-]*) fail "invalid previous version; installed version is unchanged" ;; esac
         [ -d "$home/$back" ] && [ -f "$home/$back/VERSION" ] &&
             [ "$(cat "$home/$back/VERSION")" = "$version" ] ||
             fail "previous version is missing or incomplete; installed version is unchanged"
@@ -143,7 +143,7 @@ sys.exit(0 if len(payload) <= 512 and len(parts) == 2
     fi
     tar -xzf "$tmp/$bundle" -C "$tmp"
     version=$(cat "$tmp/agent-herder/VERSION")
-    case "$version" in ''|.*|*[!A-Za-z0-9._-]*) fail "bad version '$version' in the bundle" ;; esac
+    case "$version" in ''|.*|*[!A-Za-z0-9._+-]*) fail "bad version '$version' in the bundle" ;; esac
 
     if [ -n "$mac_target" ]; then
         [ "$(cat "$tmp/agent-herder/SOURCE_SHA")" = "$source_sha" ] &&

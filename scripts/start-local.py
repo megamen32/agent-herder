@@ -256,7 +256,7 @@ def run(home):
                         if listening:
                             try:
                                 with opener.open(f'http://{address}/health',timeout=1) as response:
-                                    if response.status==200 and json.load(response)=={'ok':True} and process.poll() is None:
+                                    if response.status==200 and json.load(response).get('ok') is True and process.poll() is None:
                                         break
                             except (OSError,ValueError):
                                 pass

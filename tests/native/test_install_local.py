@@ -43,7 +43,7 @@ assert addr.startswith('127.0.0.1:')
 class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   if self.path!='/health':self.send_error(404);return
-  self.send_response(200);self.end_headers();self.wfile.write(b'{"ok":true}')
+  self.send_response(200);self.end_headers();self.wfile.write(b'{"ok":true,"version":"0.3.0","fleetProtocol":"1"}')
 server=http.server.HTTPServer(('127.0.0.1',int(addr.split(':')[1])),Handler)
 print('herder-http: listening on '+addr,flush=True)
 server.serve_forever()
@@ -273,7 +273,7 @@ args=sys.argv; addr=args[args.index('--listen')+1]
 class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   if self.path=='/health':
-   self.send_response(200);self.end_headers();self.wfile.write(b'{"ok":true}');return
+   self.send_response(200);self.end_headers();self.wfile.write(b'{"ok":true,"version":"0.3.0","fleetProtocol":"1"}');return
   self.send_error(404)
 server=http.server.HTTPServer(('127.0.0.1',int(addr.split(':')[1])),Handler)
 print('herder-http: listening on '+addr,flush=True);server.serve_forever()

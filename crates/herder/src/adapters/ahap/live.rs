@@ -13,6 +13,8 @@ pub(super) struct Live {
     pub(super) config: AhapConfig,
     pub(super) methods: HashSet<String>,
     pub(super) capabilities: Arc<Value>,
+    pub(super) protocol_version: Option<String>,
+    pub(super) build_version: Option<String>,
     pub(super) concurrent_reads: bool,
     pub(super) side: Arc<Side>,
     /// Whether this runner was asked for its public list before. A new runner starts with a new mark.

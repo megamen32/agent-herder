@@ -195,7 +195,7 @@ impl PersistentStdioBrowserMcp {
                 "params": {
                     "protocolVersion": "2025-06-18",
                     "capabilities": {},
-                    "clientInfo": {"name": "herder", "version": env!("CARGO_PKG_VERSION")}
+                    "clientInfo": {"name": "herder", "version": crate::VERSION}
                 }
             }),
             deadline,

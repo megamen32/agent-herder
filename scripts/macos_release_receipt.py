@@ -8,6 +8,7 @@ import sys
 import tarfile
 
 import release_channel
+from herder_version import promotion_tag
 
 
 def receipt(folder, expected_sha):
@@ -36,7 +37,9 @@ def receipt(folder, expected_sha):
         raise ValueError("inner source or target mismatch")
     if release_channel.parse_version(version):
         tag=version
-    elif re.fullmatch(r"dev-\d{8}\.\d{4}-"+sha[:8],version):
+    elif release_channel.parse_version("v" + version):
+        tag="v" + version
+    elif promotion_tag(version, sha) or re.fullmatch(r"dev-\d{8}\.\d{4}-"+sha[:8],version):
         tag="dev"
     else:
         raise ValueError("invalid native release version")

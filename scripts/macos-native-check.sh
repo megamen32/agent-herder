@@ -3,10 +3,12 @@
 set -euo pipefail
 SOURCE_SHA="$(git rev-parse HEAD)"
 test "$SOURCE_SHA" = "$(git rev-parse "$EXPECTED_SHA^{commit}")"
-export HERDER_RELEASE_VERSION="dev-$SOURCE_SHA"
+version_tag=""
 if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-  export HERDER_RELEASE_VERSION="$GITHUB_REF_NAME"
+  version_tag="$GITHUB_REF_NAME"
 fi
+HERDER_RELEASE_VERSION="$(python3 scripts/herder_version.py build --head "$SOURCE_SHA" --tag "$version_tag")"
+export HERDER_RELEASE_VERSION
 case "${1:?build or test}" in
   build)
     args=(--source-sha "$SOURCE_SHA" --target "$TARGET" --web-dir dist/web-static

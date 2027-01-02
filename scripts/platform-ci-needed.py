@@ -14,6 +14,7 @@ FULL = (True, True, True)
 INFRA = {
     '.github/workflows/macos.yml', '.github/workflows/routing.yml',
     'scripts/platform-ci-needed.py', 'tests/native/test_platform_ci_needed.py',
+    'scripts/herder_version.py', 'scripts/macos-native-check.sh',
     'Cargo.toml', 'Cargo.lock',
 }
 NATIVE_SETUP = {

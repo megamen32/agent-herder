@@ -194,3 +194,34 @@ pub fn tool_result(result: Result<Value, String>) -> Value {
         Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
     }
 }
+
+pub fn initialize(params: &Value) -> Value {
+    use herder::adapters::ahap_contract::negotiation as ahap;
+    use herder::compatibility::Compatibility::{UpdateLocal, UpdateRemote};
+    let offered = params["capabilities"]["experimental"][ahap::MCP_KEY]["protocolVersion"].as_str();
+    let code = match ahap::compatible(offered) {
+        UpdateLocal => Some(ahap::UPDATE_ADAPTER),
+        UpdateRemote => Some(ahap::UPDATE_CLIENT),
+        _ => None,
+    };
+    if let Some(code) = code {
+        return json!({"error":{"code":code,"message":ahap::refusal(code)}});
+    }
+    json!({"result":{"protocolVersion":protocol_version(params["protocolVersion"].as_str()),
+        "capabilities":{"tools":{"listChanged":true},
+            "experimental":{(ahap::MCP_KEY):{"protocolVersion":ahap::VERSION,"adapters":true}}},
+        "serverInfo":{"name":"herder-ahap-mcp","version":herder::VERSION}}})
+}
+
+#[cfg(test)]
+#[test]
+fn the_mcp_envelope_negotiates_ahap_separately() {
+    use herder::adapters::ahap_contract::negotiation as ahap;
+    let input = |version| json!({"protocolVersion":"2025-11-25","capabilities":{"experimental":{
+        (ahap::MCP_KEY):{"protocolVersion":version}
+    }}});
+    assert_eq!(initialize(&json!({}))["result"]["serverInfo"]["version"], herder::VERSION);
+    assert_eq!(initialize(&input("0.3"))["result"]["capabilities"]["experimental"][ahap::MCP_KEY]
+        ["protocolVersion"], ahap::VERSION);
+    assert_eq!(initialize(&input("1.0"))["error"]["code"], ahap::UPDATE_ADAPTER);
+}

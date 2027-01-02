@@ -31,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_channel  # noqa: E402
 import release_reliability as rr  # noqa: E402
+from herder_version import Commit, notes_from, patch_error, promotion_tag, resolve_pr_titles  # noqa: E402
 from stable_release_scan import (  # noqa: E402, F401
     ALLOWED_HOME_NAMES, SECRET_PATTERNS, changes, fetch_ci_bundle, fetch_dev_bundle,
     scan_notes, scan_public_package,
@@ -99,6 +100,8 @@ def candidate_decision(facts):
         return "already", "this commit is already a stable release"
     if not facts.get("full_ci"):
         return "wait", "full CI of the running commit has not passed"
+    if reason := facts.get("version_error"):
+        return "wait", reason
     scan = facts.get("scan_errors", [])
     if scan:
         return "blocked", f"public package check: {scan[0]}"
@@ -214,9 +217,11 @@ def probe_health(port):
         connection.request("GET", "/health")
         response = connection.getresponse()
         body = response.read(1024)
-        return response.status == 200 and json.loads(body.decode() or "{}").get("ok") is True
-    except (OSError, http.client.HTTPException, ValueError):
-        return False
+        report = json.loads(body.decode() or "{}")
+        version = report.get("version")
+        return response.status == 200 and report.get("ok") is True, version if isinstance(version, str) else None
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return False, None
     finally:
         connection.close()
 
@@ -519,6 +524,22 @@ def compact_candidate(candidate, running):
     return candidate
 
 
+def patch_changes(args, base, tag, sha):
+    # No network or tag mutation for an ordinary minor/major release.
+    if not base or release_channel.parse_version(base)[:2] != release_channel.parse_version(tag)[:2]:
+        return None
+    diff = gh_json(["api", f"repos/{args.repo}/compare/{base}...{sha}"])
+    rows = (diff or {}).get("commits", [])
+    if len(rows) != (diff or {}).get("total_commits"):
+        return "Cannot verify the whole patch range; no tag was created."
+    commits = {}
+    for row in rows:
+        subject, _, body = row["commit"]["message"].partition("\n")
+        commits[row["sha"]] = Commit(row["sha"], tuple(p["sha"] for p in row["parents"]), subject, body)
+    notes = resolve_pr_titles(notes_from(commits, sha), args.repo)
+    return patch_error(tag, base, notes, diff.get("status") == "ahead")
+
+
 def tick(args, journal_path=None):
     now = args.now or int(time.time() * 1000)
     journal_path = Path(journal_path or args.journal)
@@ -530,9 +551,9 @@ def tick(args, journal_path=None):
         soak = journal.get("soak")
         if soak and soak.get("date") != utc_day(now):
             journal["soak"] = soak = None
-        health_ok = False
+        health_ok, version = False, None
         if running:
-            health_ok = probe_health(args.port)
+            health_ok, version = probe_health(args.port)
             health = candidate.setdefault("health", {"checks": 0, "failed": 0, "last_ok_ms": None})
             if "binary_verified" not in candidate:
                 candidate["binary_verified"] = verify_binary(running)
@@ -553,6 +574,7 @@ def tick(args, journal_path=None):
                        if not r.get("draft") and release_channel.parse_version(r["tag_name"])
                        and release_channel.parse_version(r["tag_name"])[3] == float("inf")]
         released_tags = [r["tag_name"] for r in releases if not r.get("draft")]
+        latest_stable = release_channel.last_numbered(stable_tags)
         pushed = journal.setdefault("pushed", {})
         notified = journal.setdefault("notified", {})
 
@@ -570,27 +592,35 @@ def tick(args, journal_path=None):
             already = any(record.get("sha") == sha for record in pushed.values()) or any(
                 r.get("target_commitish") == sha and r["tag_name"] in stable_tags for r in releases)
             ci = full_check(args, journal, sha, now)
+            tag = promotion_tag(version, sha)
+            version_error = None
+            if tag is None:
+                version_error = "running Herder has not reported its numbered dev build for this commit"
+            elif latest_stable and release_channel.parse_version(tag) <= release_channel.parse_version(latest_stable):
+                version_error = f"{tag} is not newer than {latest_stable}; bump the product version on main"
             facts = {
                 "sha": sha, "elapsed_ms": now - running["start_ms"], "restarts": 0,
                 "faults": [], "rejected": journal.get("rejected", {}).get(sha),
-                "already_stable": already, "full_ci": ci.get("ok", False),
+                "already_stable": already, "full_ci": ci.get("ok", False), "version_error": version_error,
                 "health_ok": health_ok, "health_failed": candidate["health"]["failed"],
                 "chat": chat_activity(args.db, running["start_ms"], now),
                 "delivery": delivery_activity(args.db, args.topics, running["start_ms"], now),
                 "hand_out": candidate.setdefault("hand_out", {"runs": 0, "worked": 0, "failed": 0}),
             }
-            if not stable_tags and facts["full_ci"] and not already and not facts["rejected"]:
+            if not stable_tags and facts["full_ci"] and not already and not facts["rejected"] and not version_error:
                 facts["scan_errors"] = scan_first_stable(args, journal, sha, ci.get("run_id"), now)
             verdict, reason = candidate_decision(facts)
             decision.update({"sha": sha, "reason": reason})
             if verdict == "release":
-                tag = next_version(released_tags)
-                existing = tag_sha(args, tag)
-                while existing and existing != sha:
-                    released_tags = released_tags + [tag]
-                    tag = next_version(released_tags)
-                    existing = tag_sha(args, tag)
-                if existing and existing != sha:
+                try:
+                    patch_problem = patch_changes(args, latest_stable, tag, sha)
+                except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
+                    patch_problem = f"Cannot verify the patch range: {error}"
+                existing = tag_sha(args, tag) if patch_problem is None else None
+                if patch_problem:
+                    verdict = "blocked"
+                    decision.update({"action": "blocked", "reason": patch_problem})
+                elif existing and existing != sha:
                     verdict, reason = "blocked", f"{tag} already points to {existing[:8]}"
                     decision.update({"action": "blocked", "reason": reason})
                 elif not existing and not create_tag(args, tag, sha):
@@ -619,7 +649,7 @@ def tick(args, journal_path=None):
                 else:
                     soak["completed"] = True
                     soak["sha"] = sha
-            elif verdict == "wait" and facts["full_ci"]:
+            elif verdict == "wait" and facts["full_ci"] and not version_error:
                 if soak is None or (not soak.get("completed") and soak.get("sha") != sha):
                     soak = {"date": today, "sha": sha, "completed": False}
                     journal["soak"] = soak

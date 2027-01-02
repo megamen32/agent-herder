@@ -66,11 +66,18 @@ impl MeshdClient {
         if !self.peers().await?.contains(peer) {
             return Err(MeshdFailure::PeerUnknown);
         }
-        if !wire::is_read_only(tool) {
+        use super::super::compat;
+        if !wire::is_read_only(tool)
+            || (compat::outgoing_refusal(None).is_some() && !matches!(tool, "discover_instances" | wire::PING))
+        {
             // A write is sent only to a peer whose herder service answers;
             // otherwise the failure is known to precede dispatch.
             match self.send(peer, wire::PING, &serde_json::json!({})).await {
-                Ok(_) => {}
+                Ok(hello) => {
+                    if let Some(code) = compat::outgoing_refusal(hello[compat::FIELD]["protocolVersion"].as_str()) {
+                        return Err(MeshdFailure::Refused(code));
+                    }
+                }
                 Err(MeshdFailure::Refused(code)) => return Err(MeshdFailure::Refused(code)),
                 Err(_) => return Err(MeshdFailure::NoService),
             }

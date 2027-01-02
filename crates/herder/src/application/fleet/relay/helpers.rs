@@ -77,7 +77,12 @@ pub(super) fn tool_failure_code(value: &Value) -> &'static str {
     } else {
         &payload
     };
-    if payload["code"] == "create_pending" {
+    use crate::application::fleet::compat;
+    if payload["code"] == compat::UPDATE_LOCAL {
+        compat::UPDATE_LOCAL
+    } else if payload["code"] == compat::UPDATE_REMOTE {
+        compat::UPDATE_REMOTE
+    } else if payload["code"] == "create_pending" {
         "gptadmin_create_pending"
     } else if payload["code"] == "outcome_unknown"
         || diagnostic["code"] == "outcome_unknown"

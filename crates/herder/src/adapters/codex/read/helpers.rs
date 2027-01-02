@@ -53,7 +53,7 @@ pub(super) fn open_connection(
         json!({
             "clientInfo": {
                 "name": "agent-herder-native",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::VERSION,
             },
             "capabilities": {"experimentalApi": true},
         }),

@@ -131,7 +131,7 @@ class Tick(unittest.TestCase):
         self.created = []
         patches = [
             mock.patch.object(m, "running_build", lambda c, u: (self.running, None)),
-            mock.patch.object(m, "probe_health", lambda p: True),
+            mock.patch.object(m, "probe_health", lambda p: (True, f"0.3.0-dev.42+g{self.running['sha'][:12]}")),
             mock.patch.object(m, "verify_binary", lambda c: True),
             mock.patch.object(m, "update_hand_out", self.fake_update),
             mock.patch.object(m, "published_releases", lambda a, j, n, force=False: self.releases),
@@ -177,6 +177,13 @@ class Tick(unittest.TestCase):
         m.tick(self.args_, self.args_.journal)
         self.assertEqual(self.notify_calls, [("v0.3.0", self.sha)])
         self.assertEqual(m.load_journal(self.args_.journal)["notified"]["v0.3.0"], self.args_.now)
+
+    def test_the_same_number_cannot_be_promoted_on_a_second_commit(self):
+        self.releases += [{"tag_name": "v0.3.0", "target_commitish": "another-commit"}]
+        out = m.tick(self.args_, self.args_.journal)
+        self.assertIn("bump the product version", out["reason"])
+        self.assertEqual(out["rollout"], "enable")
+        self.assertEqual(self.created, [])
 
     def test_a_crashed_candidate_is_rejected_not_published(self):
         self.running["faults"] = ["systemd restarts > 0"]

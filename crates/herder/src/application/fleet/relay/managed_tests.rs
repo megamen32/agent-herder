@@ -63,7 +63,7 @@ async fn managed_descriptor_and_sse_use_authenticated_header_only_binding() {
                     assert!(headers.contains("mcp-protocol-version: 2026-07-28\r\n"));
                     assert_eq!(
                         request["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["version"],
-                        env!("CARGO_PKG_VERSION")
+                        crate::VERSION
                     );
                     format!(
                         "data: {}\n\ndata: {}\n\n",

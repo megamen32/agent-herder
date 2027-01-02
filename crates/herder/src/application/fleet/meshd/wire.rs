@@ -6,6 +6,7 @@
 //! name and returns the one JSON document read back through EOF.
 use crate::application::coordination::channel::key_hash;
 use serde_json::{Value, json};
+use super::super::compat;
 use std::collections::BTreeSet;
 
 /// Name under `[services]` in the receiver's meshd.toml.
@@ -127,7 +128,7 @@ pub fn send_body(peer: &str, task_id: &str, tool: &str, arguments: &Value) -> Re
     }
     let bytes = serde_json::to_vec(&json!({
         "peer": peer, "service": SERVICE, "task_id": task_id,
-        "body": {"tool": tool, "arguments": arguments},
+        "body": {"tool": tool, "arguments": arguments, (compat::FIELD):compat::advertisement()},
     }))
     .map_err(|_| MeshdFailure::Invalid)?;
     if bytes.len() > LIMIT - 512 {
@@ -207,6 +208,8 @@ pub fn refusal_code(code: Option<&str>) -> &'static str {
         }
         "human_stop_active" => "human_stop_active",
         "request_key_conflict" => "request_key_conflict",
+        compat::UPDATE_LOCAL => compat::UPDATE_LOCAL,
+        compat::UPDATE_REMOTE => compat::UPDATE_REMOTE,
         "invalid_request" => "invalid_request",
         "invalid_cursor" => "invalid_cursor",
         "unsupported" => "unsupported",
@@ -239,6 +242,7 @@ pub struct Inbound {
     pub task_id: String,
     pub tool: String,
     pub arguments: Value,
+    pub protocol_version: Option<String>,
 }
 
 pub fn parse_inbound(bytes: &[u8]) -> Result<Inbound, &'static str> {
@@ -255,6 +259,7 @@ pub fn parse_inbound(bytes: &[u8]) -> Result<Inbound, &'static str> {
         peer: peer.to_owned(),
         task_id: value["task_id"].as_str().unwrap_or("").to_owned(),
         tool: tool.to_owned(),
+        protocol_version: value["body"][compat::FIELD]["protocolVersion"].as_str().map(str::to_owned),
         arguments: value["body"].get("arguments").cloned().unwrap_or_else(|| json!({})),
     })
 }
