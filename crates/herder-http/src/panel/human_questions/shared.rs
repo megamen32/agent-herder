@@ -7,9 +7,10 @@
 use herder::application::owner_notices::look::share;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
-#[cfg(not(test))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 /// The loop looks every 20 s: a page finds its last look.
 pub(super) const PAGE_SECONDS: i64 = 45;
