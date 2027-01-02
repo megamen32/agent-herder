@@ -139,6 +139,17 @@ fn make(kind: Kind, name: Option<String>, text: String, mut about_when: AboutWhe
     }
 }
 
+/// An unknown prerequisite prevents any forecast; otherwise the latest
+/// known finish controls the wait. Stable name tie-breaks make the line
+/// independent of the order in which the dependency list was assembled.
+fn limiting_prerequisite(dependencies: &[(String, Option<i64>)]) -> Option<&(String, Option<i64>)> {
+    dependencies.iter().min_by(|(a_name, a_time), (b_name, b_time)| {
+        a_time.is_some().cmp(&b_time.is_some())
+            .then_with(|| b_time.cmp(a_time))
+            .then_with(|| a_name.cmp(b_name))
+    })
+}
+
 fn decide(f: &Facts, now: i64) -> Option<Why> {
     use AboutWhen::*;
     use Kind::*;
@@ -151,29 +162,29 @@ fn decide(f: &Facts, now: i64) -> Option<Why> {
     }
     let (kind, name, text, when) = if f.owner {
         (Owner, None, "Ждёт вашего решения".into(), Unknown)
-    } else if let Some((name, _)) = f.dependencies.first() {
-        // Independent prerequisites can run in parallel. Every awaited chain
-        // must finish, including the slowest; an unknown chain stays unknown.
-        let end = f
-            .dependencies
-            .iter()
-            .map(|(_, time)| *time)
-            .collect::<Option<Vec<_>>>()
-            .and_then(|dates| dates.into_iter().max());
-        let end = end.zip(f.estimate).and_then(|(ms, room)| {
-            let dated = f.deferred.as_ref().and_then(|d| d.date);
-            let conditioned = f.deferred.as_ref().is_some_and(|d| d.condition.is_some());
-            // A prerequisite's finish is not a forecast of our start if some
-            // other gate still has no known release time.
-            (!conditioned && !f.checks && !f.merge && f.blocked.is_none() && f.silent.is_none())
-                .then_some(ms.max(room).max(dated.unwrap_or(ms)))
-        });
-        (
-            Dependency,
-            Some(name.clone()),
-            format!("Ждёт дело «{name}»"),
-            estimated(end),
-        )
+    } else if let Some((name, finish)) = limiting_prerequisite(&f.dependencies) {
+        // Independent prerequisites can run in parallel. The named one is
+        // the unknown chain or the latest known finish, not the first row.
+        let dated = f.deferred.as_ref().and_then(|d| d.date);
+        let conditioned = f.deferred.as_ref().is_some_and(|d| d.condition.is_some());
+        let other_unknown = f.estimate.is_none() || conditioned || f.checks || f.merge
+            || f.blocked.is_some() || f.silent.is_some();
+        // A prerequisite's finish is not a forecast of our start if some
+        // other gate still has no known release time.
+        let end = (!other_unknown).then(|| finish.zip(f.estimate).map(|(ms, room)| {
+            ms.max(room).max(dated.unwrap_or(ms))
+        })).flatten();
+        let mut text = format!("Ждёт дело «{name}»");
+        if f.dependencies.len() > 1 {
+            text.push_str(&format!("; другие зависимости: {}", f.dependencies.len() - 1));
+        }
+        if other_unknown {
+            text.push_str("; есть и другие условия запуска");
+        } else if finish.is_some_and(|ms| f.estimate.is_some_and(|room| room > ms)
+            || dated.is_some_and(|date| date > ms)) {
+            text.push_str("; у самого дела есть более позднее ограничение");
+        }
+        (Dependency, Some(name.clone()), text, estimated(end))
     } else if let Some(d) = &f.deferred {
         let when = if d.condition.is_some() {
             Unknown
