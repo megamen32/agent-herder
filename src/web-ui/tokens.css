@@ -39,6 +39,13 @@
   --status-done: #7fcf9f;
   --shadow-menu: 0 18px 50px rgba(0, 0, 0, .45);
 
+  --disk-cache-fill: #294d42;
+  --disk-build-fill: #354b68;
+  --disk-git-fill: #503c65;
+  --disk-archive-fill: #63492e;
+  --disk-media-fill: #613c52;
+  --disk-personal-fill: #3e4648;
+
   --text-xs: 13px;
   --text-sm: 14px;
   --text-md: 15px;
@@ -90,6 +97,13 @@
   --status-stopped: #8c857b;
   --status-done: #1d7a49;
   --shadow-menu: 0 18px 50px rgba(60, 40, 20, .18);
+
+  --disk-cache-fill: #c1e6d5;
+  --disk-build-fill: #c7d9f3;
+  --disk-git-fill: #e2d2f3;
+  --disk-archive-fill: #f3debd;
+  --disk-media-fill: #f2cfdf;
+  --disk-personal-fill: #dce5e7;
 }
 
 @media (min-width: 901px) and (max-width: 1180px) { :root { --navigation-rail-width: 168px; } }

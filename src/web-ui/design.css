@@ -92,3 +92,29 @@ a:is(.btn, .quiet-button) { color: var(--button-ink); text-decoration: underline
   .oc-app button, .oc-app [role=button], .oc-app .pick > button { min-height: 44px; }
   .oc-app :is(select, textarea, input:not([type=checkbox], [type=radio])):not([class]) { min-height: 44px; font-size: 16px; }
 }
+
+/* Extension rows use the same buttons, state words and list surfaces as the rest of the cabinet. */
+.page-skills .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.page-skills .row-top { align-items: center; }
+.page-skills .btn { min-height: 44px; }
+.page-skills .page-actions + .rows { margin-block-start: 12px; }
+.page-skills .row-sub { min-width: 0; }
+.page-skills .row-sub > summary { cursor: pointer; min-height: 44px; padding-block: 12px; }
+.page-skills .row-sub > p { margin: 0 0 8px; }
+.page-skills .extension-label { display: flex; align-items: center; min-width: 0; overflow-wrap: anywhere; }
+.page-skills .extension-check { display: grid; place-items: center; flex: none; min-width: 44px; min-height: 44px; cursor: pointer; }
+.page-skills .extension-description > summary > span { max-width: calc(100% - 1.2em); }
+.page-skills .extension-description:not([open]) > summary > span:first-child { display: inline-block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.page-skills .extension-description[open] > summary > span:first-child,
+.page-skills .extension-description:not([open]) > summary > span:last-child { display: none; }
+.page-skills .rows li[data-extension-state=off] strong { color: var(--muted); }
+.page-skills .extension-switch { display: inline-flex; flex: none; width: 28px; padding: 2px; border: 1px solid currentColor; border-radius: var(--radius-m); color: var(--muted); }
+.page-skills .extension-switch::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.page-skills [aria-pressed=true] > .extension-switch { justify-content: end; color: var(--status-done); }
+.page-skills [aria-pressed=mixed] > .extension-switch { justify-content: center; color: var(--status-waiting); }
+
+@media (max-width: 600px) {
+  .page-skills .row-top { gap: 6px; }
+  .page-skills .row-top > .btn { padding-inline: 8px; gap: 6px; }
+  .page-skills .rows .rows > li { padding-inline: 6px; }
+}

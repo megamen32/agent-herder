@@ -1,3 +1,4 @@
+use super::native_control::search_read;
 use super::*;
 use herder::adapters::ahap_dispatch::local_extensions;
 
@@ -97,26 +98,6 @@ impl ApplicationPort for OwnerApp {
                     }
                 }
             }
-            if matches!(
-                &request,
-                catalog::Request::Workflow(_) | catalog::Request::Block(_)
-            ) {
-                return self.workflows.call(identity, request).await;
-            }
-            if matches!(
-                &request,
-                catalog::Request::JobList(_)
-                    | catalog::Request::JobGet(_)
-                    | catalog::Request::JobCancel(_)
-            ) {
-                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal)
-                {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        json!({"code":"unauthorized","effect":"none"}),
-                    ));
-                }
-                return self.workflows.call_jobs(identity, request).await;
-            }
             let request = match request {
                 catalog::Request::Wait(catalog::Wait::Register {
                     session_ref,
@@ -184,46 +165,33 @@ impl ApplicationPort for OwnerApp {
                     },
                 );
             }
-            if let Some(result) = super::super::owner_reads::native_search(
+            if let Some(result) = super::super::owner_reads::native_search_with_inventory(
                 identity,
                 &request,
                 &self.policy,
                 &self.workspace,
-                |address| {
-                    let connection = self.interrupt.control.connection().clone();
-                    std::thread::scope(|scope| {
-                        scope
-                            .spawn(move || {
-                                let rt = tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .map_err(|e| {
-                                        herder::domain::adapter::ReadError(e.to_string())
-                                    })?;
-                                rt.block_on(async {
-                                    OpenCodeSessionReader::new(connection)
-                                        .raw_transcript(address)
-                                        .await
-                                        .map(|(bytes, _)| (bytes, "json-pages"))
-                                })
-                            })
-                            .join()
-                            .map_err(|_| {
-                                herder::domain::adapter::ReadError("transcript unavailable".into())
-                            })?
+                |address, budget| {
+                    let reader = OpenCodeSessionReader::new(
+                        self.interrupt.control.connection().clone(),
+                    );
+                    search_read(budget, async {
+                        reader
+                            .raw_transcript(address)
+                            .await
+                            .map(|(bytes, _)| (bytes, "json-pages"))
                     })
                 },
-                |address| {
-                    let connection = self.interrupt.control.connection().clone();
-                    let address = address.clone();
-                    let session = thread_block_on(async move {
-                        OpenCodeSessionReader::new(connection)
-                            .get_session(&address, "herder-search-metadata")
-                            .await
-                    })?;
-                    Ok(
-                        json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}),
-                    )
+                |requested, budget| {
+                    let reader = OpenCodeSessionReader::new(
+                        self.interrupt.control.connection().clone(),
+                    );
+                    let inventory = search_read(budget, reader.search_inventory(requested))?;
+                    let rows = inventory
+                        .sessions
+                        .into_iter()
+                        .map(|session| json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}))
+                        .collect();
+                    Ok((rows, inventory.complete))
                 },
             ) {
                 return Some(result);

@@ -56,7 +56,13 @@ impl Start {
             let asked = messages.find(|m| m.role == crate::adapters::chatgpt::Role::User)?;
             Some(text_runs::task(&asked.text))
         };
-        hint.or_else(asked).map(str::to_owned)
+        let task = hint.or_else(asked)?;
+        if self.moves > 0
+            && let Some(original) = new_chat::original_task(text_runs::task(task))
+        {
+            return Some(original);
+        }
+        Some(task.to_owned())
     }
 
     /// A queued start whose task opened the chat and whose first answer has not finished yet: it has
@@ -354,3 +360,5 @@ mod chatgpt_chain_tests;
 pub(super) use facts::pull;
 
 pub use bezbrowser::{InstanceSource, publish_running_source};
+#[cfg(unix)]
+pub(super) use bezbrowser::sources_from_process;

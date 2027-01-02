@@ -53,9 +53,9 @@ exec 3>&2 2>/dev/null; set -m
 ) >"$d/$k.out" 2>"$d/$k.err" </dev/null 3>&- & p=$!
 ( sleep "$l"; : >"$d/$k.lock/stopped"; kill -TERM -- -$p; i=0
 while kill -0 -- -$p && [ $i -lt {KILL_AFTER} ]; do sleep 1; i=$((i+1)); done; kill -KILL -- -$p ) </dev/null >/dev/null 2>&1 3>&- & w=$!
-set +m; wait $p; c=$?
+set +m; wait $p 2>/dev/null; c=$?
 if [ -e "$d/$k.lock/stopped" ]; then wait $w; c=124; [ $((l % 60)) -eq 0 ] && t="$((l / 60)) minutes" || t="$l seconds"
-printf '{STOPPED}\n' "$t" >>"$d/$k.err"; else kill -- -$w; fi
+printf '{STOPPED}\n' "$t" >>"$d/$k.err"; else kill -- -$w; wait $w 2>/dev/null; fi
 exec 2>&3 3>&-; echo $c >"$d/$k.exit"
 report"#,
     )

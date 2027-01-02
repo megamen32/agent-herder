@@ -17,7 +17,7 @@ use herder::{
         automation_driver::{self, AutomationTick},
         mcp_create::ScopedCreateApplication,
         mcp_deliver::ScopedDeliverApplication,
-        mcp_task_server::ScopedTaskServer,
+        mcp_task_server::{ScopedCreateResolver, ScopedTaskServer},
         process_automation::ProcessAutomationApplication,
         session_recovery::{RecoveryDiscovery, SessionRecovery},
         task_reconcile::ScopedReceiptReconciler,
@@ -34,7 +34,10 @@ use herder::{
         catalog::{self},
         transport::ApplicationPort,
     },
-    workflows::WorkflowApplication,
+    workflows::{
+        WorkflowApplication,
+        runtime_mount::{LegacyJobs, WorkflowPorts, WorkflowStore, ahap::AhapWorkflowReader},
+    },
 };
 use herder::application::adapter_lease::claim::{Claim, advertises, claim_writer};
 use std::{
@@ -50,7 +53,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
     let registry = Arc::new(DependencyRegistry::new());
     let fallback = opened.clone();
     let source = herder::workflows::InstanceSource::launched(&opened.owner.instance, &opened.owner.ahap_env, &opened.owner.code_home);
-    let binding = match build_with_registry(opened, registry.clone()) {
+    let binding = match build_standalone(opened, registry.clone()) {
         Ok(binding) => binding,
         Err(error) => {
             let reason = error.to_string();
@@ -240,6 +243,23 @@ fn open_writes(claim: &Claim, owner: &OwnerProfile, client: &AhapClient) {
 pub fn build_with_registry(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,
+) -> Result<BoundOwner, Box<dyn std::error::Error>> {
+    build(opened, registry, false)
+}
+
+/// A fixed single-profile server is the only AHAP mount in this cutover.
+/// Mixed and hot-added fleets still use their existing schedule ownership.
+pub fn build_standalone(
+    opened: OpenedOwner,
+    registry: Arc<DependencyRegistry>,
+) -> Result<BoundOwner, Box<dyn std::error::Error>> {
+    build(opened, registry, true)
+}
+
+fn build(
+    opened: OpenedOwner,
+    registry: Arc<DependencyRegistry>,
+    standalone: bool,
 ) -> Result<BoundOwner, Box<dyn std::error::Error>> {
     let instance = InstanceRef {
         node: NodeRef(opened.owner.node.clone()),
@@ -486,11 +506,55 @@ pub fn build_with_registry(
             RecoveryDiscovery::new(adapter.clone(), grants.clone()),
         )) as Arc<dyn AutomationTick>
     });
+    let workflows = if let Some(reader) = standalone
+        .then(|| AhapWorkflowReader::from_client(ahap.clone()))
+        .flatten()
+    {
+        match WorkflowStore::open_with_jobs(&policy.db, workflow_jobs.clone()) {
+            Ok(store) => Some(store.bind(
+                identity.clone(),
+                &instance,
+                &opened.owner.cwd,
+                WorkflowPorts {
+                    create: create.clone(),
+                    create_resolver: Arc::new(ScopedCreateResolver::new(
+                        identity.clone(),
+                        grants.clone(),
+                        authority.clone(),
+                        Some(policy.clone()),
+                        Some(reconciler.clone()),
+                    )),
+                    deliver: deliver.clone(),
+                    reader: Arc::new(reader),
+                },
+                LegacyJobs {
+                    // Untagged jobs still belong to the legacy binding. All
+                    // new runs have this exact AHAP instance in their metadata.
+                    resume_untagged: false,
+                    include_owner_registry: true,
+                },
+                None,
+            )),
+            Err(error) => {
+                herder::qlog!("workflow store unavailable instance={} cause={error}", instance.instance_id);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let workflow_engine = workflows.is_some();
+    let claude_hooks = (harness == herder::adapters::claude::HARNESS
+        && opened.owner.ahap_script.is_none() && opened.owner.ahap_base_url.is_none())
+        .then(|| herder::adapters::hook_profiles::inventory::ClaudeProfile::from_settings(
+            &opened.owner.code_home, &opened.owner.cwd, &opened.owner.ahap_env,
+        ));
     let app = Arc::new(App {
         models: super::super::owner_policy::models::Reader::new(model_source),
         native_queue,
         zcode_store,
         extension_files,
+        claude_hooks,
         registration_probe,
         authority: authority.clone(),
         instance: instance.clone(),
@@ -509,6 +573,14 @@ pub fn build_with_registry(
     });
     let app =
         super::super::owner_coordination::mount(app, Some(workflow_jobs), registry, &instance.node.0, authority.caller_session());
+    let app = match workflows {
+        Some(runtime) => {
+            let (app, activate) = runtime.mount(app);
+            activate();
+            app
+        }
+        None => app,
+    };
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_question_adapter((harness==herder::adapters::claude::HARNESS).then_some(herder::application::scoped_stop::mcp_task_server::QuestionAdapter::Claude))
         .with_request_limit(opened.owner.request_limit)
@@ -531,7 +603,7 @@ pub fn build_with_registry(
         callback_control: None,
         callback_events: None,
         adapter_available: true,
-        workflow_engine: false,
+        workflow_engine,
         legacy_workflow_owner: false,
         autopilot: None,
         session_recovery,

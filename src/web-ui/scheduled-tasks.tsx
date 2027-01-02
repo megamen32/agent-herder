@@ -65,8 +65,8 @@ export function visibleScheduledCancelWarnings(tasks: readonly (ScheduledIdentit
   const terminal = new Set(tasks.filter(scheduledTerminal).map(scheduleKey));
   return [...warnings].filter(([key]) => !terminal.has(key)).map(([, warning]) => warning);
 }
-export function scheduledTaskName(task: Pick<ScheduledTask, "message" | "state">): string {
-  return task.message.trim() || "Продолжить задачу";
+export function scheduledTaskName(task: Pick<ScheduledTask, "sessionTitle" | "message">): string {
+  return task.sessionTitle?.trim() || task.message.trim() || "Продолжить задачу";
 }
 type WorkItem = readonly [list: string, item: string];
 /** `ui-chats: you do this one item of the shared list "agent-herder"` → ["agent-herder", "ui-chats"]. */
@@ -208,14 +208,14 @@ export function ScheduledTasksPanel({ onRefresh, refreshing = false }: { onRefre
           <div className="row-top"><strong>{scheduledTaskName(task)}</strong>
             {task.actions.length > 0 && <span className="scheduled-task-actions">{task.actions.map((action) => <button key={action} className="btn danger stop" disabled={saving !== undefined} onClick={() => void control(task, action)}>{saving === key ? "Сохраняю…" : "Отменить"}</button>)}</span>}</div>
           <span className="row-sub"><span className="state wait">{task.overdue ? "Пора запускать" : stateLabels[task.state] || "Ожидает запуска"}</span> · следующий запуск {due}</span>
-          <details className="settings-advanced"><summary>Подробности</summary><p>{task.sessionTitle || "Текущая задача"} · {task.harness}{task.project ? ` · ${task.project}` : ""}</p>{task.reason && <p>{task.reason}</p>}<small>{formatTime(task.createdAt)}{task.lastWakeAt ? ` · последний запуск ${formatTime(task.lastWakeAt)}` : ""}</small><code>{task.id}</code></details>
+          <details className="settings-advanced"><summary>Подробности</summary>{task.sessionTitle?.trim() && task.message.trim() && <p>{task.message}</p>}<p>{task.harness}{task.project ? ` · ${task.project}` : ""}</p>{task.reason && <p>{task.reason}</p>}<small>{formatTime(task.createdAt)}{task.lastWakeAt ? ` · последний запуск ${formatTime(task.lastWakeAt)}` : ""}</small><code>{task.id}</code></details>
         </li>;
       })}
     </ul>}
     <History items={history} render={task => <li className="scheduled-task-card" key={scheduleKey(task)}>
       <div className="row-top"><strong>{scheduledTaskName(task)}</strong><span className="state">{stateLabels[task.state]}</span></div>
       <span className="row-sub">{formatTime(task.lastWakeAt || task.createdAt)}</span>
-      <details className="settings-advanced"><summary>Подробности</summary>{task.reason && <p>{task.reason}</p>}<code>{task.id}</code></details>
+      <details className="settings-advanced"><summary>Подробности</summary>{task.sessionTitle?.trim() && task.message.trim() && <p>{task.message}</p>}{task.reason && <p>{task.reason}</p>}<code>{task.id}</code></details>
     </li>} />
   </section>;
 }
@@ -246,9 +246,12 @@ export function jobLine(state: HerderJobState): { tone: string; word: string } {
   return { tone, word };
 }
 
+const isActiveJob = ({state}: Pick<HerderJob, "state">) =>
+  state === "queued" || state === "running" || state === "waiting" || state === "cancelling";
+
 export function backgroundJobSummary(jobs: readonly Pick<HerderJob, "state">[]) {
   return {
-    active: jobs.filter(job => job.state === "queued" || job.state === "running" || job.state === "waiting" || job.state === "cancelling").length,
+    active: jobs.filter(isActiveJob).length,
     failed: jobs.filter(job => job.state === "failed" || job.state === "interrupted").length,
   };
 }
@@ -311,7 +314,7 @@ export function useJobs(api: JobsApi) {
 export function JobsView({ jobs, loading, error, cancelWarnings = [], cancellingJobIds, onRefresh, onCancel }: {
   jobs: HerderJob[]; loading: boolean; error?: string; cancelWarnings?: readonly string[]; cancellingJobIds: ReadonlySet<string>; onRefresh: () => void; onCancel: (jobId: string) => void;
 }) {
-  const activeJobs = jobs.filter((job) => ["queued", "running", "waiting"].includes(job.state));
+  const activeJobs = jobs.filter(isActiveJob);
   const completedJobs = visibleCompletedJobs<HerderJob>(jobs, true);
   const renderJob = (job: HerderJob) => <JobRow key={job.id} job={job} cancelling={cancellingJobIds.has(job.id)} onCancel={onCancel} />;
   return <div className="jobs-scroll"><div className="jobs-page">
