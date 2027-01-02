@@ -107,7 +107,10 @@ def install_wsl(home):
     unit_folder.mkdir(parents=True, exist_ok=True)
     (unit_folder / SERVICE).write_text(systemd_unit(home, sys.executable))
     subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True)
-    subprocess.run(['systemctl', '--user', 'enable', '--now', SERVICE], check=True)
+    # A running unit keeps its old executable even after current is replaced.
+    # restart also starts an inactive unit, so fresh installation starts once.
+    subprocess.run(['systemctl', '--user', 'enable', SERVICE], check=True)
+    subprocess.run(['systemctl', '--user', 'restart', SERVICE], check=True)
 
     windows_dir = windows_local_appdata()
     linux_dir = wsl_path(windows_dir)
