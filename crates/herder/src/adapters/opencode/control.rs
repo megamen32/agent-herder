@@ -9,8 +9,12 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::domain::adapter::{
-    Admission, DispatchPlan, NativeReceipt, NativeSessionControl, RequestKey, SendMode, SubmitError,
+use crate::{
+    application::scoped_stop::mcp_stop::NativeStopReport,
+    domain::{
+        adapter::{Admission, DispatchPlan, NativeReceipt, NativeSessionControl, RequestKey, SendMode, SubmitError},
+        address::SessionAddress,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +25,7 @@ pub enum InterruptOutcome {
 }
 
 use super::connection::{OpenCodeConnection, OpenCodeRequestFailure};
-use super::interrupt::outcome_from_reply;
+use super::interrupt::{attempt_from_outcome, outcome_from_reply};
 
 pub const WAIT_WAKE_PREFIX: &str = "wait-wake:";
 const MAX_REQUEST_KEY_BYTES: usize = 4096;
@@ -67,8 +71,25 @@ impl OpenCodeSessionControl {
     /// particular turn stopped.
     pub async fn interrupt_session(
         &self,
-        target: &crate::domain::address::SessionAddress,
+        target: &SessionAddress,
         request_id: impl Into<String>,
+    ) -> InterruptOutcome {
+        self.interrupt(target, request_id, false).await
+    }
+
+    /// The session-scoped STOP can accept "already idle", unlike an interrupt
+    /// that is supposed to acknowledge the end of one known delivery.
+    pub async fn stop_session(&self, target: &SessionAddress) -> NativeStopReport {
+        let interrupt = self.interrupt(target, "herder-session-stop", true).await;
+        let background_jobs = super::background_jobs::quiet_stop(&self.connection, target).await;
+        NativeStopReport { interrupt: attempt_from_outcome(interrupt), background_jobs }
+    }
+
+    async fn interrupt(
+        &self,
+        target: &SessionAddress,
+        request_id: impl Into<String>,
+        idle_is_stopped: bool,
     ) -> InterruptOutcome {
         if target.instance != *self.connection.instance()
             || !valid_session_id(&target.native_session_id)
@@ -78,7 +99,8 @@ impl OpenCodeSessionControl {
                     .into(),
             };
         }
-        let path = format!("/api/session/{}/interrupt", target.native_session_id);
+        let query = if idle_is_stopped { "?resume=false" } else { "" };
+        let path = format!("/api/session/{}/interrupt{query}", target.native_session_id);
         let request = match self.connection.request(request_id, Method::POST, &path) {
             Ok(request) => request,
             Err(error) => {
@@ -104,7 +126,7 @@ impl OpenCodeSessionControl {
         };
         let status = response.status().as_u16();
         let body = response.json::<serde_json::Value>().await.ok();
-        outcome_from_reply(status, body.as_ref())
+        outcome_from_reply(status, body.as_ref(), idle_is_stopped)
     }
 }
 

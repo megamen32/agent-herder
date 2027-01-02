@@ -38,6 +38,11 @@ pub async fn set_archived(
     if target.instance != *connection.instance() || !valid_native_session_id(id) {
         return Err(());
     }
+    let background_jobs = if archived {
+        Some(super::background_jobs::quiet_stop(connection, target).await)
+    } else {
+        None
+    };
     let response = connection
         .request("herder-session-archive", Method::PATCH, &format!("/api/session/{id}"))
         .map_err(|_| ())?
@@ -45,7 +50,11 @@ pub async fn set_archived(
         .send()
         .await
         .map_err(|_| ())?;
-    receipt(id, response.status().is_success())
+    let mut result = receipt(id, response.status().is_success())?;
+    if let Some(background_jobs) = background_jobs {
+        result["background_jobs"] = json!(background_jobs);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

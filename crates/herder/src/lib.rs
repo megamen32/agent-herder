@@ -86,6 +86,7 @@ pub mod adapters {
         pub mod control;
         pub mod archive;
         pub mod interrupt;
+        pub(crate) mod background_jobs;
         pub mod create;
         pub mod extension_edit;
         mod skill_scope;

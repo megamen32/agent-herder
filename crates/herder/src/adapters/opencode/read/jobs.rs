@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapters::opencode::background_jobs::JOBS_PATH;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -12,28 +13,37 @@ fn counts(job: &Value, now: u64) -> bool {
 }
 
 impl OpenCodeSessionReader {
+    pub(in crate::adapters::opencode) async fn background_jobs(
+        &self,
+        session: Option<&str>,
+    ) -> Option<Vec<Value>> {
+        let path = match session {
+            Some(id) if valid_native_session_id(id) => format!("{JOBS_PATH}?sessionID={id}"),
+            Some(_) => return None,
+            None => JOBS_PATH.into(),
+        };
+        let response = self
+            .connection
+            .request("herder-jobs", Method::GET, &path)
+            .ok()?
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json::<Value>().await.ok()?.get_mut("data")?.as_array_mut().map(std::mem::take)
+    }
+
     /// Optional on older servers. One unfiltered request covers an entire listing.
     pub async fn job_sessions(&self, session: Option<&str>) -> BTreeSet<String> {
-        let path = match session {
-            Some(id) if valid_native_session_id(id) => format!("/api/experimental/job?sessionID={id}"),
-            Some(_) => return BTreeSet::new(),
-            None => "/api/experimental/job".into(),
-        };
-        let read = async {
-            let response = self.connection.request("herder-jobs", Method::GET, &path)
-                .ok()?.send().await.ok()?;
-            if !response.status().is_success() {
-                return None;
-            }
-            let body = response.json::<Value>().await.ok()?;
-            let now = now_ms() as u64;
-            Some(body["data"].as_array()?.iter()
-                .filter(|job| counts(job, now))
-                .filter_map(|job| job["sessionID"].as_str().map(str::to_owned))
-                .collect())
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(2), read)
-            .await.ok().flatten().unwrap_or_default()
+        let jobs = tokio::time::timeout(std::time::Duration::from_secs(2), self.background_jobs(session))
+            .await.ok().flatten().unwrap_or_default();
+        let now = now_ms() as u64;
+        jobs.iter()
+            .filter(|job| counts(job, now))
+            .filter_map(|job| job["sessionID"].as_str().map(str::to_owned))
+            .collect()
     }
 
     pub async fn has_job(&self, id: &str) -> bool {

@@ -10,6 +10,8 @@ use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+use super::background_jobs::{JOBS_PATH, QUIET_CANCEL_ROUTE};
+
 use crate::{config::Profile, domain::address::InstanceRef};
 
 /// OpenCode 2.x serves its description at the first path. OpenCode 1.x answers
@@ -89,6 +91,8 @@ pub struct OpenCodeApiDescription {
     pub has_session_create: bool,
     pub has_event_stream: bool,
     pub has_synthetic_queue: bool,
+    pub has_session_interrupt: bool,
+    pub has_quiet_job_cancel: bool,
     /// The prompt route takes `{"prompt":{"text"},"delivery"}` (OpenCode 1.x)
     /// instead of `{"text","delivery","metadata"}`.
     pub nested_prompt: bool,
@@ -123,11 +127,17 @@ fn describe(document: &[u8]) -> Option<OpenCodeApiDescription> {
         .and_then(|post| post.pointer("/requestBody/content/application~1json/schema/required"))
         .and_then(Value::as_array)
         .is_some_and(|required| required.iter().any(|key| key == "prompt"));
+    let has_quiet_job_cancel = route(JOBS_PATH, "get").is_some()
+        && route(QUIET_CANCEL_ROUTE, "post")
+            .and_then(|op| op["parameters"].as_array())
+            .is_some_and(|params| params.iter().any(|p| p["name"] == "quiet" && p["in"] == "query"));
     Some(OpenCodeApiDescription {
         has_session_list: route("/api/session", "get").is_some(),
         has_session_create: route("/api/session", "post").is_some(),
         has_event_stream: route("/api/event", "get").is_some(),
         has_synthetic_queue: route("/api/session/{sessionID}/synthetic", "post").is_some(),
+        has_session_interrupt: route("/api/session/{sessionID}/interrupt", "post").is_some(),
+        has_quiet_job_cancel,
         nested_prompt,
         openapi_version: wire.openapi,
     })
@@ -229,6 +239,8 @@ impl OpenCodeConnection {
                 has_session_create: false,
                 has_event_stream: false,
                 has_synthetic_queue: false,
+                has_session_interrupt: false,
+                has_quiet_job_cancel: false,
                 nested_prompt: false,
             },
         };
@@ -486,6 +498,33 @@ mod description_tests {
     fn a_web_page_is_not_a_description() {
         assert_eq!(describe(b"<!doctype html>"), None);
         assert_eq!(describe(b"{}"), None);
+    }
+
+    #[test]
+    fn quiet_cancellation_requires_the_list_and_the_quiet_query_parameter() {
+        let paths = json!({
+            (JOBS_PATH): {"get":{}},
+            (QUIET_CANCEL_ROUTE): {"post":{"parameters":[{"in":"query","name":"quiet"}]}},
+            "/api/session/{sessionID}/interrupt": {"post":{}}
+        });
+        for (remove, quiet, interrupt) in [
+            (None, true, true),
+            (Some(JOBS_PATH), false, true),
+            (Some(QUIET_CANCEL_ROUTE), false, true),
+            (Some("/api/session/{sessionID}/interrupt"), true, false),
+        ] {
+            let mut paths = paths.clone();
+            if let Some(path) = remove {
+                paths.as_object_mut().unwrap().remove(path);
+            }
+            let api = describe(json!({"openapi":"3.1.0","paths":paths}).to_string().as_bytes()).unwrap();
+            assert_eq!(api.has_quiet_job_cancel, quiet);
+            assert_eq!(api.has_session_interrupt, interrupt);
+        }
+        let mut paths = paths;
+        paths[QUIET_CANCEL_ROUTE]["post"] = json!({});
+        let api = describe(json!({"openapi":"3.1.0","paths":paths}).to_string().as_bytes()).unwrap();
+        assert!(!api.has_quiet_job_cancel);
     }
 
     #[test]

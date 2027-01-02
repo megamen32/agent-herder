@@ -304,14 +304,18 @@ impl ApplicationPort for OwnerApp {
                 },
                 catalog::Request::Stop(_) => match authority() {
                     Ok(authority) => {
-                        ScopedStopApplication::new_with_interrupt(
+                        let stop = ScopedStopApplication::new_with_interrupt(
                             authority,
                             self.instance.clone(),
                             grants,
                             self.interrupt.clone(),
-                        )
-                        .call(identity, request)
-                        .await
+                        );
+                        let stop = if self.interrupt.control.connection().api().has_session_interrupt {
+                            stop.with_session_control(self.interrupt.clone())
+                        } else {
+                            stop
+                        };
+                        stop.call(identity, request).await
                     }
                     Err(_) => None,
                 },

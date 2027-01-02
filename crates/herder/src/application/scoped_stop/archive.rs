@@ -25,6 +25,10 @@ fn archive_outcome(
         if let Some(reason) = receipt.get("reason") {
             value["reason"] = reason.clone();
         }
+        // Confirming the archive marker doesn't confirm native job cleanup.
+        if archived && let Some(jobs) = receipt.get("background_jobs") {
+            value["background_jobs"] = jobs.clone();
+        }
         return ("confirmed", value);
     }
     let failed = receipt["ok"] == false;
@@ -197,6 +201,18 @@ impl ScopedAuthority {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn native_archive_receipt_keeps_cleanup_separate_from_the_archive_marker() {
+        let adapter = json!({"ok":true,"sessionId":"native","background_jobs":{"status":"still_running","count":1}});
+        let (state, archived) = super::archive_outcome(Ok(adapter.clone()), "chat", "native", true);
+        assert_eq!(state, "confirmed");
+        assert_eq!(archived["background_jobs"], adapter["background_jobs"]);
+        let (_, restored) = super::archive_outcome(Ok(adapter), "chat", "native", false);
+        assert!(restored.get("background_jobs").is_none());
+    }
+
     #[test]
     fn table_a_stop_refuses_only_bringing_a_session_back() {
         for (held, archived, refused) in [(false, true, false), (false, false, false), (true, true, false), (true, false, true)] {
