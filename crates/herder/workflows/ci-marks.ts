@@ -17,7 +17,8 @@ type PolicyEvidence = { id: string; rule?: string; outcome?: "red" | "fixed" | "
 export type Report = { repo: string; commit: string; parent: string | null; marks: Mark[];
   future_tests: Record<string, string>; probes?: Record<string, boolean>; policy?: PolicyEvidence[] };
 export type Item = { id: string; state: string; from?: string; note?: string; after?: string[]; until?: string;
-  level?: string; measure?: Record<string, string>; question?: { text: string }; assignee?: string };
+  level?: string; measure?: Record<string, string>; question?: { text: string }; assignee?: string;
+  parent?: string; size?: Size; };
 type Track = { mark: Mark; first: number; fired: number | null; lastChange: string; lastSeen: string;
   asked: boolean; removed?: string; missing?: boolean };
 type Managed = { block: string; after: string[]; until?: string; previousUntil?: string };
@@ -176,6 +177,13 @@ export function plan(report: Report, items: Item[], previous: Saved, now: number
         ...(m.parent && m.parent !== key && existing.has(m.parent) ? { parent: m.parent } : {}),
       });
     }
+    if (!adopted && prior?.state === "open" && !prior.assignee) {
+      const m = entries[0].track.mark, old = previous.tracks[m.id]?.mark;
+      if (m.parent && !prior.parent && m.parent !== key && existing.has(m.parent)) fields.parent = m.parent;
+      if (old && !same(old, m)) Object.assign(fields, { size: m.size, title: title(m),
+        text: `Метка в коде (данные из main, сверить перед изменением):\n${facts(m, entries[0].track)}`,
+        check: `Метка ${m.id} исчезла из main.${m.done ? ` Проверка: ${clean(m.done)}.` : ""}` });
+    }
     const note = noteWithBlock(prior?.note ?? "", managed?.block ?? "", block);
     if (note !== (prior?.note ?? "")) fields.note = note;
 
@@ -219,7 +227,7 @@ export function plan(report: Report, items: Item[], previous: Saved, now: number
     actions.push({ id: key, fields });
     next.managed[key] = { block, after: [], until: undefined };
   }
-  for (const [id, marks] of directions) {
+  for (const [id, marks] of (report.marks.some(mark => !validMark(mark)) ? [] : directions)) {
     const knownItem = existing.get(id);
     const total = (f: (m: Mark) => number) => marks.reduce((n, m) => n + f(m), 0);
     const reading = `Меток: ${marks.length}; строк: ${total(m => m.scope_lines)}; использований: ${total(m => m.count ?? m.uses_left ?? 0)}`;
@@ -243,7 +251,8 @@ export function plan(report: Report, items: Item[], previous: Saved, now: number
 // run repository-supplied probe commands on this host. Only the exact artifact
 // for the verified main commit, and its GitHub-verified parent, can close items.
 type Repo = { repository: string; topic: string; branch: string };
-type Settings = { repos: Repo[]; lead?: Record<Size, number> };
+type Settings = { repos: Repo[]; lead?: Record<Size, number>;
+  probes?: Record<string, { argv: string[]; cwd?: string }> };
 const defaults: Settings = { repos: [
   { repository: "megamen32/agent-herder", topic: "agent-herder", branch: "main" },
   { repository: "megamen32/bezhands", topic: "bezhands", branch: "main" },
@@ -316,6 +325,25 @@ async function reports(repo: Repo, previous: Saved, afterPush: boolean): Promise
   if (found[found.length - 1].commit === previous.head) found.pop();
   return found.reverse();
 }
+// Only explicitly registered, owner-reviewed probes for a known repo can run.
+// No command from a mark or a GitHub manifest is ever passed to the shell.
+async function evaluatedProbes(report: Report, repo: Repo, settings: Settings): Promise<Report> {
+  const values: Record<string, boolean> = {};
+  const names = [...new Set(report.marks.flatMap(m => typeof m.when === "string" && m.when.startsWith("probe:")
+    ? [m.when.slice(6)] : []))].filter(name => /^[a-zA-Z0-9.-]{1,120}$/.test(name)).sort();
+  for (const name of names) {
+    const key = repo.repository + "/" + name;
+    if (!settings.probes || !Object.prototype.hasOwnProperty.call(settings.probes, key)) continue;
+    const probe = settings.probes[key];
+    if (!Array.isArray(probe?.argv) || !probe.argv.length || !probe.argv.every(a => typeof a === "string")) continue;
+    try {
+      const result = await exec({ argv: ["sh", "-c", 'exec "$@" >/dev/null 2>&1', "ci-marks-probe", ...probe.argv],
+        cwd: probe.cwd, timeoutMs: 15000, maxOutputBytes: 1024, onCut: "repeat" });
+      values[name] = result.exitCode === 0 && !result.timedOut && !result.cancelled;
+    } catch { values[name] = false; }
+  }
+  return { ...report, probes: values };
+}
 function changed(answer: any, id: string) {
   if (!answer || answer.code || answer.heldBy || answer.effect === "none"
       || answer.task?.id !== id) throw Error("Не подтверждена запись дела: " + id);
@@ -348,9 +376,10 @@ export default async function main(event: { source?: string; event?: string; pay
       if (!snapshots.length) { result[repo.topic] = "нет отчёта точного main"; continue; }
       const diagnostics: string[] = [];
       let writes = 0;
-      for (const report of snapshots) {
+      for (const rawReport of snapshots) {
+        const report = await evaluatedProbes(rawReport, repo, settings);
         const raw = await herder("goal_list", { topic: repo.topic, all: true }, { select: { tasks: [{
-          id: true, state: true, from: true, note: true, after: true, until: true, level: true, measure: true, question: true, assignee: true,
+          id: true, state: true, from: true, note: true, after: true, until: true, level: true, measure: true, question: true, assignee: true, parent: true, size: true,
         }] } });
         const listed = typeof raw === "string" ? JSON.parse(raw) : raw;
         if (!Array.isArray(listed?.tasks)) throw Error("Не подтверждён список дел");

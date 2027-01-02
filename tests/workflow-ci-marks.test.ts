@@ -24,7 +24,7 @@ test("files by stable mark id, size/parent/check, and never invents due", () => 
   expect(filed.fields.text).toContain("src/old.rs:1");
   expect(filed.fields.check).toContain("door");
   expect(filed.fields).not.toHaveProperty("due");
-  const persisted = item(id, { from: "ci-marks", note: filed.fields.note as string });
+  const persisted = item(id, { from: "ci-marks", parent: filed.fields.parent as string, note: filed.fields.note as string });
   const again = run([mark({ parent: "direction", done: "test:door" })], [persisted, {
     ...parent, measure: action(result, "direction")!.fields.measure as Item["measure"],
   }], result.next);
@@ -159,4 +159,37 @@ test("policy counters deduplicate exact evidence and keep absent data unknown", 
   expect(Object.keys(second.next.metrics.policy)).toEqual(["run:1"]);
   expect(second.next.metrics.moved).toEqual({ "old-wire": 1 });
   expect(plan(report([]), [], emptyState(), now).next.metrics.policy).toEqual({});
+});
+test("repo mark cannot run its own probe command; only registered settings authorize a probe", async () => {
+  const snapshot = { ...report([mark({ when: "probe:quiet" })]), probes: { quiet: true } };
+  let revision = 0, saved: unknown = null;
+  const items = new Map<string, Item>();
+  vi.stubGlobal("now", async () => now);
+  vi.stubGlobal("sleep", async () => {});
+  vi.stubGlobal("state", {
+    get: async () => ({ repos: [{ repository: "megamen32/agent-herder", topic: "agent-herder", branch: "main" }] }),
+    list: async () => saved ? [{ key: "repo/megamen32/agent-herder", value: saved, revision }] : [],
+    set: async (_key: string, value: unknown) => { saved = value; return { revision: ++revision }; },
+  });
+  const reader = vi.fn(async () => ({ exitCode: 0, stdout: JSON.stringify(snapshot), timedOut: false, truncated: false }));
+  vi.stubGlobal("exec", reader);
+  vi.stubGlobal("herder", async (tool: string, fields: Record<string, unknown>) => {
+    if (tool === "goal_list") return { tasks: [...items.values()] };
+    const key = String(fields.id), updated = { ...item(key, { from: "ci-marks" }), ...fields } as Item;
+    items.set(key, updated); return { task: updated, changed: true };
+  });
+  try {
+    await main();
+    expect(reader).toHaveBeenCalledTimes(1);
+    expect(items.get(id)?.until).toContain("probe:quiet");
+  } finally { vi.unstubAllGlobals(); }
+});
+
+test("a missing parent is not invented and is linked once the direction exists", () => {
+  const m = mark({ parent: "direction" });
+  const first = run([m]);
+  expect(action(first)!.fields).not.toHaveProperty("parent");
+  const persisted = item(id, { from: "ci-marks", note: action(first)!.fields.note as string });
+  const next = run([m], [persisted, item("direction", { level: "direction" })], first.next);
+  expect(action(next)!.fields.parent).toBe("direction");
 });
