@@ -213,3 +213,29 @@ fn claude_session_start_caps_joined_context_on_a_character_boundary() {
     assert_eq!(context(codex), 16002);
     assert_eq!(context(claude), 9998);
 }
+
+#[tokio::test]
+async fn common_pre_edit_hook_warns_about_a_committed_frozen_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("old.py"), "# CI-MARK frozen old size=S to=new.py -- retire old code\n").unwrap();
+    git(&["add", "."]);
+    git(&["-c", "user.name=CI fixture", "-c", "user.email=ci@invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
+    let parts: Vec<_> = plan::builtins().into_iter()
+        .filter(|part| part.id == "ci-marks").collect();
+    let answer = route(
+        json!({"hook_event_name":"PreToolUse","tool_name":"Edit","cwd":repo,
+            "tool_input":{"file_path":"old.py"}}),
+        dir.path(), &parts, Profile::Claude, dir.path(), None, |_,_,_| false
+    ).await;
+    assert!(answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").contains("new.py"),
+        "missing replacement: {answer}");
+    assert!(answer["hookSpecificOutput"]["permissionDecision"].is_null());
+    assert!(answer["decision"].is_null());
+}
