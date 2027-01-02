@@ -12,14 +12,13 @@ const minute = 60000;
 const leaseSeconds = 600;
 const beatMs = 4 * minute; // well inside the lease
 
-export type Config = {
+type Config = {
   enabled: boolean;
   npUrl: string;      // https://notify.example
   tokenFile: string;  // absolute path of the private file holding the worker token
   herderUrl: string;  // https address of this herder's UI, shown on the incident card
   projects: { [project: string]: string }; // Notice Place project -> folder of its checkout
-  route: AskStep[];  // explicit GPT-only default
-  projectRoutes?: Record<string, AskStep[]>;  // exact project overrides
+  routes: Record<string, AskStep[]>;  // validated and resolved by the Rust host
   maxMs?: number;
   workflowInstance?: string; // instance serving this workflow's run receipts; production codex-local
 };
@@ -57,54 +56,6 @@ const ANSWER = {
 };
 
 const finished = ["completed", "failed", "cancelled"];
-const https = (url: unknown) => typeof url === "string" && /^https:\/\/[^\s/]+/.test(url);
-// An isolated Notice Place can use a loopback listener without installing a CA.
-const noticeUrl = (url: unknown) => https(url) ||
-  (typeof url === "string" && /^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/?$/.test(url));
-
-const owns = (object: object, key: string) => Object.prototype.hasOwnProperty.call(object, key);
-const telegramProjects = new Set([
-  "tg-commentator", "tgc-comments", "auto-gram", "autogram", "telegramauto",
-  "comment-orchestrator", "autotelegramviews", "video-watching", "account-broker",
-]);
-
-export function routeFor(c: Config, project: string): AskStep[] {
-  return (owns(c.projectRoutes ?? {}, project) ? c.projectRoutes![project] : c.route)
-    .map(step => ({ ...step, cwd: c.projects[project] }));
-}
-
-function validRoute(route: unknown, project: string): route is AskStep[] {
-  if (!Array.isArray(route) || !route.length) return false;
-  const noticeplace = project === "noticeplace";
-  return route.every(s => {
-    if (!s || typeof s.instance !== "string" || !s.instance.trim() || typeof s.model !== "string") return false;
-    // A precise provider/model and an explicit OpenCode instance, not catalog auto-selection.
-    if (noticeplace || telegramProjects.has(project)) {
-      return /^opencode(?:-|$)/.test(s.instance) && (s.harness === undefined || s.harness === "opencode")
-        && (/^minimax-coding-plan\/minimax-[\w.-]+$/i.test(s.model)
-            || (!noticeplace && /^zai-coding-plan\/glm-[\w.-]+$/i.test(s.model)));
-    }
-    return /^(?:(?:openai|opencodex(?:\/[\w.-]+)?)\/)?gpt-[\w.-]+$/i.test(s.model);
-  });
-}
-
-// Pure: settings that may be used, or why not. Off is not an error.
-export function checkConfig(raw: unknown): Config | string {
-  let c = raw as Config | null;
-  if (typeof raw === "string") try { c = JSON.parse(raw); } catch { return "invalid config"; }
-  if (!c?.enabled) return "off";
-  const folders = Object.entries(c.projects ?? {});
-  if (!noticeUrl(c.npUrl) || !https(c.herderUrl) || !c.tokenFile?.startsWith("/") || !folders.length
-      || folders.some(([project, folder]) => !project || typeof folder !== "string" || !folder.startsWith("/"))
-      || !validRoute(c.route, "")
-      || (c.projectRoutes !== undefined && (!c.projectRoutes || typeof c.projectRoutes !== "object"
-          || Array.isArray(c.projectRoutes) || Object.entries(c.projectRoutes).some(
-            ([project, route]) => !owns(c.projects, project) || !validRoute(route, project))))
-      || folders.some(([project]) => (telegramProjects.has(project) || project === "noticeplace")
-          && !owns(c.projectRoutes ?? {}, project))) return "invalid config";
-  return c;
-}
-
 // Pure: what to do for one project. `previous` is the state of the run that wrote the row last
 // (null when unknown or not found); a run that still lives keeps its job.
 export function nextStep(row: Row | null, previous: string | null): Step {
@@ -251,10 +202,8 @@ async function runState(c: Config, runId: string | null | undefined): Promise<{ 
 }
 
 async function permittedSession(ref: string, route: AskStep[]): Promise<boolean> {
-  const view = await herder("session_status", { session_ref: ref });
-  const session = view?.session ?? view;
-  return route.some(step => step.model === session?.model
-    && (!session?.instance_ref || step.instance === session.instance_ref));
+  const snapshot = await herder("session_status", { session_ref: ref });
+  return await decide("np_repair_permits", { snapshot, route }) === true;
 }
 
 async function project(c: Config, name: string) {
@@ -293,7 +242,7 @@ async function work(c: Config, start: Row, save: (row: Row) => Promise<void>, re
   let row = start, over = false;
   const runId = (await state.list()).find(entry => entry.key === `job:${job.project}`)?.last_writer_run;
   const update = async (patch: Partial<Row>) => { if (!over) { row = { ...row, ...patch }; await save(row); } };
-  const route = routeFor(c, job.project);
+  const route = c.routes[job.project];
   const maxMs = c.maxMs ?? 6 * 3600000;
   const options = { route, schema: ANSWER, maxMs, questions: false, onlyUnsent: true };
 
@@ -308,7 +257,14 @@ async function work(c: Config, start: Row, save: (row: Row) => Promise<void>, re
       if (over) return;
       if (said.status === 409 || said.status === 404) { await log({ warning: `heartbeat refused: HTTP ${said.status}`, job: job.job_id }); return; }
       const fresh = freshReplies(said.json?.operator_replies, row.replies ?? 0);
-      if (!child || !fresh.length || !await permittedSession(child, route)) continue;
+      if (!child || !fresh.length) continue;
+      try {
+        if (!await permittedSession(child, route)) continue;
+      } catch {
+        await log({ warning: "session status could not verify the repair route; reply deferred", job: job.job_id });
+        continue;
+      }
+      if (over) return;
       for (const [i, reply] of fresh.entries()) {
         await deliver({ session_ref: child, message: replyPrompt(reply.text), request_key: `np-repair:${job.job_id}:reply:${(row.replies ?? 0) + i}` });
       }
@@ -352,10 +308,10 @@ async function finish(c: Config, row: Row, save: (row: Row) => Promise<void>) {
 }
 
 export default async function main(args?: { project?: string }) {
-  const c = checkConfig(await state.get("config"));
+  const c: Config | string = await decide("np_repair_routes", { config: await state.get("config") });
   if (typeof c === "string") return c;
   if (args?.project !== undefined) {
-    return owns(c.projects, args.project) ? project(c, args.project) : "invalid project";
+    return Object.prototype.hasOwnProperty.call(c.routes, args.project) ? project(c, args.project) : "invalid project";
   }
   // The host can unambiguously return a child session only for a run with
   // one child. Rotate who polls first; empty and busy queues cost no child.
