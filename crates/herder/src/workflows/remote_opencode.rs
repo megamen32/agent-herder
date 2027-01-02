@@ -147,6 +147,37 @@ mod tests {
     }
 
     #[test]
+    fn explicit_parent_is_not_overridden_by_order_or_idle_status() {
+        let status = json!({"status":"idle","complete":true,"finishedAt":"4"});
+        for parent in [Some("prompt-a"), None, Some("prompt-b")] {
+            let mut rows = vec![
+                json!({"role":"user","id":"prompt-a","created":1}),
+                json!({"role":"user","id":"prompt-b","created":2}),
+                json!({"role":"assistant","id":"answer","parent_id":parent,"phase":"stop",
+                    "created":3,"completed":4,"partial":false,"text":"fixture"}),
+            ];
+            for _ in 0..2 {
+                rows.reverse();
+                let page = json!({"page":{"messages":rows}});
+                for prompt in ["prompt-a", r#"ahap-receipt:v1:{"kind":"message","native_id":"prompt-a"}"#] {
+                    let answer = super::super::remote_answer(&status, &page, None, Some(prompt)).unwrap();
+                    assert_eq!(answer.is_some(), parent != Some("prompt-b"), "{parent:?}");
+                }
+                if parent == Some("prompt-b") {
+                    let answer = super::super::remote_answer(&status, &page, None, Some("prompt-b"))
+                        .unwrap().unwrap();
+                    assert_eq!(answer.message_id, "answer");
+                    let mut failed = page.clone();
+                    let row = failed["page"]["messages"].as_array_mut().unwrap()
+                        .iter_mut().find(|row| row["role"] == "assistant").unwrap();
+                    row["terminal_failure"] = json!({"cause":"fixture"});
+                    assert_eq!(super::super::remote_answer(&status, &failed, None, Some("prompt-a")), Ok(None));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mail_without_a_stop_waits_even_with_idle_status() {
         let status = json!({"status":"idle","complete":true,"finishedAt":"140"});
         let messages = json!({"page":{"messages":[
