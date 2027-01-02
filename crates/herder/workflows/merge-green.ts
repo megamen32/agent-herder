@@ -45,7 +45,13 @@ export const failed = (p: Pull) => p.checks.filter(check => bad.includes(check.s
 // Pure: nothing failed, the legacy checks were only stopped.
 const cut = (p: Pull) => failed(p).length > 0 && failed(p).every(check => check.state === "CANCELLED");
 
-const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].join("\n")) || p.labels.some(label => /\bhold\b/i.test(label));
+const withdrawalReason = (p: Pull): string | null => {
+  if (p.draft) return "draft";
+  if (forbids.test([p.title, ...p.labels].join("\n"))) return "do not merge (title or label)";
+  if (p.labels.some(label => /\bhold\b/i.test(label))) return "hold (label)";
+  return null;
+};
+const withdrawn = (p: Pull) => withdrawalReason(p) !== null;
 
 const carries = (other: Pull, p: Pull) => other.repo === p.repo && other.number !== p.number
   && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number);
@@ -357,9 +363,10 @@ export default async function main() {
     if (!p.fork && owners.includes(p.author) && mode === undefined) continue;
     if (mode === "check" || mode === "merge") {
       if (legacyBatch(p)) { (waiting["legacy batch left for its owner"] ??= []).push(key); continue; }
-      if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration"
-        || withdrawn(p) || (mode === "merge" && off.includes(p.repo))
-        || pulls.some(other => carries(other, p))) continue;
+      if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration") continue;
+      const reason = withdrawalReason(p);
+      if (reason) { (waiting[reason] ??= []).push(key); continue; }
+      if ((mode === "merge" && off.includes(p.repo)) || pulls.some(other => carries(other, p))) continue;
       if (!admitted.has(p.repo)) admitted.set(p.repo, []);
       const result = p.checks.find(c => c.name === "integration / batch" && c.app === "status");
       if (result?.state === "FAILURE" || p.mergeable === "CONFLICTING") {

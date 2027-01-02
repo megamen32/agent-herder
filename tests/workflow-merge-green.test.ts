@@ -369,6 +369,17 @@ test("an opted-in repository sends ready heads, not GitHub runs, to the builder"
     JSON.stringify([[[1, "h1"], [2, "h2"]], [[2, "h2"]]])]]);
 });
 
+test.each(["check", "merge"])("standing %s reports withdrawn heads without admitting them", async mode => {
+  const { calls } = world([nine[0], { ...nine[1], title: "trial (do not merge by squash)" },
+    { ...nine[2], draft: true }, { ...nine[3], labels: ["WIP"] },
+    { ...nine[4], labels: ["owner-hold"] }], { mode });
+  const result = await main();
+  expect(result.waiting["do not merge (title or label)"]).toEqual(["megamen32/App#2", "megamen32/App#4"]);
+  expect(result.waiting.draft).toEqual(["megamen32/App#3"]);
+  expect(result.waiting["hold (label)"]).toEqual(["megamen32/App#5"]);
+  expect(calls).toEqual([["standing-integration.py", pull.repo, JSON.stringify([[[1, "h1"]], []])]]);
+});
+
 test("an isolated head gets a repair, never a GitHub per-PR rerun", async () => {
   const failed = { ...nine[0], checks: [
     { ...red, name: "integration / batch", app: "status", run: null },
