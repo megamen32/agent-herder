@@ -110,6 +110,7 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_macos_release_receipt.py
           python3 -m unittest discover -s tests/native -p test_install_local.py
           python3 -m unittest discover -s tests/native -p test_platform_service.py
+          python3 -m unittest discover -s tests/native -p test_deepseek_pace_probe.py
           python3 -m unittest discover -s tests/native -p test_release_reliability.py
           cargo test --locked --manifest-path scripts/harness-bench/report/Cargo.toml
           python3 -m unittest discover -s tests/native -p test_harness_bench.py

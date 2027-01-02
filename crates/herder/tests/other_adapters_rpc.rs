@@ -1,6 +1,10 @@
 #![allow(dead_code)]
-#[path = "../src/bin/herder_native_stdio/owner_extra_harnesses/ports.rs"]
-mod ports;
+#[path = "../src/adapters/acp/mod.rs"]
+mod acp;
+#[path = "../src/adapters/acp/stdio.rs"]
+mod stdio;
+#[path = "../src/adapters/hermes/mod.rs"]
+mod hermes;
 use herder::domain::address::{InstanceRef, NodeRef};
 use std::{path::PathBuf, process::Command, time::Duration};
 fn selected() -> (Command, PathBuf, InstanceRef) {
@@ -29,7 +33,7 @@ fn acp_inventory() {
         cmd.arg(arg);
     }
     let mut reader =
-        ports::acp::AcpReader::open(instance, "qa".into(), dir, cmd, Duration::from_secs(15))
+        acp::AcpReader::open(instance, "qa".into(), dir, cmd, Duration::from_secs(15))
             .expect("ACP initialize");
     let result = reader.list().expect("ACP session/list");
     assert!(result["sessions"].is_array() || result["code"] == "unsupported_capability");
@@ -40,7 +44,7 @@ fn acp_inventory() {
 fn hermes_inventory() {
     let (mut cmd, _, instance) = selected();
     cmd.args(["mcp", "serve"]);
-    let mut reader = ports::hermes::HermesReader::open(instance, cmd, Duration::from_secs(20))
+    let mut reader = hermes::HermesReader::open(instance, cmd, Duration::from_secs(20))
         .expect("Hermes MCP handshake and inventory");
     let result = reader.list().expect("conversations_list");
     assert!(result.is_object());
@@ -63,7 +67,7 @@ fn hermes_gateway_restart_readback() {
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", &home)
             .env("HERMES_HOME", &home);
-        ports::hermes::HermesReader::open(instance.clone(), child, Duration::from_secs(30)).unwrap()
+        hermes::HermesReader::open(instance.clone(), child, Duration::from_secs(30)).unwrap()
     };
     drop(open());
     let db = rusqlite::Connection::open(home.join("state.db")).unwrap();

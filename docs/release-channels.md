@@ -59,6 +59,9 @@ http://127.0.0.1:18787/health`.
 curl -fsSL https://github.com/megamen32/agent-herder/releases/download/dev/install.sh | sh -s -- --channel dev --autostart
 ```
 
+При повторной установке user unit перезапускается и использует новый
+`current`, а не оставшийся в памяти процесс предыдущего выпуска.
+
 Задача запускается без окна действием `wscript.exe //B //Nologo
 hidden.vbs hold-wsl.cmd`; `-WindowStyle Hidden` для PowerShell не
 используется, потому что он может на мгновение показать окно.

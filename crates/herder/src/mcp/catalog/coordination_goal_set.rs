@@ -54,7 +54,11 @@ pub(super) struct GoalSet {
     /// that time herder asks you first; without an answer within an hour any
     /// agent of the project may take it. Empty string: no time.
     due: Option<String>,
-    /// Shared item: ids to close first (use topic/id for another topic). Until then nobody is asked to do it;
+    /// Reserved for the hand-out: `due` is its own look-again time and is
+    /// discarded when the item is explicitly opened for work again without a due.
+    due_for_hand_out: Option<bool>,
+    /// Shared item: ids to close first (use topic/id for another topic).
+    /// Until then nobody is asked to do it;
     /// then its assignee gets a letter with their results. Name only items
     /// whose result it needs or that touch the same files.
     after: Option<Vec<String>>,

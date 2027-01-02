@@ -37,7 +37,7 @@ pub use types::FleetPeerProfile;
 pub use types::OwnerProfile;
 
 use herder::application::scoped_stop::ScopedAuthority;
-use super::owner_enroll::profiles::{profile as adapter, Reader, THREAD_OWNER};
+use super::owner_enroll::profiles::{profile as adapter, THREAD_OWNER};
 #[cfg(test)]
 use launch::validate_existing_sessions;
 #[cfg(test)]
