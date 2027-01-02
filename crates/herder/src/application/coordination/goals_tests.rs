@@ -312,3 +312,37 @@ fn recent_board_keeps_personal_goal_ids_and_thread_boundaries() {
     let all = invoke(None, 7, 0, "goal_list", json!({"all":true,"recentGoals":true}));
     assert_eq!(all["goals"].as_array().unwrap().len(), 4);
 }
+
+#[cfg(unix)]
+#[test]
+fn start_brief_names_committed_marks_only_under_mentioned_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let store_dir = dir.path().join("channels");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    for (name, replacement) in [("old.py", "new.py"), ("unrelated.py", "other.py")] {
+        std::fs::write(repo.join(name), format!("# CI-MARK frozen {} size=S to={replacement} -- obsolete\n", name.trim_end_matches(".py"))).unwrap();
+    }
+    std::fs::write(repo.join("fresh.py"), "pass\n").unwrap();
+    git(&["add", "."]);
+    git(&["-c", "user.name=CI fixture", "-c", "user.email=ci@invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
+    let store = ChannelStore::new(&store_dir);
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let models = json!({"projects":{"p":{"sizes":{"S":["Dot"]},"folder":repo}},"places":{"Dot":{"instance":"pro100"}}});
+    std::fs::write(store_dir.join("worker-models.json"), models.to_string()).unwrap();
+    let context = Context::now("mcp:test".into()).unwrap();
+    let invoke = |tool, mut args: Value| {
+        args["topic"] = json!("p");
+        super::super::mailbox::call(&store, tool, args, &context).unwrap()
+    };
+    invoke("goal_set", json!({"me":"lead","id":"fix","text":"Edit `old.py` and fresh.py.","size":"S"}));
+    let answer = invoke("goal_list", json!({"start":1}));
+    let prompt = answer["start"][0]["prompt"].as_str().expect("hand-out starts");
+    assert!(prompt.contains("CI mark old:") && prompt.contains("new.py"), "{prompt}");
+    assert!(!prompt.contains("CI mark unrelated:") && !prompt.contains("other.py"), "{prompt}");
+}
