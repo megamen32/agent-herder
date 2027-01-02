@@ -1,0 +1,18 @@
+name: CI marks incomplete strict acceptance probe — do not merge
+on:
+  push:
+    branches: [test/pro100-ci-marks-strict-incomplete-20270102]
+permissions:
+  contents: read
+jobs:
+  rejects-incomplete-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: megamen32/agent-herder/.github/actions/ci-marks@459dde0939c05481dfa8caaa4b9d1a9d19164ca7
+        with:
+          base: deliberately-missing-ci-marks-probe-ref-20270102
+          strict: 'true'
