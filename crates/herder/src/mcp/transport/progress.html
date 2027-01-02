@@ -134,12 +134,26 @@ function plural(n, one, few, many) {
 const about = r => [r.topic, /[а-яё]/i.test(r.what || "") ? r.what : /[а-яё]/i.test(r.title || "") ? "" : r.id, "ждёт " + r.age].filter(Boolean).join(" · ");
 const hasHolder = t => !!(t.assignee || t.session_id);
 const isLimb = t => !!(t.level || t.need || ["branch", "decide"].includes(t.standing));
+/* Название одной строкой: адреса GitHub — «проект #номер», машинные заголовки пастуха по-русски, не длиннее 90 знаков. */
+function plainTitle(raw) {
+  const url = /https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/(pull|issues|actions\/runs)\/(\d+)\S*/g;
+  let text = String(raw || "").trim()
+    .replace(/^This pull request is finished but cannot be merged:\s*(\S+).*$/i, "PR не сливается: $1")
+    .replace(/^The check "([^"]+)" of [\w.-]+\/([\w.-]+) fails on the branch ([\w./-]+?):?(\s.*)?$/i, "$2: проверка «$1» падает на $3")
+    .replace(url, (all, repo, kind, n) => kind === "actions/runs" ? repo + ": проверка" : repo + " #" + n);
+  if (text.length <= 90) return text;
+  const first = /^(.{12,}?[.!?;])\s/.exec(text)?.[1].replace(/[.;]$/, "");
+  if (first && first.length <= 90) return first;
+  const cut = text.slice(0, 90), at = cut.lastIndexOf(" ");
+  return (at > 40 ? cut.slice(0, at) : cut) + "…";
+}
 function itemLabel(t) {
   const full = String(t.text || "").trim();
   const line = String(t.title || "").trim() || (full.replace(/^\s*(Goal|Цель):\s*/i, "").split("\n").find(x => x.trim()) || "").trim();
   const split = /^(.*[а-яё].*?[.!?])\s+(?=[A-Z][a-z]+\b)/i.exec(line);
-  const title = split?.[1] || line;
-  const detail = [split && t.title ? line : "", full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
+  const raw = split?.[1] || line, title = plainTitle(raw);
+  const detail = [split && t.title ? line : title !== raw && !full.includes(raw) ? raw : "",
+    full && full.replace(/^(Goal|Цель):\s*/i, "") !== title ? full : ""].filter(Boolean).join("\n");
   return { ...(t.title ? { title, what: "" } : { what: title }), detail };
 }
 const blockedText = t => ({
@@ -642,12 +656,12 @@ function draw() {
   if (waits) return drawMap(box, v);
   const noRuns = !got.waiting;
   section(box, "Ждёт вашего решения", v.asks, decide);
-  section(box, "Вы ответили", v.answered, told);
+  folded(box, "Вы ответили", v.answered, told);
   const activityNow = activity(got.goals, got.tasks, Date.now());
   const distinct = rows => rows.filter(r => !activityNow.mirrored.has(activityKey(r.topic, r.id)));
   whoDoesWhat(box, activityNow, got.tasks, noRuns ? [] : seen.work, { el, track, link, folded, openChat: url => ask("ui/open-link", { url }).catch(() => {}) });
   planned(box, filterPlan(roots, hidden));
-  section(box, "Сейчас в работе", distinct(v.work), r => {
+  folded(box, "Сейчас в работе", distinct(v.work), r => {
     const li = line(r, [r.topic, r.who, noRuns ? "" : r.model, r.age].filter(Boolean).join(" · "));
     if (!noRuns && r.step !== null) {
       li.append(track(r));
@@ -655,14 +669,14 @@ function draw() {
       if (r.pr) li.append(link(r.pr));
     }
     return li;
-  }, "Агенты доводят эти дела сами, от вас ничего не нужно.");
-  section(box, "Застряло", distinct(v.stuck), r => { const li = line(r, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); if (r.note) li.append(el("p", "what", r.note)); return li; });
+  });
+  folded(box, "Застряло", distinct(v.stuck), r => { const li = line({ ...r, detail: [r.note, r.detail].filter(Boolean).join("\n") }, r.topic + " · " + r.age); li.append(el("p", r.plain ? "dim" : "warn", r.why)); return li; });
   const waiting = r => { const li = line(r, r.topic); li.append(el("p", "dim", r.why)); return li; };
   folded(box, "В очереди", v.queue.filter(r => r.kind === "open"), waiting);
   folded(box, "Отложено", v.queue.filter(r => r.kind === "later"), waiting);
   folded(box, "Агенты ведут сами", distinct(v.rest), waiting);
-  section(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
-  section(box, "Сбои за сутки", v.failed, r => { const li = line(r, r.age + " назад"); if (r.error) li.append(el("p", "what", r.error)); return li; });
+  folded(box, "Другие рабочие процессы", v.others, r => line(r, "идёт " + r.age));
+  folded(box, "Сбои за сутки", v.failed, r => line({ ...r, detail: r.error }, r.age + " назад"));
   /* Каждая минута перерисовывает доску: ряд остаётся там, куда его пролистали. */
   const slid = [...$("board").querySelectorAll(".row")].map(x => x.scrollLeft);
   document.querySelector("main").classList.toggle("wide", !!box.querySelector(".tree.row:not(.bare)"));

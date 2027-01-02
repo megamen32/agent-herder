@@ -81,10 +81,8 @@ function shortLine(row, title) {
   const named = line(title), said = plain(line(row.text));
   const useTitle = named && (russian(named) || !russian(said) || !said.includes(" "));
   const text = (useTitle ? named : said) || row.item || row.topic || "";
-  const first = /^(.{12,}?[.!?;])\s/.exec(text)?.[1].replace(/[.;]$/, "") || text;
-  if (first.length <= 90) return first;
-  const cut = first.slice(0, 90), at = cut.lastIndexOf(" ");
-  return (at > 40 ? cut.slice(0, at) : cut) + "…";
+  const first = /^(.{12,}?[.!?;])\s/.exec(text)?.[1].replace(/[.;]$/, "");
+  return plainTitle(first || text);
 }
 /* Дерево: исполнитель → что он делает. Сколько исполнителей, столько узлов. */
 function crew(live, tasks) {

@@ -439,3 +439,16 @@ test("threads of a Dot stand under it, Dots come first, owner-quote preambles ar
   assert.equal(crewPure.shortLine({ text: "Слова владельца 31.12 16:01 МСК про relay: «Чтобы он нигде не был прямым»" }), "Чтобы он нигде не был прямым");
   assert.equal(crewPure.shortLine({ text: "gptadmin-oauth-503" }, "Repair OAuth 503"), "Repair OAuth 503");
 });
+
+const { plainTitle } = new Function(`${pure};return{plainTitle}`)();
+
+test("a long or machine title becomes one short line, the full text stays in details", () => {
+  assert.equal(plainTitle("This pull request is finished but cannot be merged: https://github.com/o/agent-herder/pull/2098"), "PR не сливается: agent-herder #2098");
+  assert.equal(plainTitle('The check "Publish image" of o/addons fails on the branch main: https://github.com/o/addons/actions/runs/52492711875'), "addons: проверка «Publish image» падает на main");
+  assert.equal(plainTitle("Короткое дело."), "Короткое дело.");
+  const long = "Вход в GPT Admin временами отвечает 503 или не отвечает. Владелец поймал это 25.12 в 04:49 МСК, потом прошло само.";
+  assert.equal(plainTitle(long), "Вход в GPT Admin временами отвечает 503 или не отвечает");
+  const [row] = page.view([task("long", { size: "S", title: long, text: "worker text" })], [], [], [], now, "t").queue;
+  assert.equal(row.title, "Вход в GPT Admin временами отвечает 503 или не отвечает");
+  assert.ok(row.detail.includes(long) && row.detail.includes("worker text"));
+});
