@@ -147,6 +147,17 @@ fn delivery_outcomes_decide_the_next_step() {
         after_delivery(None, Err(OUTCOME_UNKNOWN), 5),
         gave_up(OUTCOME_UNKNOWN)
     );
+    for denied in [
+        "adapter_refused: account_not_allowed: project fixture restricts accounts; unknown account",
+        "adapter_refused: account_not_allowed: project fixture takes only another account",
+        "account_not_allowed: project fixture restricts accounts; unknown account",
+    ] {
+        assert_eq!(after_delivery(None, Err(denied), 5), gave_up(denied));
+        assert_eq!(after_delivery(after(2), Err(denied), 5), gave_up(denied));
+    }
+    for transient in ["adapter_refused: busy", "adapter_refused: message mentions account_not_allowed: later"] {
+        assert_eq!(after_delivery(None, Err(transient), 5), retry(1, 60_005));
+    }
     // The same door stays closed for hours; the next letter tries it again.
     for closed in ["cloud_session_archived", "cloud_session_needs_trusted_device"] {
         assert_eq!(after_delivery(None, Err(closed), 5), gave_up(closed));

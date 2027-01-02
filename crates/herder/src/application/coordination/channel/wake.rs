@@ -262,9 +262,17 @@ pub fn may_try(pending: Option<Pending>, now_ms: i64) -> bool {
     pending.is_none_or(|pending| now_ms >= pending.retry_at_ms)
 }
 
+/// The scoped delivery boundary emits this reason only with effect=none.
+/// Retrying the same policy-denied wake does not establish an allowed account.
+fn account_policy_refused(reason: &str) -> bool {
+    reason.starts_with("account_not_allowed: ")
+        || reason.starts_with("adapter_refused: account_not_allowed: ")
+}
+
 /// What to do after a delivery attempt. An unknown outcome may have arrived,
 /// so it is recorded and never sent again; a refusal is retried with growing
-/// pauses and then given up, at once when the session itself is closed.
+/// pauses and then given up, at once when the session is closed or the
+/// project's account policy refuses delivery.
 pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_ms: i64) -> Step {
     let reason = match outcome {
         Ok(()) => return Step::Record(None),
@@ -272,7 +280,7 @@ pub fn after_delivery(pending: Option<Pending>, outcome: Result<(), &str>, now_m
     };
     let failures = pending.unwrap_or_default().failures;
     match RETRY_MS.get(failures) {
-        Some(delay) if reason != OUTCOME_UNKNOWN && !session_refused(reason) => Step::Retry(Pending {
+        Some(delay) if reason != OUTCOME_UNKNOWN && !session_refused(reason) && !account_policy_refused(reason) => Step::Retry(Pending {
             failures: failures + 1,
             retry_at_ms: now_ms.saturating_add(*delay),
         }),
