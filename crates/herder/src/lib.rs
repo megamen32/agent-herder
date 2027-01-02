@@ -276,6 +276,7 @@ pub mod search;
 pub mod store;
 pub mod workflow_resource;
 pub mod workflows;
+pub mod merge_green;
 
 pub mod ownership {
     pub mod claim;

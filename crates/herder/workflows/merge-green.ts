@@ -23,7 +23,8 @@ export type Check = { name: string; app: string; state: string; run: number | nu
 export type Pull = {
   repo: string; number: number; title: string; labels: string[]; author: string; fork: boolean; draft: boolean;
   head: string; branch: string; base: string; mergeable: string; merge: string; rollup: string | null;
-  committedMs: number; updatedMs: number; checkedMs: number; checks: Check[];
+  committedMs: number; createdMs: number; updatedMs: number; checkedMs: number; checks: Check[];
+  membersReleased?: boolean; // Rust evaluated; this joiner no longer holds its listed members
   batchHeads?: Record<string, string>; // pinned members of a legacy merge-green batch
   joins?: number[]; // the line "Joins: #1, #2" of its description: PRs that somebody put together by hand
 };
@@ -48,7 +49,7 @@ const cut = (p: Pull) => failed(p).length > 0 && failed(p).every(check => check.
 const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].join("\n")) || p.labels.some(label => /\bhold\b/i.test(label));
 
 const carries = (other: Pull, p: Pull) => other.repo === p.repo && other.number !== p.number
-  && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number);
+  && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number) && !other.membersReleased;
 
 const recoveryRepo = "megamen32/agent-herder", recoveryStatus = "PR short CI / recovery";
 type Pin = [number, string];
@@ -181,9 +182,10 @@ export const requested = (body: string) => /requested|по чьей просьб
 
 // One page at a time: herder cuts the output of a process at 64 KiB, and GitHub gives up after 10 seconds. The first line names the next page.
 const scan = `gh api graphql \${1:+-f after="$1"} -f query='query($after:String){search(query:"is:pr is:open ${owners.map(owner => `user:${owner}`).join(" ")} archived:false",type:ISSUE,first:25,after:$after){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{
-number title body isDraft mergeable mergeStateStatus isCrossRepository updatedAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
-commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,batchHeads:([(.body//"")|scan("(?m)^- #([0-9]+) at ([a-f0-9]{40})$")|{key:.[0],value:.[1]}]|from_entries),labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,joins:[(.body//"")|scan("(?im)^Joins:.*")|scan("#([0-9]+)")[0]|tonumber],head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" and .app=="github-actions" then {name:"",app,state,run:null} else . end]|unique})'`;
+number title body isDraft mergeable mergeStateStatus isCrossRepository updatedAt createdAt headRefName headRefOid baseRefName author{login} repository{nameWithOwner} labels(first:20){nodes{name}}
+commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion completedAt checkSuite{app{slug} workflowRun{databaseId}}} ... on StatusContext{context state createdAt}}}}}}}}}}}' --jq 'def ms: if . then fromdate*1000 else 0 end; {next:(.data.search.pageInfo|if .hasNextPage then .endCursor else null end)},(.data.search.nodes[]|.commits.nodes[0].commit as $c|($c.statusCheckRollup.contexts.nodes//[]) as $k|{repo:.repository.nameWithOwner,number,title,batchHeads:([(.body//"")|scan("(?m)^- #([0-9]+) at ([a-f0-9]{40})$")|{key:.[0],value:.[1]}]|from_entries),labels:[.labels.nodes[].name],author:(.author.login//""),fork:.isCrossRepository,draft:.isDraft,joins:[(.body//"")|scan("(?im)^Joins:.*")|scan("#([0-9]+)")[0]|tonumber],head:.headRefOid,branch:.headRefName,base:.baseRefName,mergeable,merge:.mergeStateStatus,rollup:$c.statusCheckRollup.state,committedMs:($c.committedDate|ms),createdMs:(.createdAt|ms),updatedMs:(.updatedAt|ms),checkedMs:([$k[]|(.completedAt//.createdAt)|ms]|max//0),checks:[$k[]|{name:(.name//.context),app:(.checkSuite.app.slug//"status"),state:(if .conclusion then .conclusion elif .status then .status else .state end),run:.checkSuite.workflowRun.databaseId}|select(.state|IN("SKIPPED","NEUTRAL")|not)|if .state=="SUCCESS" and .app=="github-actions" then {name:"",app,state,run:null} else . end]|unique})'`;
 
+const releaseMembers = `herder merge-green release-members "$1"`;
 const read = `gh api graphql -f owner="\${1%/*}" -f name="\${1#*/}" -F number="$2" -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){body reviewDecision reviewThreads(first:100){nodes{isResolved isOutdated first:comments(first:1){nodes{url body author{login}}} last:comments(last:1){nodes{author{login}}}}}}}}' --jq '.data.repository.pullRequest|{body:(.body//""),reviewDecision,threads:[.reviewThreads.nodes[]|{resolved:.isResolved,outdated:.isOutdated,author:(.first.nodes[0].author.login//""),last:(.last.nodes[0].author.login//""),url:(.first.nodes[0].url//""),body:((.first.nodes[0].body//"")[0:1500])}]}'`;
 
 // The files of the PR, and what its base changed since the PR left it.
@@ -271,6 +273,25 @@ export default async function main() {
     pulls.push(...rows);
     next = page.next;
   }
+  const joiners = pulls.filter(p => !p.fork && owners.includes(p.author) && (p.joins?.length ?? 0) > 0);
+  if (joiners.length) {
+    const input = JSON.stringify({
+      now_ms: time,
+      joiners: joiners.map(joiner => ({
+        created_ms: joiner.createdMs,
+        committed_ms: joiner.committedMs,
+        draft: joiner.draft,
+        mergeable: joiner.mergeable,
+        has_failed_check: failed(joiner).length > 0,
+        integration_batch_failed: joiner.checks.some(check => check.app === "status"
+          && check.name === "integration / batch" && check.state === "FAILURE"),
+      })),
+    });
+    const decisions: unknown = JSON.parse(await shell(releaseMembers, input));
+    if (!Array.isArray(decisions) || decisions.length !== joiners.length
+      || decisions.some(decision => typeof decision !== "boolean")) throw Error("invalid Rust merge-green release decision");
+    joiners.forEach((joiner, index) => { joiner.membersReleased = decisions[index] as boolean; });
+  }
   const off: string[] = await state.get("off") ?? offByDefault;
   const items: Item[] = (await herder("goal_list", { topic, all: true })).tasks;
   const tries: Counts = await state.get("tries") ?? {}, reruns: Counts = await state.get("reruns") ?? {};
@@ -357,33 +378,36 @@ export default async function main() {
     if (!p.fork && owners.includes(p.author) && mode === undefined) continue;
     if (mode === "check" || mode === "merge") {
       if (legacyBatch(p)) { (waiting["legacy batch left for its owner"] ??= []).push(key); continue; }
-      if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration"
-        || withdrawn(p) || (mode === "merge" && off.includes(p.repo))
-        || pulls.some(other => carries(other, p))) continue;
-      if (!admitted.has(p.repo)) admitted.set(p.repo, []);
-      const result = p.checks.find(c => c.name === "integration / batch" && c.app === "status");
-      if (result?.state === "FAILURE" || p.mergeable === "CONFLICTING") {
-        await repair(p, result?.state === "FAILURE"
-          ? "The integration batch isolated this head. Look at its integration / batch status and linked run."
-          : "It conflicts with main.", true);
+      if (!p.membersReleased) {
+        // Released joiners take the ordinary check/repair path below, never the integration lane.
+        if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration"
+          || withdrawn(p) || (mode === "merge" && off.includes(p.repo))
+          || pulls.some(other => carries(other, p))) continue;
+        if (!admitted.has(p.repo)) admitted.set(p.repo, []);
+        const result = p.checks.find(c => c.name === "integration / batch" && c.app === "status");
+        if (result?.state === "FAILURE" || p.mergeable === "CONFLICTING") {
+          await repair(p, result?.state === "FAILURE"
+            ? "The integration batch isolated this head. Look at its integration / batch status and linked run."
+            : "It conflicts with main.", true);
+          continue;
+        }
+        if (!p.labels.includes("urgent-ci") && time - p.committedMs < settle) continue;
+        await attempt(key, async () => {
+          const text: { body: string; reviewDecision?: string; threads: Thread[] } = JSON.parse(await shell(read, p.repo, String(p.number)));
+          if (banned(text.body)) return "its description says do not merge";
+          const remarks = serious(text.threads);
+          if (remarks.length) {
+            if (time - Math.max(p.updatedMs, p.committedMs) >= quiet)
+              await repair(p, `Unanswered review remarks:\\n${remarks.map(thread => thread.url).join("\\n")}`);
+            return told[key] ?? "unanswered review remarks";
+          }
+          if (["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(text.reviewDecision ?? "")) return "a required review is not green";
+          admitted.get(p.repo)!.push(p);
+          (waiting["checks are running"] ??= []).push(key);
+          return "ready for integration";
+        });
         continue;
       }
-      if (!p.labels.includes("urgent-ci") && time - p.committedMs < settle) continue;
-      await attempt(key, async () => {
-        const text: { body: string; reviewDecision?: string; threads: Thread[] } = JSON.parse(await shell(read, p.repo, String(p.number)));
-        if (banned(text.body)) return "its description says do not merge";
-        const remarks = serious(text.threads);
-        if (remarks.length) {
-          if (time - Math.max(p.updatedMs, p.committedMs) >= quiet)
-            await repair(p, `Unanswered review remarks:\\n${remarks.map(thread => thread.url).join("\\n")}`);
-          return told[key] ?? "unanswered review remarks";
-        }
-        if (["CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(text.reviewDecision ?? "")) return "a required review is not green";
-        admitted.get(p.repo)!.push(p);
-        (waiting["checks are running"] ??= []).push(key);
-        return "ready for integration";
-      });
-      continue;
     }
     const said = look(p, pulls, off, time);
     if (said === "conflict") { await repair(p, `It conflicts with ${p.base}.`); continue; }

@@ -12,7 +12,8 @@ fn main() {
         }
         Some((command, rest)) if command == "launcher" => herder::cli::launcher::execute(rest),
         Some((command, rest)) if command == "ownership" => ownership::execute(rest),
-        _ => Err("Использование: herder ownership status|claim ...".to_owned()),
+        Some((command, rest)) if command == "merge-green" => herder::cli::merge_green::execute(rest),
+        _ => Err("Использование: herder reconcile-delivery ... | launcher ... | ownership status|claim ... | merge-green release-members <json>".to_owned()),
     };
     match result {
         Ok(value) => println!(
