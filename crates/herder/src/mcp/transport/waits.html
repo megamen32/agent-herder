@@ -153,10 +153,12 @@ function resourceItems(callbacks, rows) {
 function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], resources = [], externalRows = []) {
   const live = arr(tasks).filter(t => !["closed", "branch", "decide"].includes(t.standing) && !["done", "cancelled"].includes(t.state));
   const full = (t, id) => { const s = String(id).trim(), at = s.indexOf("/"); return at > 0 ? s.slice(0, at) + "/" + s.slice(at + 1).toLowerCase() : keyOf(t.topic, s); };
-  const keys = new Set(live.map(t => keyOf(t.topic, t.id)));
+  const known = new Map(arr(tasks).map(t => [keyOf(t.topic, t.id), t]));
+  const keys = new Set([...live.map(t => keyOf(t.topic, t.id)), ...arr(tasks).filter(t => t.standing === "branch").map(t => keyOf(t.topic, t.id))]);
   const items = live.map(t => {
     const key = keyOf(t.topic, t.id), named = arr(t.after).map(id => full(t, id)), broken = lost.has(key);
     const dead = t.standing === "after" && !named.some(k => keys.has(k));
+    const branchWait = t.standing === "after" ? named.map(k => known.get(k)).find(o => o && ["branch", "decide"].includes(o.standing)) : null;
     const stuck = !t.needsOwner && (t.state === "blocked" || broken || dead);
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
@@ -165,7 +167,7 @@ function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], r
       filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
       who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
-      said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
+      said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : branchWait ? "ждёт ветку «" + (branchWait.title || titleOf(branchWait) || branchWait.id) + "»" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
       still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
       question: t.question?.text || "", until: t.until && t.standing === "later" ? t.until : "", after: named, heard };
   });
