@@ -48,7 +48,7 @@ fn queue_uses_a_measured_release_then_stops_when_duration_is_missing() {
         "\n",
     ));
     let models = serde_json::from_value(json!({
-        "parallel":1, "sizes":{"S":["small"]}, "places":{"small":{"instance":"local","model":"small"}}
+        "projects":{"t":{"parallel":1}}, "sizes":{"S":["small"]}, "places":{"small":{"instance":"local","model":"small"}}
     })).unwrap();
     let now = 3 * MINUTE;
     assert_eq!(
@@ -70,6 +70,18 @@ fn queue_uses_a_measured_release_then_stops_when_duration_is_missing() {
             |_| Some("/project"),
         )
     };
+    // byMark is true by default: top-level parallel is not a project cap.
+    // The project-specific cap above is the scenario under test.
+    let marked: WorkerModels = serde_json::from_value(json!({
+        "parallel":1, "sizes":{"S":["small"]}, "places":{"small":{"instance":"local","model":"small"}}
+    })).unwrap();
+    let marked = Snapshot::from_observations(
+        &channel, "t", &marked, &Slots::default(),
+        Some(&BTreeMap::from([(Size::S, 5 * MINUTE)])), now, |_| Some("/project"),
+    );
+    let open = json!(marked.get("b"));
+    assert_eq!(open["kind"], "queue");
+    assert_eq!(open["aboutWhen"]["kind"], "next_minute");
     let measured = snapshot(BTreeMap::from([(Size::S, 5 * MINUTE)]));
     assert!(measured.get("a").is_none());
     assert_eq!(json!(measured.get("b"))["aboutWhen"]["ms"], 6 * MINUTE);
@@ -107,7 +119,7 @@ fn overbooked_project_predicts_the_release_that_actually_opens_room() {
         "\n",
     );
     let models = serde_json::from_value(json!({
-        "parallel":1, "sizes":{"S":["small"]}, "places":{"small":{"instance":"local","model":"small"}}
+        "projects":{"t":{"parallel":1}}, "sizes":{"S":["small"]}, "places":{"small":{"instance":"local","model":"small"}}
     })).unwrap();
     let now = 25 * MINUTE;
     let durations = BTreeMap::from([(Size::S, 30 * MINUTE)]);

@@ -158,6 +158,10 @@ fn a_holder_that_says_it_again_keeps_the_item() {
     let file = step("", at(-HOUR), put_off("author"));
     let file = step(&file, at(0), active());
     assert_eq!(step(&file, at(1), active()), format!("{file}\n"), "a retry writes nothing");
+    let first = fold(&file).tasks["keys"].clone();
     let again = step(&file, at(HOLD_MS), active());
     assert_eq!(now_standing(&again, at(HOLD_MS)), Standing::Held);
+    let renewed = fold(&again).tasks["keys"].clone();
+    assert_eq!(renewed.holder_started_at, first.holder_started_at);
+    assert_ne!(renewed.holder_at, first.holder_at, "a real renewal records the holder's activity");
 }

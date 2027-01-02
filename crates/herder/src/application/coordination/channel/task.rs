@@ -603,7 +603,17 @@ pub fn decide_task(
             at: task.goal.at.clone(),
             ..next.goal.clone()
         };
-        *task == Task { goal, ..next.clone() }
+        // These fields describe committed events for the waiting line. A
+        // prospective event's provenance/clock must not turn an otherwise
+        // idempotent request into a new write. A real edit or a renewal below
+        // still records its actual author and time.
+        *task == Task {
+            goal,
+            deferral: task.deferral.clone(),
+            holder_at: task.holder_at.clone(),
+            holder_started_at: task.holder_started_at.clone(),
+            ..next.clone()
+        }
     });
     // Saying again that it is in work keeps the item from becoming free.
     let renews = line.goal.state == Some(GoalState::Active)
