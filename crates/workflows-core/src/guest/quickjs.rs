@@ -1,3 +1,4 @@
+use super::pull_withdrawal::withdrawal_reason;
 use super::{PRELUDE, ReplayControls, ReplayInput};
 use crate::digest::digest;
 use crate::model::StepResult;
@@ -80,6 +81,11 @@ pub fn run_replay(input: ReplayInput<'_>, controls: ReplayControls) -> StepResul
             .map_err(|error| error.to_string())?;
         ctx.globals()
             .set("__hash", Func::from(|value: String| digest(value.as_bytes())[..16].to_owned()))
+            .map_err(|error| error.to_string())?;
+        ctx.globals()
+            .set("pullWithdrawalReason", Func::from(|draft: bool, title: String, labels: Vec<String>| {
+                withdrawal_reason(draft, &title, &labels)
+            }))
             .map_err(|error| error.to_string())?;
         let source_cpu = cpu.clone();
         ctx.globals().set("__setCpuLimit", Func::from(move |value: u64| {

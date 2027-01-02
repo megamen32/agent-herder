@@ -34,7 +34,6 @@ type Counts = { [key: string]: number };
 export const keyOf = (p: Pull) => `${p.repo}#${p.number}`;
 export const itemOf = (p: Pull) => `pr-${p.repo.split("/")[1]}-${p.number}`.toLowerCase();
 const urlOf = (p: Pull) => `https://github.com/${p.repo}/pull/${p.number}`;
-const forbids = /\b(do[ -]not|don'?t|no)[ -]?merge\b|\bwip\b|не (сливать|вливать|мерж)/i;
 const bad = ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED", "ERROR"];
 // Pure: the same checks are red on the base itself, so the PR is not to blame. A check of a called workflow has the
 // caller's name in front on one of the two sides: "Browser fixture (full tier) / Browser fixture".
@@ -44,8 +43,6 @@ const going = ["PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPE
 export const failed = (p: Pull) => p.checks.filter(check => bad.includes(check.state));
 // Pure: nothing failed, the legacy checks were only stopped.
 const cut = (p: Pull) => failed(p).length > 0 && failed(p).every(check => check.state === "CANCELLED");
-
-const withdrawn = (p: Pull) => p.draft || forbids.test([p.title, ...p.labels].join("\n")) || p.labels.some(label => /\bhold\b/i.test(label));
 
 const carries = (other: Pull, p: Pull) => other.repo === p.repo && other.number !== p.number
   && owners.includes(other.author) && !other.fork && (other.joins ?? []).includes(p.number);
@@ -82,8 +79,8 @@ export function look(p: Pull, all: Pull[], off: string[], time: number): "ready"
   if (off.includes(p.repo)) return "repository is off";
   if (!owners.includes(p.author) || p.fork) return "not the owner's";
   if (all.some(other => carries(other, p))) return "in a batch";
-  if (p.draft) return "draft";
-  if (withdrawn(p)) return "do not merge";
+  const reason = pullWithdrawalReason(p.draft, p.title, p.labels);
+  if (reason) return reason === "draft" ? reason : "do not merge";
   if (p.branch.startsWith("ci-repair/")) return "ci-repair merges it";
   if (all.some(other => other.repo === p.repo && other.branch === p.base)) return "waits for the PR below it";
   if (p.committedMs < time - old) return "old";
@@ -357,9 +354,10 @@ export default async function main() {
     if (!p.fork && owners.includes(p.author) && mode === undefined) continue;
     if (mode === "check" || mode === "merge") {
       if (legacyBatch(p)) { (waiting["legacy batch left for its owner"] ??= []).push(key); continue; }
-      if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration"
-        || withdrawn(p) || (mode === "merge" && off.includes(p.repo))
-        || pulls.some(other => carries(other, p))) continue;
+      if (p.fork || !owners.includes(p.author) || p.base !== "main" || p.branch === "integration") continue;
+      const reason = pullWithdrawalReason(p.draft, p.title, p.labels);
+      if (reason) { (waiting[reason] ??= []).push(key); continue; }
+      if ((mode === "merge" && off.includes(p.repo)) || pulls.some(other => carries(other, p))) continue;
       if (!admitted.has(p.repo)) admitted.set(p.repo, []);
       const result = p.checks.find(c => c.name === "integration / batch" && c.app === "status");
       if (result?.state === "FAILURE" || p.mergeable === "CONFLICTING") {

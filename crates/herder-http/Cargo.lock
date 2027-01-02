@@ -3510,6 +3510,7 @@ name = "workflows-core"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "regex",
  "rquickjs",
  "schemars",
  "serde",

@@ -1,6 +1,14 @@
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import main, { apart, banned, checkRecovery, inherited, keyOf, look, on, over, readyNow, repairStep, repairText, requested, serious, taken, useless, type Pull, type Thread } from "../crates/herder/workflows/merge-green.js";
 
+// Mock the Rust guest function with explicit fixture results, not a second classifier.
+function stubWithdrawals(cases: [Pull, string][] = []) {
+  const results = new Map(cases.map(([p, reason]) => [JSON.stringify([p.draft, p.title, p.labels]), reason]));
+  vi.stubGlobal("pullWithdrawalReason", (draft: boolean, title: string, labels: string[]) =>
+    results.get(JSON.stringify([draft, title, labels])));
+}
+
+beforeEach(() => { stubWithdrawals(); });
 afterEach(() => vi.unstubAllGlobals());
 
 const hour = 3600000, time = 1000 * 24 * hour;
@@ -15,12 +23,12 @@ test.each([
   ["a finished PR", {}, "ready"],
   ["a stranger's PR", { author: "someone" }, "not the owner's"],
   ["a PR from a fork", { fork: true }, "not the owner's"],
-  ["a draft", { draft: true }, "draft"],
-  ["a ban in the title", { title: "[trial, do not merge] x" }, "do not merge"],
-  ["a ban in Russian", { title: "Проба, не сливать" }, "do not merge"],
-  ["a ban as a label", { labels: ["do-not-merge"] }, "do not merge"],
+  ["a draft", { draft: true }, "draft", "draft"],
+  ["a ban in the title", { title: "[trial, do not merge] x" }, "do not merge", "do not merge (title or label)"],
+  ["a ban in Russian", { title: "Проба, не сливать" }, "do not merge", "do not merge (title or label)"],
+  ["a ban as a label", { labels: ["do-not-merge"] }, "do not merge", "do not merge (title or label)"],
   ["a word that only looks like a ban", { title: "Hold the store lock for every read" }, "ready"],
-  ["the label hold", { labels: ["owner-hold"] }, "do not merge"],
+  ["the label hold", { labels: ["owner-hold"] }, "do not merge", "hold (label)"],
   ["a repair of ci-repair", { branch: "ci-repair/5" }, "ci-repair merges it"],
   ["a repository that is off", { repo: "megamen32/Off" }, "repository is off"],
   ["an old head", { committedMs: time - 100 * hour }, "old"],
@@ -36,8 +44,10 @@ test.each([
   ["GitHub does not know about conflicts yet", { mergeable: "UNKNOWN" }, "GitHub is still counting"],
   ["a required check is missing", { merge: "BLOCKED" }, "blocked by the branch rules"],
   ["reviewers get a few minutes", { checkedMs: time - 60000 }, "settling"],
-] as [string, Partial<Pull>, string][])("%s", (_, over, said) => {
-  expect(look({ ...pull, ...over }, [], ["megamen32/Off"], time)).toBe(said);
+] as [string, Partial<Pull>, string, string?][])("%s", (_, over, said, reason) => {
+  const pr = { ...pull, ...over };
+  if (reason) stubWithdrawals([[pr, reason]]);
+  expect(look(pr, [], ["megamen32/Off"], time)).toBe(said);
 });
 
 test("a PR built on another PR waits for it", () => {
@@ -364,9 +374,25 @@ test("an opted-in repository sends ready heads, not GitHub runs, to the builder"
   const draft = { ...nine[2], draft: true };
   const fork = { ...nine[3], fork: true };
   const { calls } = world([nine[0], urgent, draft, fork], { mode: "merge" });
+  stubWithdrawals([[draft, "draft"]]);
   await main();
   expect(calls).toEqual([["standing-integration.py", pull.repo,
     JSON.stringify([[[1, "h1"], [2, "h2"]], [[2, "h2"]]])]]);
+});
+
+test.each(["check", "merge"])("standing %s reports withdrawn heads without admitting them", async mode => {
+  const titleBan = { ...nine[1], title: "trial (do not merge by squash)" };
+  const draft = { ...nine[2], draft: true };
+  const wip = { ...nine[3], labels: ["WIP"] };
+  const hold = { ...nine[4], labels: ["owner-hold"] };
+  const { calls } = world([nine[0], titleBan, draft, wip, hold], { mode });
+  stubWithdrawals([[titleBan, "do not merge (title or label)"], [draft, "draft"],
+    [wip, "do not merge (title or label)"], [hold, "hold (label)"]]);
+  const result = await main();
+  expect(result.waiting["do not merge (title or label)"]).toEqual(["megamen32/App#2", "megamen32/App#4"]);
+  expect(result.waiting.draft).toEqual(["megamen32/App#3"]);
+  expect(result.waiting["hold (label)"]).toEqual(["megamen32/App#5"]);
+  expect(calls).toEqual([["standing-integration.py", pull.repo, JSON.stringify([[[1, "h1"]], []])]]);
 });
 
 test("an isolated head gets a repair, never a GitHub per-PR rerun", async () => {
@@ -398,6 +424,7 @@ test('a cancelled PR in an open batch or standing integration is not rerun alone
   const cancelled = { ...pull, checks: [{ ...red, state: "CANCELLED" }] };
   const joined = { ...pull, number: 10, branch: "batch", joins: [9], draft: true, checks: [] };
   const batch = world([cancelled, joined]);
+  stubWithdrawals([[joined, "draft"]]);
   await main();
   expect(batch.calls).toEqual([]);
   const integration = world([cancelled], { mode: "merge", pins: [[9, "abc"]] });
@@ -420,6 +447,7 @@ test.each(["", "merge"])("queue clean-up incident: repair conflict, recover stac
     batchHeads: { [pinned.number]: pinned.head }, checks: [], draft: true };
   const tasks: any[] = [];
   const { calls, sets } = world([lower, above, pinned, batch], { mode, tasks });
+  stubWithdrawals([[batch, "draft"]]);
   await main();
   tasks.push(...sets);
   await main();
@@ -453,7 +481,9 @@ test.each([
 });
 
 test("an unbatched draft gets only the short dispatch, even in integration mode and with full-ci set", async () => {
-  const { calls, sets } = world([{ ...recoveryDraft, labels: ["full-ci"] }], { mode: "merge" });
+  const draft = { ...recoveryDraft, labels: ["full-ci"] };
+  const { calls, sets } = world([draft], { mode: "merge" });
+  stubWithdrawals([[draft, "draft"]]);
   await main();
   await main();
   expect(calls).toEqual([["gh workflow run", recoveryDraft.repo, "9", "abc"]]);

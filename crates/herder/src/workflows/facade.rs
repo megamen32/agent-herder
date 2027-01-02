@@ -61,6 +61,8 @@ declare function deliver(value: ({ session_ref: string } | { sessionRef: string 
 declare function callback(sessionId: string, text: string, options?: CutOptions): Promise<null>;
 /** Current time in milliseconds since the Unix epoch; journaled, so a replay sees the same value. */
 declare function now(): Promise<number>;
+/** Classify a pull's draft, title and labels without any journaled calls. */
+declare function pullWithdrawalReason(draft: boolean, title: string, labels: readonly string[]): "draft" | "do not merge (title or label)" | "hold (label)" | undefined;
 // Cron body of the autopilot discovery workflow; the host returns before any read when the flag is off.
 declare function autopilot(): Promise<unknown>;
 // Poll of the admitted chat-run job: `{ active }` while its chat still runs this start.

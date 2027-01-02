@@ -3,6 +3,7 @@
 //! another VM leaves the feature off and drives the reducer directly.
 
 mod prelude;
+mod pull_withdrawal;
 mod quickjs;
 #[cfg(test)]
 mod settlement_tests;
