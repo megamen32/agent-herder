@@ -43,7 +43,8 @@ struct Answer {
 fn read_call(read: &Read) -> Option<(String, Value)> {
     let arguments = if read.arguments.is_empty() { json!({}) } else { serde_json::from_str(&read.arguments).ok()? };
     let known = matches!(read.tool.as_str(), "goal_list" | "workflow_runs")
-        || (read.tool == "session_list" && arguments == json!({"scope":"callback_waits"}));
+        || (read.tool == "session_list" && arguments == json!({"scope":"callback_waits"}))
+        || (read.tool == "discover_model_quotas" && arguments == json!({}));
     (known && arguments.is_object()).then(|| (read.tool.clone(), arguments))
 }
 
@@ -117,6 +118,8 @@ mod tests {
         assert_eq!(read("workflow_runs", r#"{"limit":1}"#), Some(("workflow_runs".into(), json!({"limit":1}))));
         assert_eq!(read("session_list", r#"{"scope":"callback_waits"}"#),
             Some(("session_list".into(), json!({"scope":"callback_waits"}))));
+        assert_eq!(read("discover_model_quotas", "{}"), Some(("discover_model_quotas".into(), json!({}))));
+        assert_eq!(read("discover_model_quotas", r#"{"account":"other"}"#), None);
         assert_eq!(read("session_list", "{}"), None);
         assert_eq!(read("session_list", r#"{"scope":"callback_waits","parent":"other"}"#), None);
         for (tool, arguments) in [("goal_set", "{}"), ("session_stop", "{}"), ("goal_list", "[]"), ("goal_list", "{")] {

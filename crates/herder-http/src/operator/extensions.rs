@@ -1,5 +1,7 @@
 //! Owner-cabinet extension inventory and batch switching.
 
+mod hook_installations;
+
 use crate::fleet_api::{Fleet, Peer};
 use axum::{
     extract::State,
@@ -166,6 +168,7 @@ pub(super) fn merge_items(rows: &[Value]) -> Value {
 pub(super) fn routes(fleet: Arc<Fleet>, sso: Option<Arc<crate::oauth::OAuthService>>) -> Router {
     let routes = Router::new()
         .route("/api/extensions", get(list))
+        .route("/api/extensions/hooks", get(hook_installations::list))
         .route("/api/extensions/switch", post(switch))
         .with_state(fleet);
     match sso {
