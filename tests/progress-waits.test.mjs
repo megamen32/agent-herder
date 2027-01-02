@@ -6,7 +6,9 @@ import test from "node:test";
 const htmlOf = name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8");
 const pureOf = name => htmlOf(name)
   .split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const page = new Function(`${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,waitWay,goingOf,filteredWaitMap}`)();
+const titleFn = "/*" + readFileSync(new URL("../crates/herder/src/mcp/transport/progress-activity.html", import.meta.url), "utf8")
+  .split("/* title:start")[1].split("/* title:end */")[0];
+const page = new Function(`${titleFn}${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,waitWay,goingOf,filteredWaitMap}`)();
 
 const now = Date.parse("2026-12-30T02:00:00Z"), at = "2026-12-30T01:30:00Z";
 const task = (id, more) => ({ id, topic: "t", text: id, title: id, at, state: "open", ...more });
@@ -85,7 +87,7 @@ test("a project shows its clusters, questions and stuck items", () => {
 
 test("expanded wait cards distinguish tasks with the same title by project and assignee", () => {
   const script = htmlOf("waits.html").split("<script>")[1].split("</script>")[0];
-  const drawWaits = new Function(`${pureOf("progress.html")}${script};return drawWaits`)();
+  const drawWaits = new Function(`${titleFn}${pureOf("progress.html")}${script};return drawWaits`)();
   const el = (tag, cls, text = "") => ({
     cls, children: [], classList: { toggle() {} }, dataset: {},
     get textContent() { return text + this.children.map(child => child.textContent ?? child).join(""); },
@@ -388,4 +390,9 @@ test("question text accepts the server's 160 Unicode scalar limit", () => {
   ]);
   assert.equal(rows.find(row=>row.id === "alice")?.questions[0], question);
   assert.ok(!rows.some(row=>row.id === "charlie"));
+});
+
+test("waiting on a standing branch of the plan is not a wait on a missing item", () => {
+  const seen = items([task("trunk", { standing: "branch" }), task("leaf", { standing: "after", after: ["trunk"] })]);
+  assert.deepEqual(seen.map(i => [i.id, i.kind, i.said]), [["leaf", "open", ""]]);
 });
