@@ -473,7 +473,9 @@ mod tests {
         let set: WorkerModels = serde_json::from_value(json!({"parallel":3,
             "projects":{"a":{"parallel":1},"b":{"handOut":false}}})).unwrap();
         assert_eq!(limit(&set, "unknown", false, 9), 9, "the mark decides");
-        assert_eq!(limit(&WorkerModels { by_mark: false, ..set.clone() }, "unknown", false, 9), 3);
+        let mut fixed = set.clone();
+        fixed.by_mark = false;
+        assert_eq!(limit(&fixed, "unknown", false, 9), 3);
         assert_eq!(limit(&set, "a", false, 9), 1);
         assert_eq!(limit(&set, "b", false, 9), 0);
         assert_eq!(limit(&set, "b", true, 2), 2);

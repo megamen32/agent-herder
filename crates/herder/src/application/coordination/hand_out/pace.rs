@@ -153,7 +153,9 @@ mod tests {
         let half = WEEK_SECONDS as i64 / 2;
         let limits = json!({"p/a": {"weekLeft": (100. - used) * 5., "weekSize": 5., "weekReset": half, "itemPercent": 1., "accounts": {"x": {}}},
             "p/dark": {"accounts": {"y": {}}}});
-        let mut pace = Pace::new(&WorkerModels { parallel: 3, ..WorkerModels::default() }, &limits, 0);
+        let mut models = WorkerModels::default();
+        models.parallel = 3;
+        let mut pace = Pace::new(&models, &limits, 0);
         let accounts = |model: &str| limits[model]["accounts"].as_object().map(|rows| rows.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
         let keys = accounts(model);
         (0..50).take_while(|_| {
