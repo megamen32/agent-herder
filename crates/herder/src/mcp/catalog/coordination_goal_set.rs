@@ -26,12 +26,17 @@ pub(super) struct GoalSet {
     /// Changes the shared item with this id instead of your own goal. A new id
     /// with `text` files a new item; without an id, `state: open` files one.
     id: Option<String>,
+    /// Personal goal id returned by goal_set/goal_list (not a shared item id).
+    /// Omit for a new goal; include it to update or close that exact goal.
+    goal_id: Option<String>,
     /// Shared item: the part of the project it belongs to, e.g. `UserIO`.
     area: Option<String>,
     /// When filing a shared item, always supply a plain Russian title, one line, up to 80 characters, for the owner.
     title: Option<String>,
     /// Shared item: hand it to this member. Empty string: to nobody.
     assignee: Option<String>,
+    /// The owner's word, in quotes, that lets a held assignee through.
+    owner_said: Option<String>,
     /// Shared item: it waits for the owner. Pass question instead, it says for
     /// what; without one only the project's coordinator hears of it.
     needs_owner: Option<bool>,
@@ -83,7 +88,8 @@ pub(super) struct GoalSet {
     /// false ends that. No item yet: pass a clear id, text (what will be true),
     /// and in assignee whoever is doing it; that one is told how to tell you.
     follow: Option<bool>,
-    /// Shared item started from `goal_list {start}`: what the worker answered.
-    /// herder closes it, gives it to stronger models or returns it to its author.
+    /// The worker's answer to a `goal_list {start}` item: herder closes, escalates or returns it.
     answer: Option<GoalAnswer>,
+    /// With `answer`: the item revision answered.
+    answer_revision: Option<String>,
 }

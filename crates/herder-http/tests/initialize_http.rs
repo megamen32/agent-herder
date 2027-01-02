@@ -162,6 +162,36 @@ async fn hand_out_guide_is_discoverable_and_readable_over_http() {
         let (status, reply) = post(&client, &door.url, &headers, rpc(method, params)).await;
         assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
         assert_eq!(reply["result"].pointer(pointer), Some(&json!(expected)), "{reply}");
+        if matches!(method, "resources/read" | "prompts/get") {
+            let served = reply["result"].pointer(pointer).unwrap().as_str().unwrap();
+            let command = |label: &str| -> Value {
+                let prefix = format!("{label}: `goal_set ");
+                let raw = served.lines().find_map(|line| line.strip_prefix(&prefix))
+                    .and_then(|line| line.strip_suffix('`'))
+                    .unwrap_or_else(|| panic!("served guide lacks {label}"));
+                serde_json::from_str(raw).expect("served command is valid JSON")
+            };
+            let plan = command("Plan command");
+            let direction = command("Direction command");
+            let work = command("Work command");
+            for example in [&plan, &direction, &work] {
+                assert_eq!(example["gain"], "owner");
+            }
+            assert!(served.contains("Only use `gain: owner` for work the owner requested."));
+            assert_eq!(plan["level"], "goal");
+            assert_eq!(plan["lead"], plan["me"]);
+            assert!(plan.get("size").is_none());
+            assert_eq!(direction["level"], "direction");
+            assert_eq!(direction["parent"], plan["id"]);
+            assert!(direction.get("lead").is_none());
+            assert!(direction.get("size").is_none());
+            assert_eq!(work["state"], "open");
+            assert_eq!(work["parent"], direction["id"]);
+            assert_eq!(work["size"], "M");
+            assert!(work.get("level").is_none() && work.get("lead").is_none());
+            assert!(served.contains("Only for the micro-goal, stop after filing."));
+            assert!(served.contains("For the global plan, remain its lead and keep deciding branches."));
+        }
     }
 }
 

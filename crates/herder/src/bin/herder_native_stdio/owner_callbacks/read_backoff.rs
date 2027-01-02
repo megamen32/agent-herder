@@ -128,6 +128,52 @@ pub(super) fn due_by_age(entry: Option<(u32, u64)>, now: u64, sent: Option<u64>)
     })
 }
 
+/// Best-effort discovery on a ChatGPT child without an exact enrolled input.
+/// A newer send or an event starts a new watch; explicit callbacks use their
+/// separate durable schedule and are never given a discovery cutoff.
+pub(super) fn legacy_chat_due(entry: Option<(u32, u64)>, now: u64, sent: Option<u64>) -> bool {
+    if sent_after(entry, sent) { return true; }
+    let recent_send = sent.is_none_or(|at| {
+        now.saturating_sub(at) <= super::super::owner_callback_turns::RECENT_TURNS_MS
+    });
+    recent_send && entry.is_none_or(|(attempts, at)| {
+        attempts < SETTLED_FAILURES && due(Some((attempts, at)), now)
+    })
+}
+
+/// No terminal turn and no sign of movement is a quiet sample, even if the
+/// history request succeeded. Back it off like a failed read.
+pub(super) fn legacy_chat_read(open: bool, turns_recorded: &[bool]) -> Read {
+    if open || turns_recorded.iter().any(|done| !done) {
+        Read::Active
+    } else if turns_recorded.is_empty() {
+        Read::Failed
+    } else {
+        Read::Settled
+    }
+}
+
+#[test]
+fn legacy_chats_stop_after_delivery_or_bounded_silent_reads_and_reopen_on_send() {
+    assert_eq!(legacy_chat_read(true, &[]), Read::Active);
+    assert_eq!(legacy_chat_read(false, &[true, false]), Read::Active);
+    let settled = after_read(None, legacy_chat_read(false, &[true]), 100);
+    assert!(!legacy_chat_due(settled, 180_000, Some(99)));
+    assert!(legacy_chat_due(settled, 180_000, Some(101)));
+    assert!(!legacy_chat_due(None, 8 * 3_600_000, Some(0)));
+    let mut entry = None;
+    let mut now = 0;
+    for attempts in 1..=SETTLED_FAILURES {
+        assert!(legacy_chat_due(entry, now, None));
+        entry = after_read(entry, legacy_chat_read(false, &[]), now);
+        assert_eq!(entry, Some((attempts, now)));
+        assert!(!legacy_chat_due(entry, now + gap_ms(attempts) - 1, None));
+        now += gap_ms(attempts);
+    }
+    assert!(!legacy_chat_due(entry, now, None));
+    assert!(legacy_chat_due(entry, now, Some(now)));
+}
+
 /// Callback-input reads are always recorded, while preserving any failure count.
 pub(super) fn settle_callback_input(key: &RegistrationKey, now: u64) {
     let Ok(mut book) = book().lock() else { return; };

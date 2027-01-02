@@ -268,6 +268,9 @@ pub fn post_outcome(
                 "post": post_json(&post),
                 "duplicate": false,
             });
+            if !wakes.is_empty() {
+                sent["wakeStatus"] = json!("requested");
+            }
             let sleepers = asleep(channel, &post);
             if !sleepers.is_empty() {
                 sent["asleep"] = json!(sleepers);
@@ -392,8 +395,10 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
     let result = dispatch(store, name, args, ctx, jobs);
-    if let (Ok(_), Some(me)) = (&result, caller) {
-        if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set") {
+    if let (Ok(answer), Some(me)) = (&result, caller) {
+        if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set")
+            && answer["code"] != "ambiguous_goal"
+        {
             let _ = mailbox_address::renew_held(store, &me, topic.as_deref(), ctx.now_ms, &ctx.at);
         }
     }
