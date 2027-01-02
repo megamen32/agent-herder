@@ -10,7 +10,7 @@ const BANNED_MODEL: &str = "claude/sonnet";
 fn remote_question_reply_uses_only_the_same_turns_observed_model() {
     // All calls run against isolated per-case stores, never the owner's mail.
     for case in [
-        "allowed", "banned-account", "banned-model", "unknown-account",
+        "allowed", "fast-agent-allowed", "fast-agent-banned", "fast-agent-unknown", "banned-account", "banned-model", "unknown-account",
         "requested-only", "unbound-model", "stale-message", "stale-turn",
         "stale-session", "stale-instance", "stale-delivery", "receipt-model",
         "ambiguous-account", "settled", "not-pending", "forged", "other-topic",
@@ -20,6 +20,14 @@ fn remote_question_reply_uses_only_the_same_turns_observed_model() {
         config["accountPlaces"]["gpt/maha"] = json!(["astra-maha","fixture-ban"]);
         if case == "ambiguous-account" {
             config["accountPlaces"]["gpt/maha"] = json!(["fixture-oc"]);
+        }
+        // #3749: generic fleet dispatch, with a different upstream model ID
+        // from the request. The fast-agent instance alone is not the account.
+        config["accounts"] = json!({"maha":{"opencodex":"main"}});
+        config["accountPlaces"]["gpt/pro100"].as_array_mut().unwrap()
+            .push(json!("fast-agent-local/opencodex"));
+        if case == "fast-agent-allowed" {
+            config["projects"]["films"]["exceptAccounts"] = json!(["gpt/pro100"]);
         }
         let mail = mail(config);
         let topic = if case == "other-topic" { "free" } else { "films" };
@@ -43,7 +51,9 @@ fn remote_question_reply_uses_only_the_same_turns_observed_model() {
             "to":["coordinator"], "text":question_text
         }));
         let seq = parent["post"]["seq"].as_u64().unwrap();
+        let fast = case.starts_with("fast-agent-");
         let instance = match case {
+            _ if fast => "fast-agent-local",
             "banned-account" => "fixture-ban",
             "unknown-account" => "fixture-unknown",
             _ => "fixture-oc",
@@ -63,6 +73,25 @@ fn remote_question_reply_uses_only_the_same_turns_observed_model() {
                 "child_instance":instance,"instance":instance,"remote":true
             }
         });
+        if fast {
+            dispatch["harness"] = json!("");
+            dispatch["turn_id"] = json!(r#"ahap-receipt:v1:{"kind":"message","native_id":"prompt-17"}"#);
+            dispatch["model"] = json!("opencodex/maha/gpt-6.2-sol-medium");
+            dispatch["asked_model"] = dispatch["model"].clone();
+            dispatch["actual_model"] = Value::Null;
+            dispatch["actual_model_receipt"] = Value::Null;
+            if case != "fast-agent-unknown" {
+                // Receipt from reading the question's exact prompt and assistant
+                // message on the authorized child; not session selection.
+                dispatch["actual_model"] = json!("opencodex/main/gpt-6.2-sol");
+                dispatch["actual_model_receipt"] = json!({
+                    "model":dispatch["actual_model"], "message_id":"assistant-17",
+                    "turn_id":dispatch["turn_id"], "delivery_key":"delivery-17",
+                    "harness":"fast-agent","remote":true,"native_session_id":"native-1",
+                    "session_ref":"session:fixture","child_instance":instance,"instance":instance
+                });
+            }
+        }
         match case {
             "requested-only" => {
                 dispatch.as_object_mut().unwrap().remove("actual_model");
@@ -88,7 +117,7 @@ fn remote_question_reply_uses_only_the_same_turns_observed_model() {
             "topic":topic, "me":"worker", "cwd":"/srv/films/src",
             "replyTo":seq,"text":"answer from the coordinator"
         }));
-        if case == "allowed" {
+        if matches!(case, "allowed" | "fast-agent-allowed") {
             assert_eq!(actual["post"]["to"], json!([actor]), "{case}: {actual}");
             let seen = |me: &str| call_with_jobs(&mail.store, Some(jobs.clone()), "mailbox_read", json!({
                 "topic":topic,"me":me,"all":true
@@ -101,7 +130,7 @@ fn remote_question_reply_uses_only_the_same_turns_observed_model() {
         assert_eq!(actual["refused"][0]["to"], actor, "{case}: {actual}");
         let reason = actual["refused"][0]["reason"].as_str().unwrap();
         match case {
-            "banned-account" => assert_eq!(reason, "project films does not take gpt maha"),
+            "banned-account" | "fast-agent-banned" => assert_eq!(reason, "project films does not take gpt maha"),
             "banned-model" => assert_eq!(reason, "project films does not use claude/sonnet"),
             _ => assert!(reason.contains("does not know"), "{case}: {reason}")
         }
