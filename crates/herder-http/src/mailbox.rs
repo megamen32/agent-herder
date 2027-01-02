@@ -549,6 +549,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn account_policy_refusal_is_recorded_once_and_not_retried_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChannelStore::new(dir.path());
+        let call = |name, args| mailbox::call(&store, name, args, &Context::now("test".into()).unwrap()).unwrap();
+        for me in ["writer", "reader"] {
+            call("mailbox_join", json!({"topic":"t","me":me,"session":format!("session:{me}")}));
+        }
+        let post = || call("mailbox_post", json!({"topic":"t","me":"writer","to":["reader"],"tag":"important","text":"work"}));
+        let refusal = "adapter_refused: account_not_allowed: project fixture restricts accounts; this session's account could not be determined.";
+        let sent = std::sync::Mutex::new(Vec::new());
+        for expected in [1, 2] {
+            post();
+            for _ in 0..3 {
+                // Fresh wakers simulate a restart, losing any in-memory retry state.
+                let mut waker = Waker::default();
+                waker.round(&store, true, |args| {
+                    let reader = args["session_ref"] == "session:reader";
+                    sent.lock().unwrap().push(args);
+                    std::future::ready(if reader { Err(refusal.into()) } else { Ok(()) })
+                }).await.unwrap();
+                while waker.settle(&store).await.unwrap() {}
+            }
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.iter().filter(|args| args["session_ref"] == "session:reader").count(), expected);
+            assert!(sent.iter().any(|args| args["session_ref"] == "session:writer"
+                && args["message"].as_str().unwrap_or_default().contains(refusal)));
+            let journal = std::fs::read_to_string(store.topic_path("t").unwrap()).unwrap();
+            assert_eq!(journal.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| row["type"] == "wake" && row["from"] == "reader" && row["failed"] == refusal).count(), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_batched_unconfirmed_wake_is_not_promised_or_retried() {
         let dir = tempfile::tempdir().unwrap();
         let store = ChannelStore::new(dir.path());
