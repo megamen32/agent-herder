@@ -140,7 +140,16 @@ impl OAuthService {
         }
     }
     pub(crate) async fn check_owner(&self, headers: &HeaderMap) -> Result<(), Denied> {
-        self.check_panel(headers, None).await
+        self.verified_owner(headers).await.map(|_| ())
+    }
+    pub(crate) async fn verified_owner(&self, headers: &HeaderMap) -> Result<String, Denied> {
+        let identity = sso_identity(headers).await?;
+        let owner = self.owner_subject().await;
+        if admits(identity.as_deref(), &owner, None) {
+            Ok(owner)
+        } else {
+            Err(Denied::new("owner_sso_required", "owner_sso_identity_mismatch"))
+        }
     }
     /// `reader` is the sign-in that may look at the panel; the caller passes it only for a read.
     pub(crate) async fn check_panel(

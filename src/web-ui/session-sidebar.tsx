@@ -358,3 +358,31 @@ export function ChatHeader({data}: {data: ChatHeaderData}) {
         </div>
       </header>;
 }
+
+/** Persist only the fields used for display and locating this chat, never the
+ * raw metadata, permissions, transport receipts or attachment configuration. */
+export function cacheableChatRow(row:SessionListSession):SessionListSession {
+ const {id,harness,hostId,hostLabel,remote,title,cwd,project,status,lastActivity,createdAt,lastMessage,account,accountId}=row;
+ const {parentSessionKey,nativeSessionId}=row.meta??{};
+ return {id,harness,hostId,hostLabel,remote,title,cwd,status,lastActivity,createdAt,lastMessage,account,accountId,
+  project:project&&{launchCwd:project.launchCwd,currentCwd:project.currentCwd,source:project.source},
+  meta:{parentSessionKey,nativeSessionId:typeof nativeSessionId==='string'?nativeSessionId:undefined}};
+}
+
+export function cacheableChatPage(page:import('../web/chat-query.js').ChatPage):import('../web/chat-query.js').ChatPage {
+ const {total,options,applied,counts}=page;
+ const {hosts,cwds,projects,harnesses,startedBy}=options as typeof options & {startedBy?:string[]};
+ return {sessions:page.sessions.map(cacheableChatRow),total,nextCursor:null,warming:false,
+  options:{hosts,cwds,projects,harnesses,...(startedBy?{startedBy}:{})},applied,counts};
+}
+
+export function cacheableMessages(messages:readonly import('../types/index.js').SessionMessageView[]){
+ return messages.map(({id,role,model,timestamp,text,turnId,phase,nativeMessageId,nativeInputType,inputId,endTurn,completionStatus,nativeParentMessageId,parts})=>({
+  id,role,model,timestamp,text,turnId,phase,nativeMessageId,nativeInputType,inputId,endTurn,completionStatus,nativeParentMessageId,
+  parts:parts.map(({type,text,name,input,output,error,fileName,imageUrl})=>({
+   type,text,name,input,output,error,fileName,
+   // A remote/signed attachment URL can contain a bearer grant.
+   imageUrl:type==='image'&&imageUrl?.startsWith('data:image/')?imageUrl:undefined,
+  })),
+ }));
+}
