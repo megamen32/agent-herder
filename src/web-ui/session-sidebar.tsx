@@ -1,3 +1,4 @@
+import { SessionLink } from "./session-link.js";
 import * as React from 'react';
 import {createPortal} from 'react-dom';
 import {readSessionPinState, sessionPinKey, sessionPinStorage, toggleSessionPin, pinStorageKey, sidebarContext, type SidebarSession} from './session-pins.js';
@@ -150,6 +151,7 @@ export function SessionSidebarRow({session, title, selected, pinned, canPin, sta
       <span className="session-copy"><span className="session-title-line"><strong>{title}</strong>{autopilotOn && <svg className="session-autopilot-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><title>На автопилоте</title><path d="M2 12l9-2 1-7 2 1-1 6 7 3v1l-7-1-2 5-2-1 1-4-7-1z" /></svg>}</span>
         <small className="session-identity">{state && <span className={`state ${state.tone}`}>{state.word}</span>}{state && <span aria-hidden="true"> · </span>}{subtitle}</small></span>
     </button>
+    <SessionLink link={session.link}/>
     <button type="button" className="session-pin" aria-pressed={pinned} aria-label={`${pinned ? 'Открепить' : 'Закрепить'} сессию: ${title}`}
       disabled={!canPin} title={!canPin ? 'Данные машины и кабинета ещё загружаются' : pinned ? 'Открепить сессию' : 'Закрепить сессию'} onClick={onPin}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="M8 3h8M9 3v5l-3 3v3h12v-3l-3-3V3M12 14v7" /></svg>
@@ -204,7 +206,7 @@ export function ChatWelcome({entries, total, filtered, onCreate, onShowAll, onOp
         return <li key={draftKey(keyOf(session), session.hostId)}><button type="button" className="chat-welcome-open" onClick={() => onOpen(keyOf(session), session)}>
           <span className="row-top"><strong>{name}</strong>{state && <span className={`state ${state.tone}`}>{state.word}</span>}</span>
           <span className="row-sub">{[harnessLabel(session.harness), session.account, machineName(session.hostId, session.hostLabel), relativeTimeRu(session.lastActivity)].filter(Boolean).join(" · ")}</span>
-        </button></li>;
+        </button><SessionLink link={session.link}/></li>;
       })}</ul></section>}
   </div>;
 }
@@ -337,7 +339,7 @@ function ActiveChatHeading({session, loading, onAgent}: {session: SessionListSes
   const tone = chatRowState({statusClass: statusClass(dotDisplayActivity(session) ?? session.status), status: session.status, needsPermission: session.needsPermission === true})?.tone;
   const machine = machineName(session.hostId, session.hostLabel), mail = accountMail(useAccountNames(), session.accountId);
   return <><h2 title={`${name}\n${chatHeadLine({state: word, agent: session.harness, machine})}`}>{name}{loading && <span className="inline-loading-dot chat-loading-dot" role="status" aria-label="Загружаю чат" />}</h2>
-    <small className="chat-session-state"><span className={tone ? `state ${tone}` : "chat-state-word"}>{word}</span><span aria-hidden="true"> · </span><button type="button" className="chat-harness-link" title={`Показать только чаты среды ${harnessLabel(session.harness)}`} onClick={onAgent}>{harnessLabel(session.harness)}</button>{session.account && <><span aria-hidden="true"> · </span><span title={mail}>{session.account}</span></>}<span aria-hidden="true"> · </span><span>{machine}</span></small></>;
+    <SessionLink link={session.link}/><small className="chat-session-state"><span className={tone ? `state ${tone}` : "chat-state-word"}>{word}</span><span aria-hidden="true"> · </span><button type="button" className="chat-harness-link" title={`Показать только чаты среды ${harnessLabel(session.harness)}`} onClick={onAgent}>{harnessLabel(session.harness)}</button>{session.account && <><span aria-hidden="true"> · </span><span title={mail}>{session.account}</span></>}<span aria-hidden="true"> · </span><span>{machine}</span></small></>;
 }
 
 export function ChatHeader({data}: {data: ChatHeaderData}) {

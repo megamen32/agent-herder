@@ -29,7 +29,16 @@ pub(super) fn recent_done(channel: &Channel, now_ms: i64) -> impl Iterator<Item 
     })
 }
 
-pub(super) fn board_goal_json(topic: &str, channel: &Channel, goal: &Goal) -> Value {
+pub(super) fn attach_session(base: &str, row: &mut Value, address: &str) {
+    use crate::session_link::{named_session_link, opaque_reference};
+    if let Some(reference) = opaque_reference(address) {
+        row["assigneeSessionRef"] = json!(reference);
+    } else if let Some(link) = named_session_link(base, address) {
+        row["assigneeLink"] = json!(link);
+    }
+}
+
+pub(super) fn board_goal_json(topic: &str, channel: &Channel, goal: &Goal, base: &str) -> Value {
     let mut value = goal_json(topic, goal);
     if let Some(thread) = goal_thread(goal.mark.as_deref(), goal.session.as_deref()) {
         value["thread"] = json!(thread);
@@ -47,6 +56,9 @@ pub(super) fn board_goal_json(topic: &str, channel: &Channel, goal: &Goal) -> Va
             .and_then(|member| member.session.as_deref())
     {
         value["session"] = json!(session);
+    }
+    if let Some(session) = value["session"].as_str().map(str::to_owned) {
+        attach_session(base, &mut value, &session);
     }
     value
 }
@@ -75,14 +87,23 @@ mod tests {
             r#"{"type":"goal","from":"dot","text":"old"}"#,
         ));
         let legacy = &channel.goals["dot"];
-        assert_eq!(board_goal_json("t", &channel, legacy)["session"], "codex:s");
+        let row = board_goal_json("t", &channel, legacy, "https://herder.example");
+        assert_eq!(row["session"], "codex:s");
+        assert_eq!(row["assigneeLink"], json!({
+            "label":"codex/s","url":"https://herder.example/#/session/codex%3As"
+        }));
         let personal = Goal {
             id: Some("g-other".into()),
             mark: Some("a".into()),
             ..legacy.clone()
         };
-        let row = board_goal_json("t", &channel, &personal);
+        let row = board_goal_json("t", &channel, &personal, "https://herder.example");
         assert!(row["session"].is_null());
+        assert!(row["assigneeLink"].is_null());
+
+        let mut row = json!({"id":"g-other"});
+        attach_session("https://herder.example", &mut row, "session:opaque");
+        assert_eq!(row["assigneeSessionRef"], "session:opaque");
         assert_eq!(row["id"], "g-other");
         assert!(row["mark"].is_null());
         assert_ne!(row["thread"], "a");

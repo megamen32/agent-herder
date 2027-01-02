@@ -168,13 +168,20 @@ fn created(answer: &Value) -> Option<&str> {
 }
 
 /// Shows the sessions a group can be connected to. The tap on one is `connect`.
-async fn offer(bot: &Bot, store: &Store, s: &Settings, p: Place, text: &str) -> io::Result<()> {
-    let buttons: Vec<_> = s
-        .sessions
-        .iter()
-        .enumerate()
-        .map(|(i, x)| json!([{"text":x.title,"callback_data":format!("mirror:{i}")}]))
-        .collect();
+async fn offer<F, R>(bot: &Bot, store: &Store, s: &Settings, p: Place, text: &str, call: &F) -> io::Result<()>
+where
+    F: Fn(&'static str, Value) -> R,
+    R: Future<Output = Result<Value, String>>,
+{
+    let links = futures_util::future::join_all(s.sessions.iter()
+        .map(|session| display_link(call, &session.session_ref))).await;
+    let buttons = links.iter().enumerate().map(|(i, link)| {
+        let mut row = vec![json!({"text":format!("Выбрать {}", i + 1),"callback_data":format!("mirror:{i}")})];
+        if let Some(button) = link.as_ref().and_then(|link| session_button(json!(link))) {
+            row.push(button);
+        }
+        row
+    }).collect::<Vec<_>>();
     let args = json!({"chat_id":p.chat,"message_thread_id":p.topic,"text":text,"reply_markup":{"inline_keyboard":buttons}});
     if let Ok(v) = bot.call("sendMessage", args).await
         && let Some(message) = v["message_id"].as_i64()
@@ -245,7 +252,7 @@ async fn connect(bot: &Bot, store: &Store, s: &Settings, q: &Value) -> io::Resul
             v.pick = Some(Pick { choice, group, attempt: 0 });
         }
     })?;
-    say(bot, p, &format!("Подключаю: {}. Это может занять несколько минут, я напишу, когда будет готово.", chosen.title)).await;
+    say(bot, p, "Подключаю группу. Это может занять несколько минут, я напишу, когда будет готово.").await;
     store.wake.notify_waiters();
     Ok(())
 }
@@ -293,12 +300,13 @@ where
             }
             Next::GiveUp => {
                 store.save(forget)?;
-                say(bot, p, &format!("Не получилось подключить группу: {} не отвечает. Напишите /connect ещё раз чуть позже.", chosen.title)).await;
+                say(bot, p, "Не получилось подключить группу: сессия не отвечает. Напишите /connect ещё раз чуть позже.").await;
                 return Ok(());
             }
         }
         sleep(Duration::from_secs(s.poll_seconds)).await;
     };
+    let display = display_link(call, &child).await.and_then(|link| session_button(json!(link)));
     let st = store.get();
     if s.sessions.iter().any(|x| x.session_ref == child)
         || st.topics.iter().any(|t| t.session_ref == child)
@@ -322,17 +330,27 @@ where
         });
     })?;
     store.wake.notify_waiters();
-    say(bot, p, &format!("Группа подключена: {}. Пишите /ask и вопрос, упоминайте бота или отвечайте на его сообщения.", chosen.title)).await;
+    let mut args = json!({"chat_id":p.chat,"text":"Группа подключена. Пишите /ask и вопрос, упоминайте бота или отвечайте на его сообщения."});
+    if let Some(topic) = p.topic { args["message_thread_id"] = json!(topic); }
+    if let Some(button) = display {
+        args["reply_markup"] = json!({"inline_keyboard":[[button]]});
+    }
+    let _ = bot.call("sendMessage", args).await;
     Ok(())
 }
 
-pub(super) async fn handle(
+pub(super) async fn handle<F, R>(
     bot: &Bot,
     store: &Store,
     s: &Settings,
     u: &Value,
     username: &mut Option<String>,
-) -> io::Result<Option<Pending>> {
+    call: &F,
+) -> io::Result<Option<Pending>>
+where
+    F: Fn(&'static str, Value) -> R,
+    R: Future<Output = Result<Value, String>>,
+{
     let q = &u["callback_query"];
     if !q.is_null() {
         connect(bot, store, s, q).await?;
@@ -347,7 +365,7 @@ pub(super) async fn handle(
             && allowed(p, member, s.owner, Access::Manage)
             && !store.get().groups.iter().any(|g| g.place.chat == p.chat)
         {
-            offer(bot, store, s, p, "Здравствуйте! Кто будет отвечать в этой группе? Нажмите кнопку.").await?;
+            offer(bot, store, s, p, "Здравствуйте! Кто будет отвечать в этой группе? Нажмите кнопку.", call).await?;
         }
         return Ok(None);
     }
@@ -416,7 +434,7 @@ pub(super) async fn handle(
             say(bot, p, "Группа уже подключена. Отключить: /disconnect").await;
             return Ok(None);
         }
-        offer(bot, store, s, p, "Выберите сессию").await?;
+        offer(bot, store, s, p, "Выберите сессию", call).await?;
         return Ok(None);
     }
     if cmd == "/disconnect" {

@@ -27,10 +27,14 @@ pub(super) fn project(row: &mut Value) {
     if !row["asked_at"].is_string() && row["created_at"].is_string() {
         row["asked_at"] = row["created_at"].clone();
     }
-    if row["title"].as_str().is_none_or(|title| title.trim().is_empty()) {
+    if let Some(link) = herder::session_link::inventory_link(&row["session"]) {
+        row["sessionLink"] = json!(link);
+    }
+    let native_id = row["session"]["nativeSessionId"].as_str();
+    if row["title"].as_str().is_none_or(|title| title.trim().is_empty() || Some(title) == native_id) {
         row["title"] = Value::from(row["session"]["title"]
             .as_str()
-            .filter(|title| !title.trim().is_empty())
+            .filter(|title| !title.trim().is_empty() && Some(*title) != native_id)
             .unwrap_or(if row["source"] == "workflow" { "Процесс" } else { "Вопрос агента" }));
     }
     if !row["fields"].is_array() {

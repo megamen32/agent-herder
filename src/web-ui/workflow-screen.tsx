@@ -125,7 +125,7 @@ const stepLabel = (step: WorkflowStep): string => ({
 }[step.kind]);
 
 type FlowStatus = WorkflowStep["status"];
-export interface FlowNode { id: string; kind: WorkflowStep["kind"] | "end"; title: string; status: FlowStatus; current: boolean; href?: string; x: number; y: number }
+export interface FlowNode { id: string; kind: WorkflowStep["kind"] | "end"; title: string; status: FlowStatus; current: boolean; href?: string; sessionLabel?: string; x: number; y: number }
 export interface FlowEdge { from: string; to: string; done: boolean; path: string }
 export interface FlowLayout { nodes: FlowNode[]; edges: FlowEdge[]; width: number; height: number }
 export const FLOW = { width: 300, height: 50, gap: 26, pad: 12 } as const;
@@ -143,7 +143,7 @@ export function flowNodes(steps: WorkflowStep[], runStatus?: WorkflowRunStatus):
   const end: FlowStatus = !actual ? "unknown" : FINISHED_AS[runStatus] ?? "pending";
   const nodes = [
     { id: "flow:start", kind: "trigger" as const, title: actual ? "Запуск" : "Старт", status: actual ? "completed" as const : "unknown" as const, current: false },
-    ...body.map((step) => ({ id: step.id, kind: step.kind, title: step.session ? `${step.label} · ${step.session.label}` : step.label, status: step.status, current: false, href: step.session?.url })),
+    ...body.map((step) => ({ id: step.id, kind: step.kind, title: step.label, status: step.status, current: false, href: step.session?.url, sessionLabel: step.session?.label })),
     { id: "flow:end", kind: "end" as const, title: !actual ? "Конец" : runStatus ? statusLabel[runStatus] : "", status: end, current: false },
   ];
   const current = active ? nodes.findIndex((node) => node.kind !== "end" && ["running", "waiting", "pending"].includes(node.status)) : -1;
@@ -180,7 +180,7 @@ function FlowGraph({ steps, runStatus, title }: { steps: WorkflowStep[]; runStat
         <text className="workflow-flow-title" x="22" y="37">{clipLabel(node.title)}</text>
         <text className="workflow-flow-status" x={FLOW.width - 12} y="19" textAnchor="end">{node.current ? "● сейчас" : flowStatusText(node)}</text>
       </g>;
-      return node.href ? <a key={node.id} href={node.href} target="_blank" rel="noreferrer">{box}</a> : <React.Fragment key={node.id}>{box}</React.Fragment>;
+      return node.href ? <a key={node.id} href={node.href} aria-label={node.sessionLabel} target="_blank" rel="noreferrer">{box}</a> : <React.Fragment key={node.id}>{box}</React.Fragment>;
     })}
   </svg>;
 }
@@ -198,7 +198,7 @@ function StepOutline({ title, steps, actual, runStatus, compact = false }: { tit
         {(step.startedAt || step.finishedAt) && <small>{formatDate(step.startedAt)} → {formatDate(step.finishedAt)}</small>}
         {typeof step.retries === "number" && step.retries > 0 && <small>Повторы: {step.retries}</small>}
         {step.receipt && <small>Квитанция: {step.receipt}</small>}
-        {step.session && <a className="workflow-session-link" href={step.session.url} target="_blank" rel="noreferrer">{step.session.label} ↗</a>}
+        {step.session && <a className="workflow-session-link" href={step.session.url} target="_blank" rel="noreferrer">{step.session.label}</a>}
         {step.error && <p className="workflow-step-error">{step.error}</p>}
       </li>)}</ol></details></>}
   </section>;

@@ -6,10 +6,10 @@ import { CostSection, LimitBar, resetText, subscriptionName } from "../src/web-u
 
 it("shows the selected period, job and expandable mobile-sized branches", () => {
   const job = { root: "root", apiUsd: 4, line: "Claude · 3 вызовов", branches: [
-    { session: "child", parent: "root", models: { sonnet: { calls: 3, subagentCalls: 2, apiUsd: 4, unpriced: false } } },
+    { session: "child", link: { label: "codex/child", url: "/#/session/codex%3Achild" }, parentLink: { label: "claude/root", url: "/#/session/claude%3Aroot" }, models: { sonnet: { calls: 3, subagentCalls: 2, apiUsd: 4, unpriced: false } } },
   ] };
   const html = renderToStaticMarkup(<CostSection days={7} setDays={() => {}} reload={() => {}} report={{ jobs: [job], issues: [] }} />);
-  for (const text of ["Сегодня", "7 дней", "<details", "<summary", job.line, "root → child", "у подагентов: 2", "class=\"card cost-section\""]) expect(html).toContain(text);
+  for (const text of ["Сегодня", "7 дней", "<details", "<summary", job.line, "claude/root", "codex/child", "у подагентов: 2", "class=\"card cost-section\""]) expect(html).toContain(text);
 });
 it("says when a limit renews in plain words", () => {
   const now = new Date(2026, 11, 29, 6, 0); // Tuesday

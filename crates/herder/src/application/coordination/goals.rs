@@ -726,12 +726,20 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
+                    let mut row = task_json(&channel, topic, task, ctx.now_ms);
+                    if let Some(name) = task.assignee.as_deref() {
+                        let address = channel.members.get(name).and_then(|member| member.session.as_deref()).unwrap_or(name);
+                        activity::attach_session(&ctx.public_base, &mut row, address);
+                        if row["assigneeSessionRef"].is_string() {
+                            row["assigneeDisplayName"] = json!(if name == address { "" } else { name });
+                        }
+                    }
+                    with_models(&folders, row, &models, topic, task, &slots)
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| {
                     let mut row = if args.recent_goals {
-                        activity::board_goal_json(topic, &channel, goal)
+                        activity::board_goal_json(topic, &channel, goal, &ctx.public_base)
                     } else {
                         goal_json(topic, goal)
                     };

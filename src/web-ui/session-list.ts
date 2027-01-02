@@ -55,7 +55,7 @@ export function truncatePreview(text: string, max = 120): string {
 }
 
 export type SessionListSession = {
-  hostId?: string; hostLabel?: string;
+  hostId?: string; hostLabel?: string; link?: {label:string;url:string};
   account?: string; accountId?: string; // the owner's name of the account, and what its e-mail is asked by
   project?: {launchCwd:string|null; currentCwd:string|null; source:string};
   remote?: boolean;
@@ -88,8 +88,6 @@ export type SessionListEntry = {
 };
 
 export const sessionKey = (session: Pick<SessionListSession, "harness" | "id" | "hostId" | "remote">) => session.remote ? `mesh:${JSON.stringify([session.hostId,session.harness,session.id])}` : `${session.harness}:${session.id}`;
-
-export const sessionUrl = (session: Pick<SessionListSession, "harness" | "id">) => `/#/session/${encodeURIComponent(sessionKey(session))}`;
 
 export function sessionKeyFromHash(hash: string): string | undefined {
   try {

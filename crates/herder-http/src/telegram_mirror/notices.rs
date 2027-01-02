@@ -1,7 +1,9 @@
 //! Optional Telegram rendering for the channel-agnostic owner-notices source.
 //! Delivery policy stays in `owner_notices`; this module only renders and
 //! validates owner actions. It never invents a notice or sends private text.
-use herder::application::coordination::owner_notices::{Notice, NoticeKind, NoticeState};
+use super::legacy_session::{Target, target};
+use herder::{application::coordination::owner_notices::{Notice, NoticeKind, NoticeState},
+    session_link::SessionLink};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -17,6 +19,7 @@ pub(super) struct Rendered {
     pub text: String,
     pub buttons: Vec<Button>,
     pub secret: bool,
+    pub session: Option<herder::session_link::SessionLink>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +56,8 @@ struct Body {
     #[serde(default)]
     title: String,
     #[serde(default)]
+    session: String,
+    #[serde(default)]
     link: String,
 }
 
@@ -72,7 +77,18 @@ pub(super) fn callback_data(id: &str, option: usize) -> String {
     format!("on:{}:{option}", key(id))
 }
 
-pub(super) fn render_notice(notice: &Notice) -> Option<Rendered> {
+fn title_is_context(title: &str, body: &Body) -> bool {
+    !title.is_empty() && title != body.session && title != body.link
+}
+
+fn notice_target(notice: &Notice, base: &str) -> Option<Target> {
+    if notice.state != NoticeState::Open { return None }
+    let body = body(notice);
+    if body.secret { return None }
+    target(base, &body.session, &body.link)
+}
+
+fn render_notice(notice: &Notice, session: Option<SessionLink>) -> Option<Rendered> {
     if notice.state != NoticeState::Open {
         return None;
     }
@@ -82,7 +98,7 @@ pub(super) fn render_notice(notice: &Notice) -> Option<Rendered> {
             let secret = body.secret;
             let text = if secret {
                 "Вопрос ждёт ответа. Откройте его в панели Agent Herder.".to_owned()
-            } else if body.who.is_empty() {
+            } else if !title_is_context(&body.who, &body) {
                 body.question
             } else {
                 format!("{}: {}", body.who, body.question)
@@ -103,10 +119,11 @@ pub(super) fn render_notice(notice: &Notice) -> Option<Rendered> {
                 text,
                 buttons,
                 secret,
+                session: if secret { None } else { session },
             })
         }
         NoticeKind::FinishedSession => {
-            let mut text = if body.title.is_empty() {
+            let mut text = if !title_is_context(&body.title, &body) {
                 "Сессия завершена.".to_owned()
             } else {
                 body.title
@@ -115,14 +132,11 @@ pub(super) fn render_notice(notice: &Notice) -> Option<Rendered> {
                 text.push('\n');
                 text.push_str(&body.question);
             }
-            if !body.link.is_empty() {
-                text.push('\n');
-                text.push_str(&body.link);
-            }
             Some(Rendered {
                 text,
                 buttons: Vec::new(),
                 secret: false,
+                session,
             })
         }
     }
@@ -154,6 +168,13 @@ pub(super) fn resolve_callback(notice: &Notice, owner: i64, from: i64, data: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn render(notice: &Notice) -> Option<Rendered> {
+        let session = match notice_target(notice, herder::session_link::DEFAULT_PUBLIC_BASE) {
+            Some(Target::Native(link)) => Some(link),
+            _ => None,
+        };
+        render_notice(notice, session)
+    }
     fn question(body: &str) -> Notice {
         Notice {
             id: "q-1".into(),
@@ -164,7 +185,7 @@ mod tests {
     }
     #[test]
     fn question_render_has_russian_prompt_and_short_callbacks() {
-        let rendered = render_notice(&question(
+        let rendered = render(&question(
             r#"{"who":"Оля","question":"Какой цвет?","options":["Синий","Красный"]}"#,
         ))
         .unwrap();
@@ -175,6 +196,26 @@ mod tests {
             .iter()
             .all(|button| button.callback_data.len() <= 64));
     }
+    #[test]
+    fn session_button_uses_the_canonical_label_and_keeps_secret_notices_generic() {
+        let rendered = render(&question(r#"{"session":"fast_agent:thread","question":"Продолжить?"}"#)).unwrap();
+        let button = super::super::session_button(serde_json::json!(rendered.session)).unwrap();
+        assert_eq!(button["text"], "fast_agent/thread");
+        assert_eq!(button["url"], "https://agent.bezrabotnyi.com/#/session/fast_agent%3Athread");
+        assert!(render(&question(r#"{"session":"fast_agent:thread","secret":true}"#)).unwrap().session.is_none());
+    }
+
+    #[test]
+    fn historic_notice_uses_a_session_button_without_repeating_the_bookmark() {
+        let mut notice = question(r#"{"link":"/#/session/codex%3Athread?hostId=host","title":"Human title"}"#);
+        notice.kind = NoticeKind::FinishedSession;
+        let rendered = render(&notice).unwrap();
+        assert_eq!(rendered.text, "Human title");
+        let link = rendered.session.unwrap();
+        assert_eq!(link.label, "codex/thread");
+        assert!(link.url.ends_with("?hostId=host"));
+    }
+
     #[test]
     fn foreign_callback_is_ignored_and_known_choice_answers_once() {
         let notice = question(r#"{"question":"Продолжать?","options":["Да","Нет"]}"#);
@@ -222,17 +263,23 @@ fn store_path(settings: &Settings) -> Option<PathBuf> {
     settings.notice_store.clone().filter(|_| settings.notices)
 }
 
-pub(super) async fn worker(bot: &Bot, settings: &Settings) -> io::Result<()> {
+pub(super) async fn worker<F, R>(bot: &Bot, settings: &Settings, call: &F) -> io::Result<()>
+where
+    F: Fn(&'static str, Value) -> R,
+    R: Future<Output = Result<Value, String>>,
+{
     let Some(path) = store_path(settings) else {
         return std::future::pending().await;
     };
+    let base = std::env::var("AGENT_HERDER_PUBLIC_URL")
+        .unwrap_or_else(|_| herder::session_link::DEFAULT_PUBLIC_BASE.into());
     loop {
         let mut store = NoticeStore::open(&path)?;
         let notices: Vec<_> = store.notices().cloned().collect();
         for notice in notices {
-            let Some(rendered) = render_notice(&notice) else {
+            if notice.state != NoticeState::Open {
                 continue;
-            };
+            }
             if !store.claim_delivery(
                 &notice.id,
                 "telegram",
@@ -240,18 +287,29 @@ pub(super) async fn worker(bot: &Bot, settings: &Settings) -> io::Result<()> {
             )? {
                 continue;
             }
-            let keyboard: Vec<Vec<Value>> = rendered
+            let session = match notice_target(&notice, &base) {
+                Some(Target::Native(link)) => Some(link),
+                Some(Target::Opaque(reference)) => super::display_link(call, &reference).await,
+                None => None,
+            };
+            let Some(rendered) = render_notice(&notice, session) else { continue };
+            let mut keyboard: Vec<Vec<Value>> = rendered
                 .buttons
                 .iter()
                 .map(|button| {
                     vec![json!({"text":button.text,"callback_data":button.callback_data})]
                 })
                 .collect();
+            if let Some(button) = rendered.session.and_then(|link| super::session_button(json!(link))) {
+                keyboard.push(vec![button]);
+            }
             let mut args = json!({"chat_id":settings.owner,"text":rendered.text});
             if !keyboard.is_empty() {
                 args["reply_markup"] = json!({"inline_keyboard":keyboard});
             }
-            if bot.call("sendMessage", args).await.is_err() {
+            if let Err(code) = bot.call("sendMessage", args).await
+                && code != super::api::UNKNOWN_OUTCOME
+            {
                 let _ = store.release_delivery(
                     &notice.id,
                     "telegram",

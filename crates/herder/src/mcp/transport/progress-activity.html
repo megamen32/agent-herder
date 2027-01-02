@@ -117,13 +117,13 @@ function crew(live, tasks) {
 const statusWords = { active: "в работе", blocked: "ждёт", quiet: "давно молчит", done: "готово" };
 const when = at => at && Number.isFinite(Date.parse(at))
   ? new Date(at).toLocaleString("ru", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "неизвестно";
-function person(r, el, openChat) {
+function person(r, el, appendSession) {
   const li = el("li"), top = el("div", "top");
   const who = r.from + (r.thread ? " · тред " + r.thread.slice(0, 8) : "");
   const url = chatOf(r.session), author = el(url ? "a" : "b", url ? "chat" : "", who);
   if (url) {
     author.href = url; author.title = "Открыть чат"; author.target = "_blank"; author.rel = "noopener";
-    author.addEventListener("click", e => { e.preventDefault(); openChat(url); });
+    author.addEventListener("click", e => { e.preventDefault(); appendSession(url); });
   }
   top.append(author, el("span", "chip status-" + r.status, statusWords[r.status]));
   li.append(top, el("p", "dim", r.item ? r.topic + " · " + r.item : r.topic), el("p", "what", r.text));
@@ -149,34 +149,34 @@ function fold(el, key, cls, head, body) {
   return d;
 }
 const marks = { active: "k-active", blocked: "k-stuck", quiet: "k-later" };
-function branch(row, el, openChat, extra) {
+function branch(row, el, appendSession, extra) {
   const li = el("li"), mark = el("span", "mark " + (marks[row.status] || "k-done"));
   mark.setAttribute("role", "img"); mark.setAttribute("aria-label", statusWords[row.status]); mark.title = statusWords[row.status];
-  const full = person(row, el, openChat);
+  const full = person(row, el, appendSession);
   extra(row, full);
   const body = el("ul", "full"); body.append(full);
   const head = [mark, el("span", "", row.brief)];
   li.append(fold(el, activityKey(row.topic, row.item || row.from + row.thread + row.text), "", head, body));
   return li;
 }
-function executor(node, el, openChat, extra) {
+function executor(node, el, appendSession, extra) {
   const li = el("li"), who = el("div", "who"), ul = el("ul", "branches");
   who.append(el("b", "", node.name));
   for (const state of ["active", "blocked", "quiet"]) {
     if (node.counts[state]) who.append(el("span", "chip status-" + state, node.counts[state] + " " + statusWords[state]));
   }
-  node.rows.slice(0, CREW_ROWS).forEach(row => ul.append(branch(row, el, openChat, extra)));
+  node.rows.slice(0, CREW_ROWS).forEach(row => ul.append(branch(row, el, appendSession, extra)));
   const rest = node.rows.slice(CREW_ROWS);
   if (rest.length) {
     const more = el("ul", "branches"), item = el("li");
-    rest.forEach(row => more.append(branch(row, el, openChat, extra)));
+    rest.forEach(row => more.append(branch(row, el, appendSession, extra)));
     item.append(fold(el, "more " + node.name, "more-rows", [el("span", "", "Ещё " + rest.length)], more));
     ul.append(item);
   }
   li.append(who, ul);
   return li;
 }
-function whoDoesWhat(box, { live, done }, tasks, work, { el, track, link, folded, openChat }) {
+function whoDoesWhat(box, { live, done }, tasks, work, { el, track, link, folded, appendSession }) {
   const part = el("section", "people");
   part.append(el("h2", "", "Кто чем занят"));
   const ul = el("ul", "crew"), steps = new Map(work.map(r => [activityKey(r.topic, r.id), r]));
@@ -186,9 +186,9 @@ function whoDoesWhat(box, { live, done }, tasks, work, { el, track, link, folded
     if (step?.said) li.append(el("p", step.warn ? "warn" : "dim", step.said));
     if (step?.pr) li.append(link(step.pr));
   };
-  crew(live, tasks).forEach(node => ul.append(executor(node, el, openChat, extra)));
+  crew(live, tasks).forEach(node => ul.append(executor(node, el, appendSession, extra)));
   part.append(live.length ? ul : el("p", "dim", "Нет открытых целей и назначенных дел."));
-  folded(part, "Готово за последние 24 часа", done, row => person(row, el, openChat));
+  folded(part, "Готово за последние 24 часа", done, row => person(row, el, appendSession));
   box.append(part);
 }
 </script>

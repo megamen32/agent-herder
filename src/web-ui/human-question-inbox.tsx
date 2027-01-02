@@ -4,6 +4,7 @@ import { OwnerNoticesInbox } from "./owner-notices-inbox.js";
 import { claudeWebLink, pendingQuestions, questionTurns, silentSources, type HumanQuestion } from "./human-question-inbox-model.mjs";
 import { AnsweredRow, QuestionCard, readInbox, usePolled, type Answered, type Request } from "./human-question-card.js";
 import { readProblem } from "./codex-navigation.js";
+import { SessionLink } from "./session-link.js";
 import { sessionAddress } from "./session-sidebar.js";
 import "./human-question-inbox.css";
 
@@ -72,7 +73,8 @@ export function HumanQuestionInbox({request}: {request: Request}) {
       return <article className={`question-card${selected===q.id?" question-selected":""}`} id={"question-"+q.id} key={turn.id}>
         <div className="question-source">{names[q.source]}</div>
         {q.title && <h3>{q.title}</h3>}
-        {link && !web && <a className="quiet-button" href={link}>Открыть чат</a>}
+        {link && !web && !q.sessionLink && <a className="quiet-button" href={link}>Открыть чат</a>}
+        <SessionLink link={q.sessionLink}/>
         {q.source==="chatgpt_dot" && q.url && <a className="quiet-button" href={q.url} target="_blank" rel="noreferrer">Ответить в Dot</a>}
         <QuestionCard turn={turn} request={request} disabled={!!error} refresh={refresh}
           onAnswered={(id,row)=>{setResults(old=>({...old,[id]:row}));void refresh();}}/>

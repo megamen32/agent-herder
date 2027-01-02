@@ -1,4 +1,5 @@
 export type HumanQuestion = {
+  sessionLink?: import("./session-link.js").SessionLinkData;
   id: string;
   source: "workflow" | "human_request" | "codex" | "claude" | "opencode" | "goal" | "chatgpt_dot";
   /** A Dot's picker or a claude.ai chat: the page to answer on. */

@@ -115,10 +115,12 @@ fn view(c: &C) -> Value {
         } else {
             "выполняется, не запрещает"
         });
-        for (src, dst) in [("lastFired", "lastFiredAt"), ("lastRefusal", "lastRefusal")] {
-            if let Some(v) = activity[src].get(&k) {
-                h[dst] = v.clone()
-            }
+        if let Some(time) = activity["lastFired"].get(&k) {
+            h["lastFiredAt"] = time.clone();
+        }
+        if let Some(refusal) = activity["lastRefusal"].get(&k) {
+            h["lastRefusal"] = refusal.clone();
+            h["lastRefusal"]["link"] = json!(hook_session_link(refusal));
         }
     }
     s.as_object_mut().unwrap().remove("version");
@@ -258,7 +260,7 @@ async fn record(State(c): State<C>, body: Bytes) -> Response {
     d["lastFired"][k] = json!(at);
     if refused {
         let mut r = json!({"at":at,"reason":b["reason"].as_str().filter(|s|!s.is_empty()).unwrap_or("причина не названа")});
-        for key in ["sessionId", "harness"] {
+        for key in ["sessionId", "harness", "hostId"] {
             if b[key].as_str().is_some_and(|s| !s.is_empty()) {
                 r[key] = b[key].clone()
             }
@@ -275,4 +277,22 @@ async fn record(State(c): State<C>, body: Bytes) -> Response {
         a.flushed = Some(Instant::now())
     }
     Json(json!({"ok":true})).into_response()
+}
+
+
+fn hook_session_link(refusal: &Value) -> Option<herder::session_link::SessionLink> {
+    use herder::session_link::{SessionRoute, session_link};
+    let id = refusal["sessionId"].as_str()?;
+    session_link("", refusal["harness"].as_str()?, id,
+        SessionRoute::Native { id, host: refusal["hostId"].as_str() })
+}
+
+#[cfg(test)]
+#[test]
+fn refusal_session_is_a_link_when_both_parts_are_known() {
+    let refusal = json!({"sessionId":"thread","harness":"codex","hostId":"machine"});
+    let link = hook_session_link(&refusal).unwrap();
+    assert_eq!(link.label, "codex/thread");
+    assert_eq!(link.url, "/#/session/codex%3Athread?hostId=machine");
+    assert!(hook_session_link(&json!({"sessionId":"thread"})).is_none());
 }

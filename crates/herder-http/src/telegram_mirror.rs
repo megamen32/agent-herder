@@ -1,6 +1,7 @@
 //! One independent loop per topic; the poller only writes the durable inbox.
 mod api;
 mod groups;
+mod legacy_session;
 mod notices;
 use crate::mailbox::Owners;
 use api::{Bot, NO_TOPIC};
@@ -148,6 +149,9 @@ pub fn spawn(owners: Owners) {
             async move {
                 if tool == "deliver_message" {
                     owners.deliver(args).await
+                } else if tool == "session_display" {
+                    let reference = args["session_ref"].as_str().unwrap_or_default();
+                    Ok(json!(owners.session_display(reference).await))
                 } else if tool == "session_create" {
                     owners.create_child(args).await
                 } else {
@@ -232,13 +236,17 @@ where
                 .sessions
                 .iter()
                 .map(|x| worker(&bot, &store, settings, x, &call));
-            tokio::select! {v=poll(&bot,&store,settings)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
+            tokio::select! {v=poll(&bot,&store,settings,&call)=>v,v=groups::workers(&bot,&store,settings,&call)=>v,v=notices::worker(&bot,settings,&call)=>v,v=futures_util::future::try_join_all(jobs)=>v.map(drop)}
         };
         tokio::select! {new=watch=>active=new,_=work=>{herder::qlog!("telegram mirror: worker stopped");sleep(Duration::from_secs(5)).await;}}
     }
 }
 
-async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
+async fn poll<F, R>(bot: &Bot, store: &Store, s: &Settings, call: &F) -> io::Result<()>
+where
+    F: Fn(&'static str, Value) -> R,
+    R: Future<Output = Result<Value, String>>,
+{
     let mut username = None;
     loop {
         let offset = store.get().received;
@@ -271,7 +279,7 @@ async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
             };
             let mut pending = None;
             if !place.private {
-                pending = groups::handle(bot,store,s,u,&mut username).await?;
+                pending = groups::handle(bot,store,s,u,&mut username,call).await?;
             } else if allowed(place, m, s.owner, Access::Closed)
                 && m["message_id"].is_i64()
                 && m["forum_topic_created"].is_null()
@@ -289,13 +297,9 @@ async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
                         transcript_echoed: false,
                     });
                 } else {
-                    let names = s
-                        .sessions
-                        .iter()
-                        .map(|x| x.title.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = bot.send(place, &format!("Выберите тему: {names}")).await;
+                    let links = futures_util::future::join_all(s.sessions.iter()
+                        .map(|session| display_link(call, &session.session_ref))).await;
+                    let _ = bot.call("sendMessage", topic_menu(place, &links)).await;
                 }
             }
             // Telegram may discard the update only after its delivery job is on disk.
@@ -311,6 +315,44 @@ async fn poll(bot: &Bot, store: &Store, s: &Settings) -> io::Result<()> {
             store.wake.notify_waiters();
         }
     }
+}
+
+fn session_button(link: Value) -> Option<Value> {
+    let (label, url) = (link["label"].as_str()?, link["url"].as_str()?);
+    Some(json!({"text":label,"url":url}))
+}
+
+async fn display_link<F, R>(call: &F, reference: &str) -> Option<herder::session_link::SessionLink>
+where
+    F: Fn(&'static str, Value) -> R,
+    R: Future<Output = Result<Value, String>>,
+{
+    let value = timeout(Duration::from_secs(3), call("session_display", json!({"session_ref":reference})))
+        .await.ok()?.ok()?;
+    serde_json::from_value(value).ok()
+}
+
+fn topic_menu(place: Place, links: &[Option<herder::session_link::SessionLink>]) -> Value {
+    let keyboard: Vec<_> = links.iter().flatten()
+        .filter_map(|link| session_button(json!(link)).map(|button| vec![button])).collect();
+    let mut args = json!({"chat_id":place.chat,"message_thread_id":place.topic,
+        "text":if keyboard.is_empty() {"Откройте нужную тему Telegram. Ссылки на сессии пока недоступны."}
+        else {"Откройте нужную тему Telegram или сессию в Пастухе."}});
+    if !keyboard.is_empty() {
+        args["reply_markup"] = json!({"inline_keyboard":keyboard});
+    }
+    args
+}
+
+#[cfg(test)]
+#[test]
+fn topic_menu_shows_links_not_old_session_names() {
+    use herder::session_link::{SessionRoute, session_link};
+    let place = Place { chat: 1, topic: None, private: true };
+    let link = session_link("https://herder.example", "codex", "thread", SessionRoute::Reference("session:a"));
+    assert_eq!(topic_menu(place, &[None, link])["reply_markup"]["inline_keyboard"],
+        json!([[{"text":"codex/thread","url":"https://herder.example/#/session/session%3Aa"}]]));
+    assert!(topic_menu(place, &[None])["reply_markup"].is_null());
 }
 
 async fn open_topic(bot: &Bot, s: &Settings, x: &Session) -> Place {

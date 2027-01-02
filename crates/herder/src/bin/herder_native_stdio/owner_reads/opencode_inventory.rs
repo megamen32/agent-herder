@@ -14,14 +14,18 @@ pub(in super::super) async fn native_opencode_registered_list(
     refresh: impl FnOnce(BTreeSet<String>) -> tokio::task::JoinHandle<ActiveSync>,
 ) -> Option<CallToolResult> {
     if let Some(result) = callback_status::scope_list(identity, policy, &policy.instance, request) {
-        let mut labels = BTreeMap::new();
+        let targets = wait_labels::targets(&result,identity,policy,&policy.instance);
+        let base = std::env::var("AGENT_HERDER_PUBLIC_URL").unwrap_or_else(|_| herder::session_link::DEFAULT_PUBLIC_BASE.into());
+        let mut labels = wait_labels::registered_labels(&base, &policy.harness, &targets);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(750);
-        for (index,(reference,address)) in wait_labels::targets(&result,identity,policy,&policy.instance).into_iter().enumerate() {
+        for (index,(reference,address)) in targets.into_iter().enumerate() {
             let read = tokio::time::timeout_at(deadline,reader.get_session(&address,format!("herder-wait-label-{index}"))).await;
             let Ok(Ok(session)) = read else {break};
             if session.address == address {
                 let row = json!({"id":address.native_session_id,"title":session.title,"cwd":session.directory});
-                labels.insert(reference.clone(),wait_labels::metadata_label(&reference,&address.native_session_id,&row));
+                if let Some(label) = labels.get_mut(&reference) {
+                    wait_labels::add_metadata(label, wait_labels::metadata_label(&reference, &address.native_session_id, &row));
+                }
             }
         }
         return Some(wait_labels::attach(result,&labels));

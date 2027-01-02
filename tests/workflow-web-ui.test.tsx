@@ -270,7 +270,7 @@ describe("workflow API contract", () => {
         "/api/workflows": { workflows: [{ name: "review", revision: 3, updated_at_ms: 1000 }] },
         "/api/workflow-automations": { automations: [{ automation_ref: "auto", workflow: "review", revision: 2, enabled: true, trigger: { cron: "0 9 * * *", webhook: null }, updated_at_ms: 1000 }] },
         "/api/workflow-runs": { runs: [{ id: "run", state: "running", created_at_ms: 1000, updated_at_ms: 2000, metadata: { workflow: "review" } }] },
-        "/api/workflow-runs/run/graph": { graph: { kind: "execution", nodes: [{ id: "call:1", kind: "agent", status: "completed", session_ref: "opaque", native_session_id: "native" }, { id: "call:2", kind: "agent.ask", status: "completed", session_ref: "ref", native_session_id: "thread:7", harness: "codex", remote: false }], edges: [], inspection_only: true } },
+        "/api/workflow-runs/run/graph": { graph: { kind: "execution", nodes: [{ id: "call:1", kind: "agent", status: "completed", session_ref: "opaque", native_session_id: "native" }, { id: "call:2", kind: "agent.ask", status: "completed", session_ref: "ref", session: { label: "codex/thread:7", url: "/#/session/codex%3Athread%3A7" } }], edges: [], inspection_only: true } },
         "/api/workflows/review/state": { state: [{ key: "secret", value: "never-show", secret: true, redacted: true, revision: 4, last_writer_run: "run", last_writer_at_ms: 2000 }, { key: "count", value: { count: 3 }, secret: false, redacted: false, revision: 1, last_writer_at_ms: 2000 }] },
       };
       return new Response(JSON.stringify(payload[path] ?? {}), { status: 200 });

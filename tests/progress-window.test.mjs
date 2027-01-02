@@ -168,7 +168,7 @@ test("session-held active items are counted in work regardless of assignee", () 
   const item = task("session-held", { state: "active", assignee: "codex", size: "M", session_id: "sess-1" });
   const seen = page.view([item], [], [], [], now, "");
   assert.equal(seen.work.length, 1);
-  assert.equal(seen.work[0].who, "codex · sess-1");
+  assert.equal(seen.work[0].who, "codex");
   assert.equal(page.headline(seen), "1 дело в работе");
 });
 
@@ -267,7 +267,7 @@ test("the plan is shown as soon as the list is read, before the slow runs", asyn
 
 const activityHtml = readFileSync(new URL("../crates/herder/src/mcp/transport/progress-activity.html", import.meta.url), "utf8");
 const activityPure = activityHtml.split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
-const people = new Function(`${pure}${activityPure};return{activity,chatOf}`)();
+const people = new Function(`${pure}${activityPure};return{activity}`)();
 test("the across-project activity board separates Dot threads and folds recent proof", () => {
   const personal = (thread, more) => ({ topic: "t", from: "pro100-dot", thread,
     text: "Implement the API\nKeep this exact text", at, since: at, state: "active", ...more });
@@ -290,11 +290,13 @@ test("the across-project activity board separates Dot threads and folds recent p
   assert.deepEqual([...rows.mirrored], [JSON.stringify(["t", "mirror"])]);
 });
 
-test("chat addresses only use recognised session references", () => {
-  assert.equal(people.chatOf("codex:abc"), "https://agent.bezrabotnyi.com/#/session/codex%3Aabc");
-  assert.equal(people.chatOf("claude-web:chan_01A"), "https://claude.ai/duet/chan_01A");
-  assert.equal(people.chatOf("session:abc"), "https://agent.bezrabotnyi.com/#/session/session%3Aabc");
-  assert.equal(people.chatOf("javascript:alert(1)"), "");
+test("the activity board consumes the server link and never derives it from a raw reference", () => {
+  const link = { label: "codex/abc", url: "https://agent.bezrabotnyi.com/#/session/session%3Aabc" };
+  const shared = task("mirror", { assignee: "dot", state: "active", text: "Work", assigneeLink: link });
+  const goal = { topic: "t", from: "dot", state: "active", at, text: "Work", session: "session:unknown" };
+  assert.equal(people.activity([], [shared], now).live[0].session, link);
+  assert.equal(people.activity([goal], [shared], now).live[0].session, null);
+  assert.equal(people.activity([{ ...goal, assigneeLink: link }], [shared], now).live[0].session, link);
 });
 
 test("blocked handoff tells the owner who handles it, not machine names or raw notes", () => {
@@ -342,7 +344,7 @@ test("a session is not an interrupted hand-out, and an item without a holder is 
     task("unclaimed", { state: "active", size: "M" }),
     node("planner", { state: "active", assignee: "codex", level: "direction", need: "decide" })];
   const seen = page.view(fixtures, [], [], [], now, "t");
-  assert.deepEqual(seen.work.map(r => [r.id, r.who, r.warn]), [["external", "dot · s", false], ["planner", "codex", false]]);
+  assert.deepEqual(seen.work.map(r => [r.id, r.who, r.warn]), [["external", "dot", false], ["planner", "codex", false]]);
   assert.deepEqual(seen.rest.map(r => [r.id, r.kind, r.why]), [["unclaimed", "open", "исполнителя нет"]]);
 });
 
@@ -365,7 +367,7 @@ function renderedCards() {
   const make = html.match(/^const el = .*;$/m)[0];
   const line = html.slice(html.indexOf("\nconst line = (r, right) =>"), html.indexOf("\nconst link = url =>"));
   const decide = html.slice(html.indexOf("\nconst decide = r =>"), html.indexOf("\nconst told = r =>"));
-  return new Function("document", "about", `${make};const forms=new Map(), choices=()=>{};${line}${decide};return{line,decide}`)(document, page.about);
+  return new Function("document", "about", `${make};const forms=new Map(), choices=()=>{}, appendSession=()=>{};${line}${decide};return{line,decide}`)(document, page.about);
 }
 const visible = node => [node.textContent, ...node.children.flatMap(visible)].filter(Boolean);
 

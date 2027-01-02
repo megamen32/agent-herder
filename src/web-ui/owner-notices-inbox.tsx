@@ -1,10 +1,10 @@
 import * as React from "react";
-import { sessionAddress } from "./session-sidebar.js";
+import { SessionLink, type SessionLinkData } from "./session-link.js";
 
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Target = {hostId: string; harness: string; sessionId: string};
 type Notice = {id: string; kind: "question" | "finished"; title: string; text: string; at: number; state: string;
-  whose: "owner" | "agent" | "unknown"; project?: string | null; options: {label: string; text: string}[]; chosen?: number | null; target?: Target};
+  whose: "owner" | "agent" | "unknown"; project?: string | null; options: {label: string; text: string}[]; chosen?: number | null; target?: Target; sessionLink?: SessionLinkData};
 type Page = {questions: Notice[]; finished: Notice[]; other: Notice[]};
 
 const two = (n: number) => String(n).padStart(2, "0");
@@ -14,7 +14,6 @@ const when = (seconds: number) => {
   const time = `${two(at.getHours())}:${two(at.getMinutes())}`;
   return at.toDateString() === now.toDateString() ? time : `${two(at.getDate())}.${two(at.getMonth() + 1)} ${time}`;
 };
-const link = (t?: Target) => t ? "/" + sessionAddress(`${t.harness}:${t.sessionId}`, t.hostId) : undefined;
 const head = (n: Notice) => [n.project, when(n.at)].filter(Boolean).join(" · ");
 
 /** Both kinds of the owner's notices under the open questions: «Моя» / «Не моя»
@@ -60,7 +59,7 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
     <div className="question-source">{head(n)}</div>
     <h3>{n.title}</h3>
     <p className="question-text">{n.text}</p>
-    {link(n.target) && <a className="quiet-button" href={link(n.target)}>Открыть сессию</a>}
+    <SessionLink link={n.sessionLink}/>
     {buttons && n.options.length > 0 && <div className="question-taps">{n.options.map((o, i) =>
       <button type="button" key={i} className="question-tap" disabled={n.chosen != null} onClick={() => void choose(n, i)}>
         <span>{o.label}</span><small>{o.text}</small></button>)}</div>}
@@ -70,7 +69,7 @@ export function OwnerNoticesInbox({request}: {request: Request}) {
   return <div className="owner-notices">
     {unknown.length > 0 && <section aria-label="Чья сессия, неизвестно"><h2>Чья сессия, неизвестно</h2>
       {unknown.map(n => <article key={n.id} className="question-card">
-        <div className="question-source">{head(n)}</div><h3>{n.title}</h3>
+        <div className="question-source">{head(n)}</div><h3>{n.title}</h3><SessionLink link={n.sessionLink}/>
         <div className="question-taps">
           <button type="button" className="question-tap" onClick={() => void whose(n, true)}>Моя</button>
           <button type="button" className="question-tap" onClick={() => void whose(n, false)}>Не моя</button>

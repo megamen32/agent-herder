@@ -212,6 +212,15 @@ async fn friends(opening: [Value; 2], menu: &str, hidden_letter: bool) {
                 log.push(args);
                 json!({})
             }
+            "session_display" => {
+                let (reference, id) = if args["session_ref"] == "session:child" {
+                    ("session:child", "thread-child")
+                } else {
+                    ("session:a", "thread-parent")
+                };
+                json!(herder::session_link::session_link("https://herder.example", "codex", id,
+                    herder::session_link::SessionRoute::Reference(reference)))
+            }
             "session_messages" if args["session_ref"] == "session:child" => {
                 // A later poll with the answer consumed in the persisted
                 // cursor but no publication is a precise failure, rather
@@ -280,8 +289,11 @@ async fn friends(opening: [Value; 2], menu: &str, hidden_letter: bool) {
     let texts: Vec<_> = output.iter().map(|v| v["text"].as_str().unwrap()).collect();
     assert_eq!(texts.len(), 5, "{texts:?}");
     assert!(texts[0].contains(menu), "{texts:?}");
-    assert!(texts[1].starts_with("Подключаю: A."));
-    assert!(texts[2].starts_with("Группа подключена: A."));
+    assert!(texts[1].starts_with("Подключаю группу."));
+    assert!(texts[2].starts_with("Группа подключена."));
+    assert_eq!(output[0]["reply_markup"]["inline_keyboard"][0][1]["text"], "codex/thread-parent");
+    assert_eq!(output[2]["reply_markup"]["inline_keyboard"][0][0],
+        json!({"text":"codex/thread-child","url":"https://herder.example/#/session/session%3Achild"}));
     assert!(texts.iter().any(|t| t.starts_with("Группа уже подключена")));
     assert_eq!(texts[4], "ответ");
     assert_eq!(output[4]["reply_parameters"]["message_id"], 11);

@@ -52,8 +52,8 @@ it("shows the running step and all child sessions from a single graph read", asy
       run_id: "run-1", workflow: "review", status: "waiting",
       nodes: [{ id: "call:0", kind: "phase", status: "completed" }, { id: "call:1", kind: "agent.ask", status: "pending" }],
       child_sessions: [
-        { session_ref: "session:early", harness: "codex", native_session_id: "thread-early", remote: false },
-        { session_ref: "session:remote", harness: "opencode", native_session_id: "thread-remote", remote: true },
+        { session_ref: "session:early", session: { label: "codex/thread-early", url: "/#/session/codex%3Athread-early" } },
+        { session_ref: "session:remote", session: { label: "opencode/thread-remote", url: "/#/session/session%3Aremote" } },
       ],
     } });
   });
@@ -66,8 +66,9 @@ it("shows the running step and all child sessions from a single graph read", asy
   expect(html).toContain("Текущий шаг: agent.ask");
   expect(html).toContain("Дочерние сессии (2)");
   expect(html).toContain('href="/#/session/codex%3Athread-early"');
-  expect(html).toContain("session:remote");
-  expect(html).not.toContain("opencode%3Athread-remote");
+  expect(html).toContain("opencode/thread-remote");
+  expect(html).toContain("/#/session/session%3Aremote");
+  expect(html).not.toContain(">session:remote<");
 });
 
 it.each([

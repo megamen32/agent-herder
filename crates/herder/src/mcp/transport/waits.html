@@ -43,7 +43,8 @@ function callbackItems(rows, externalRows, now) {
   const node = (ref, label) => {
     if (!nodes.has(ref)) nodes.set(ref, { key: "callback-session/" + encodeURIComponent(ref), id: ref, topic: "", title: "Сессия без названия", note: "", who: "", kind: "open", said: "callback", still: "", question: "", until: "", after: [], heard: [] });
     const item = nodes.get(ref), title = labelValue(label?.title,120), purpose = labelValue(label?.purpose, 120), project = labelValue(label?.project, 160);
-    const human = s => s && s !== ref && !(!/\s/.test(s) && (/^(?:session:|[\da-f-]{16,}$)/i.test(s) || s.includes("::")));
+    if (label?.link) item.session = label.link;
+    const human = s => s && s !== ref && s !== item.session?.label && !(!/\s/.test(s) && (/^(?:session:|[\da-f-]{16,}$)/i.test(s) || s.includes("::")));
     if (human(title)) {
       item.title = title; item.observedTitle = true;
     } else if (human(purpose) && !item.observedTitle) item.title = purpose;
@@ -165,7 +166,7 @@ function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], r
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
     return { key, id: t.id, topic: t.topic, title: titleOf(t) || t.id, detail: itemLabel(t).detail,
       filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
-      who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
+      session: t.assigneeLink, who: assigneeName(t).startsWith(HANDS) ? "исполнитель пастуха" : assigneeName(t),
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
       said: broken ? "работа оборвалась" : dead ? "ждёт дела, которого нет" : t.standing === "later" && dateOf(t.due) ? "отложено до " + dateOf(t.due) : "",
       still: (t.state === "active" || t.state === "blocked") && hours >= 12 ? "без новостей " + (hours < 48 ? hours + " ч" : Math.floor(hours / 24) + " дн") : "",
@@ -307,7 +308,7 @@ async function readCallbacks(got, call) {
 }
 /* Сохраняем выбор при обновлении доски, но не переносим его в другую доску. */
 const waitSelection = new WeakMap();
-function drawWaits(box, map, { el, mark, opened, phone, answer }) {
+function drawWaits(box, map, { el, mark, opened, appendSession, phone, answer }) {
   const width = phone ? 158 : 216, gap = 30;
   let relayout = () => {};
   const folding = (key, title, parts) => {
@@ -336,6 +337,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     const part = el("div");
     if (b.items.length > 1) part.append(el("p", "", i.title));
     [i.topic, i.who, i.question, i.until && "Пока не: " + i.until, i.note, i.detail].filter(Boolean).forEach(t => part.append(el("p", "what", t)));
+    appendSession?.(part, i.session);
     for (const q of arr(i.questions).slice(0,2)) part.append(el("p", "what", q));
     if (arr(i.questions).length > 2) {
       part.append(folding("questions/" + i.key, "Ещё " + (i.questions.length - 2),

@@ -1,3 +1,4 @@
+import { SessionLink, type SessionLinkData } from "./session-link.js";
 import React from "react";
 
 /**
@@ -20,7 +21,7 @@ import React from "react";
  * is missing: the route is there and it answers.
  */
 
-export type HeldSession = { id: string; harness: string; title?: string };
+export type HeldSession = { id: string; harness: string; title?: string; link?: SessionLinkData };
 export type HeldSessionList = { sessions: HeldSession[]; complete: boolean };
 
 export type QuotaGuardPolicy = {
@@ -73,9 +74,10 @@ export function sessionStopText(held: HeldSessionList | null, failed: boolean): 
   if (!held) return "состояние читается…";
   const { sessions, complete } = held;
   if (sessions.length === 0) return complete ? "остановленных сессий в списке нет" : "данные неполные: состояние остановленных сессий неизвестно";
-  const names = sessions.slice(0, 5).map((session) => session.title?.trim() || `${session.harness}:${session.id.slice(0, 8)}`);
-  const rest = sessions.length > names.length ? ` и ещё ${sessions.length - names.length}` : "";
-  return `${complete ? "" : "данные неполные: в полученном списке "}остановлено сессий: ${sessions.length} (${names.join(", ")}${rest})`;
+  const visible = sessions.slice(0, 5);
+  const names = visible.flatMap(({ id, title, link }) => title && title !== id && title !== link?.label ? [title] : []);
+  const rest = sessions.length > visible.length ? ` и ещё ${sessions.length - visible.length}` : "";
+  return `${complete ? "" : "данные неполные: в полученном списке "}остановлено сессий: ${sessions.length}${names.length ? ` (${names.join(", ")}${rest})` : ""}`;
 }
 
 /** The prohibitions of the hooks, as the owner reads them. */
@@ -139,7 +141,7 @@ export function networkPauseRowText(input: {
   return "состояние неизвестно";
 }
 
-type SessionRow = { id?: string; harness?: string; title?: string; meta?: { humanStopHeld?: boolean } };
+type SessionRow = { id?: string; harness?: string; title?: string; link?: SessionLinkData; meta?: { humanStopHeld?: boolean } };
 
 /** The held sessions of this machine, as the list of the owner reads it. */
 type SessionPage = { sessions?: SessionRow[]; total?: number; complete?: boolean; partial?: boolean; degraded?: unknown[]; error?: string };
@@ -149,7 +151,7 @@ export function heldSessionList(body: SessionPage): HeldSessionList {
   const rows = Array.isArray(body?.sessions) ? body.sessions : [];
   const sessions = rows
     .filter((session) => session?.meta?.humanStopHeld === true && typeof session.id === "string" && session.id.trim() && typeof session.harness === "string" && session.harness.trim())
-    .map((session) => ({ id: session.id!, harness: session.harness!, title: typeof session.title === "string" ? session.title : undefined }));
+    .map((session) => ({ id: session.id!, harness: session.harness!, title: typeof session.title === "string" ? session.title : undefined, link: session.link }));
   const complete = Array.isArray(body?.sessions) && body.complete === true && body.partial === false
     && body.total === rows.length && rows.length === sessions.length && Array.isArray(body.degraded) && body.degraded.length === 0;
   return { sessions, complete };
@@ -184,7 +186,7 @@ export async function loadStateSeparation(fetchImpl: typeof fetch = fetch): Prom
 }
 
 /** One row of the block: a lever and what it is now. */
-export type SeparationRow = { label: string; value: string };
+export type SeparationRow = { label: string; value: string; links?: SessionLinkData[] };
 
 /**
  * The five rows of the block, each one on its own source.
@@ -205,7 +207,7 @@ export function stateSeparationRows(input: {
   separationFailed: boolean;
 }): SeparationRow[] {
   return [
-    { label: "Остановка сессии", value: sessionStopText(input.held, input.heldFailed) },
+    { label: "Остановка сессии", value: sessionStopText(input.held, input.heldFailed), links: input.held?.sessions.slice(0, 5).flatMap(s => s.link ? [s.link] : []) },
     { label: "Запреты хуков", value: prohibitionsRowText(input.prohibitionsEnabled, input.hooksKnown) },
     { label: "Хуки BezHarness", value: hooksRuntimeRowText(input.hooksEnabled, input.hooksKnown) },
     { label: "Квотный гард", value: quotaGuardRowText(input.quota, input.quotaFailed) },
@@ -266,7 +268,7 @@ export function StateSeparationTable({
           {rows.map((row) => (
             <tr key={row.label}>
               <td><strong>{row.label}</strong></td>
-              <td>{row.value}</td>
+              <td>{row.value}{row.links?.map(link => <div key={link.url}><SessionLink link={link}/></div>)}</td>
             </tr>
           ))}
         </tbody>

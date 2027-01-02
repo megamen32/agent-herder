@@ -33,6 +33,22 @@ pub(super) fn targets(result: &CallToolResult, identity: &ConnectionIdentity,
     }).collect()
 }
 
+/// Exact registered endpoints already authorized by \`targets\`, even when the
+/// adapter cannot read a title. The opaque reference keeps the instance exact.
+pub(super) fn registered_labels(base: &str, harness: &str, targets: &[(String, SessionAddress)]) -> BTreeMap<String, Value> {
+    use herder::session_link::{session_link, SessionRoute};
+    targets.iter().filter_map(|(reference, address)| {
+        let link = session_link(base, harness, &address.native_session_id, SessionRoute::Reference(reference))?;
+        Some((reference.clone(), json!({"link":link})))
+    }).collect()
+}
+
+pub(super) fn add_metadata(label: &mut Value, metadata: Value) {
+    if let (Some(label), Value::Object(metadata)) = (label.as_object_mut(), metadata) {
+        label.extend(metadata);
+    }
+}
+
 /// Only actual title/cwd from the exact metadata response; the adapter must
 /// not substitute its preview or first-user-text fallback for title.
 pub(super) fn metadata_label(canonical: &str, native: &str, row: &Value) -> Value {
@@ -60,6 +76,7 @@ pub(super) fn attach(mut result: CallToolResult, labels: &BTreeMap<String,Value>
         let Some(label) = labels.get(reference).and_then(Value::as_object) else {return};
         if label.is_empty() {return}
         if !row[key].is_object() {row[key] = json!({})}
+        if let Some(link) = label.get("link") { row[key]["link"] = link.clone(); }
         if label.get("title").is_some() {row[key]["title"] = label["title"].clone()}
         if !row[key]["project"].is_string() && label.get("project").is_some() {row[key]["project"] = label["project"].clone()}
     }
@@ -119,4 +136,19 @@ fn attaching_titles_preserves_declared_projects_counts_and_external_waits() {
         "due_unix_ms":123,"waiter_label":{"project":"native-parent","title":"Parent title"}}));
     assert_eq!(row["callback_wait_graph"]["complete"],false);
     assert_eq!(result["complete"],false);
+}
+
+#[test]
+fn registered_wait_identity_does_not_depend_on_metadata() {
+    let targets = vec![("session:known".into(), SessionAddress {
+        instance: InstanceRef { node: herder::domain::address::NodeRef("host".into()), instance_id: "instance".into() },
+        native_session_id: "native".into(),
+    })];
+    let mut labels = registered_labels("https://herder.example", "codex", &targets);
+    let known = labels.get_mut("session:known").unwrap();
+    add_metadata(known, json!({"title":"Human title"}));
+    assert_eq!(*known, json!({
+        "title":"Human title",
+        "link":{"label":"codex/native","url":"https://herder.example/#/session/session%3Aknown"}
+    }));
 }

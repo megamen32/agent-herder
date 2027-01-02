@@ -37,7 +37,7 @@ import {createFleetClient} from './client.js';
 import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isComposerSubmitShortcut,type QueueProcessingRead,type QueueProcessingResumeResult,type QueueProcessingState,type QueueProcessingTarget} from '../composer-controls.js';
 import {storedCopyLabel,type SessionViewCache} from './view-cache.js';
 import {cacheableMessages} from '../session-sidebar.js';
-import {fleetSessionLink} from './session-link.js';
+import {SessionLink, type SessionLinkData} from '../session-link.js';
 import {remoteReadQuery,remoteSessionStorage} from './session-control.js';
 import {fleetSessionStatus} from './session-labels.js';
 import {readStoredOutbox,writeStoredOutbox,appendOutboxEntry,updateOutboxEntry,newInputId,classifyMessageDelivery,reconcileMessageStatus,deliveryConnectionFailure,outboxStatusLabel,readDefaultDeliveryMode,type OutboxEntry,type DeliveryMode} from '../composer-delivery.js';
@@ -63,7 +63,7 @@ export function dotDisplayLabel(session: DotDisplay | undefined, now=Date.now())
  return `При последней проверке в ${time}: ${activity==='running'?'занят':'свободен'}`;
 }
 
-type View={hostId:string;details:{session:{id:string;harness:string;hostId?:string;title?:string;cwd?:string;model?:string;status?:string;meta?:{humanStopHeld?:unknown;dotDisplayActivity?:unknown}};historyUnavailable?:boolean;readOnly?:boolean;messages?:SessionMessageView[]}};
+type View={hostId:string;details:{session:{id:string;harness:string;hostId?:string;link?:SessionLinkData;title?:string;cwd?:string;model?:string;status?:string;meta?:{humanStopHeld?:unknown;dotDisplayActivity?:unknown}};historyUnavailable?:boolean;readOnly?:boolean;messages?:SessionMessageView[]}};
 function matchesOwnerSession(address:MeshAddress,session:View['details']['session']|undefined):boolean {
  return session?.id===address.nativeSessionId&&session.harness===address.harness
   &&(session.hostId===undefined||session.hostId===address.hostId);
@@ -408,9 +408,9 @@ export function RemoteSessionView({address,host,scope,cache,onClose,groupWork,re
   }catch(e){setActionUnknown(true);setError(e instanceof Error?e.message:'Результат команды неизвестен.');}
   finally{busy.current=false;if(alive.current){setAction(undefined);void fresh();}}
  };
- const link=fleetSessionLink(host,captured),session=currentView?.details.session;
+ const session=currentView?.details.session;
  return <section className="chat-pane remote-chat-pane" {...verifiedDetailAttributes({id:captured.nativeSessionId,harness:captured.harness,hostId:captured.hostId},currentView?.details.session,freshHistory&&!error)} aria-label="Чат удалённой сессии">
-  <header className="chat-header"><button className="quiet-button mobile-back" type="button" onClick={onClose}>← Сессии</button><div className="chat-heading"><h2>{session?.title??captured.nativeSessionId}</h2><span className="chat-session-state" title={session?.cwd}>{host.label} · {captured.harness} · {(dotDisplayLabel(session)??fleetSessionStatus(session?.status??'unknown'))} {session?.model?`· ${session.model}`:''}</span></div><div className="header-actions"><button type="button" className="quiet-button" onClick={refresh}>Обновить</button><button type="button" className="quiet-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('resume')}>{action==='resume'?'Продолжаю…':'Продолжить'}</button><button type="button" className="danger-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('stop')}>{action==='stop'?'Останавливаю…':'Остановить'}</button>{link&&<details><summary aria-label="Дополнительно">•••</summary><a href={link}>Отдельный кабинет ↗</a></details>}</div></header>
+  <header className="chat-header"><button className="quiet-button mobile-back" type="button" onClick={onClose}>← Сессии</button><div className="chat-heading"><h2>{session?.title && session.title!==session.id && session.title!==session.link?.label ? session.title : "Чат"}</h2><SessionLink link={session?.link}/><span className="chat-session-state" title={session?.cwd}>{host.label} · {captured.harness} · {(dotDisplayLabel(session)??fleetSessionStatus(session?.status??'unknown'))} {session?.model?`· ${session.model}`:''}</span></div><div className="header-actions"><button type="button" className="quiet-button" onClick={refresh}>Обновить</button><button type="button" className="quiet-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('resume')}>{action==='resume'?'Продолжаю…':'Продолжить'}</button><button type="button" className="danger-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('stop')}>{action==='stop'?'Останавливаю…':'Остановить'}</button></div></header>
   {error&&!cached&&<p role="alert" className="remote-chat-error">{error}</p>}{actionUnknown&&<p role="status" className="remote-chat-error">Результат предыдущей команды не подтверждён. Повторные команды управления заблокированы; история и проверка доставки доступны.</p>}
   <div className="chat-scroll" ref={scroll}
    onScroll={event=>{setAway(awayRef.current=event.currentTarget.scrollHeight-event.currentTarget.scrollTop-event.currentTarget.clientHeight>120);if(scrolledUp(event.currentTarget))readOlder(event.currentTarget.scrollTop);}}

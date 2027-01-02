@@ -1,3 +1,4 @@
+import { SessionLink, type SessionLinkData } from "./session-link.js";
 import React from "react";
 import page from "../../crates/herder/src/mcp/transport/progress.html?raw";
 import activityPart from "../../crates/herder/src/mcp/transport/progress-activity.html?raw";
@@ -341,6 +342,7 @@ export class AppErrorBoundary extends React.Component<{ children: React.ReactNod
 export type UnfinishedState = "active" | "paused" | "blocked" | "limited" | "stopped" | "open_items";
 
 export type UnfinishedItem = {
+  link?: SessionLinkData;
   harness: string;
   id: string;
   title: string;
@@ -405,9 +407,6 @@ export function degradedText(entry: UnfinishedAnswer["degraded"][number]): strin
   return `${name}: сейчас не прочитать, показано последнее прочитанное (${new Date(entry.lastReadAtMs).toLocaleString("ru-RU")}).`;
 }
 
-/** Ссылка на переписку в этом же интерфейсе. */
-export const sessionHref = (item: Pick<UnfinishedItem, "harness" | "id">): string => `/#/session/${encodeURIComponent(`${item.harness}:${item.id}`)}`;
-
 export async function readUnfinished(request: typeof fetch = fetch): Promise<UnfinishedAnswer> {
   const response = await request("/api/unfinished", { credentials: "same-origin", cache: "no-store", headers: { accept: "application/json" } });
   if (!response.ok) throw new Error(`unfinished_${response.status}`);
@@ -420,7 +419,7 @@ function Row({ item }: { item: UnfinishedItem }) {
   const hidden = item.openCount - item.remaining.length;
   return <li className="unfinished-row">
     <div className="unfinished-row-head">
-      {item.harness === "openchamber" ? <span>{item.title}</span> : <a href={sessionHref(item)}>{item.goal ?? item.title}</a>}
+      <div><span>{item.goal || (item.title !== item.id && item.title !== item.link?.label ? item.title : "")}</span>{item.link && <> <SessionLink link={item.link}/></>}</div>
       <time dateTime={moved.toISOString()} title={moved.toLocaleString("ru-RU")}>{relativeTimeRu(moved.toISOString())}</time>
     </div>
     <p className="unfinished-row-meta">

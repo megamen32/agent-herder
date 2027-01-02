@@ -136,7 +136,9 @@ impl Panel {
         session_filter::project_human_stop(&mut native, row.pointer("/human_stop/held").and_then(Value::as_bool));
         native.entry("title").or_insert(json!(id));
         native.entry("status").or_insert(json!("unknown"));
-        Ok(Value::Object(native))
+        let mut row = Value::Object(native);
+        row["link"] = json!(herder::session_link::inventory_link(&row));
+        Ok(row)
     }
     async fn target(
         &self,

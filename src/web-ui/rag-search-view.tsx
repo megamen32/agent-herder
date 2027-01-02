@@ -1,8 +1,9 @@
+import { SessionLink, type SessionLinkData } from "./session-link.js";
 import * as React from "react";
 import { readAdvancedSearchPreferences, writeAdvancedSearchPreferences, type SearchHarness } from "./search-preferences.js";
 
 type Harness = SearchHarness;
-type SearchHit = { harness: Harness; session_id: string; message_id: string; role: string; title: string; directory: string; project: string; timestamp: string; text: string; score: number; source?: "exact" | "semantic" };
+type SearchHit = { link?: SessionLinkData; harness: Harness; session_id: string; message_id: string; role: string; title: string; directory: string; project: string; timestamp: string; text: string; score: number; source?: "exact" | "semantic" };
 type RagSettings = { enabled: boolean; harnesses: Record<Harness, boolean>; model: string; dimensions: number; run?: { status: string; processed?: number; indexed?: number; current?: string; error?: string }; coverage?: RagCoverage | null; activationProblem?: string | null };
 type SearchTimings = { exactMs?: number; semanticMs?: number; totalMs?: number };
 const labels: Record<Harness, string> = { codex: "Codex", zcode: "ZCode", opencode: "OpenCode" };
@@ -243,7 +244,7 @@ export function RagSearchView({ initialQuery, onInitialQueryApplied, onOpenSessi
     } catch (reason) { const message = reason instanceof Error ? reason.message : "Поиск не выполнен"; setError(streamStarted ? ragSearchWarning(evidence, message) : message); }
     finally { setBusy(false); setSearchStage(null); }
   };
-  const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title || "Чат без названия"}</button></h3><p>{highlightSearchText(hit.text, query).map((part, partIndex) => part.match ? <mark key={partIndex}>{part.text}</mark> : part.text)}</p>{hit.directory && <small>Машина: {hit.directory.split(/[\\/]/).filter(Boolean).at(-1)}</small>}</article>);
+  const renderHits = (hits: SearchHit[]) => hits.map((hit, index) => <article className="rag-result" key={`${hit.harness}:${hit.session_id}:${hit.message_id}:${index}`}><div className="rag-result-meta"><span>{labels[hit.harness] || hit.harness}</span><time>{hit.timestamp ? new Date(hit.timestamp).toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" }) : ""}</time></div><h3><button className="rag-result-open" onClick={() => onOpenSession?.(hit.harness, hit.session_id)}>{hit.title && hit.title !== hit.session_id && hit.title !== hit.link?.label ? hit.title : "Чат без названия"}</button></h3><SessionLink link={hit.link}/><p>{highlightSearchText(hit.text, query).map((part, partIndex) => part.match ? <mark key={partIndex}>{part.text}</mark> : part.text)}</p>{hit.directory && <small>Машина: {hit.directory.split(/[\\/]/).filter(Boolean).at(-1)}</small>}</article>);
   const exactPending = busy && searchStage === "exact" && !searchEvidence?.exact;
   const semanticPending = busy && searchStage !== null && !searchEvidence?.semantic;
 

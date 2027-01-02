@@ -68,7 +68,7 @@ describe("the section of the hooks: the state of the lever", () => {
     expect(hooksLastRefusalText(hook)).toBe("отказов не было");
     expect(hooksLastRefusalText({
       ...hook,
-      lastRefusal: { at: "2026-10-23T00:00:00.000Z", reason: "отказал в вызове", sessionId: "codex:7" },
+      lastRefusal: { at: "2026-10-23T00:00:00.000Z", reason: "отказал в вызове", link: {label: "codex/7", url: "/#/session/codex%3A7"} },
     })).toContain("отказал в вызове");
   });
 });
