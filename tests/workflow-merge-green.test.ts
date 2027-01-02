@@ -8,7 +8,7 @@ const green = { name: "test", app: "github-actions", state: "SUCCESS", run: 5 };
 const red = { ...green, state: "FAILURE" };
 const pull: Pull = { repo: "megamen32/App", number: 9, title: "Add a page", labels: [], author: "megamen32", fork: false, draft: false,
   head: "abc", branch: "feature", base: "main", mergeable: "MERGEABLE", merge: "CLEAN", rollup: "SUCCESS",
-  committedMs: time - 3 * hour, updatedMs: time - 2 * hour, checkedMs: time - 2 * hour, checks: [green] };
+  committedMs: time - 3 * hour, createdMs: time - 3 * hour, updatedMs: time - 2 * hour, checkedMs: time - 2 * hour, checks: [green] };
 const conflict = { ...pull, mergeable: "CONFLICTING" }, broken = { ...pull, checks: [red] };
 
 test.each([
@@ -87,9 +87,9 @@ test("the worker learns the reason and the limits", () => {
   expect(repairText(pull, "It conflicts with main.")).toMatch(/pull\/9\nIt conflicts with main\.[\s\S]*never merge/);
 });
 
-function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, mode = "", touches = {} as { [number: string]: string[] }, baseRed = [] as string[], requireReserved = false, pins = [] as [number, string][] } = {}) {
+function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: item app/page", update = "Updating pull request branch.", tasks = [] as any[], refuse = "", files = { ours: [] as string[], theirs: [] as string[] } as any, seen = true, mode = "", touches = {} as { [number: string]: string[] }, baseRed = [] as string[], requireReserved = false, pins = [] as [number, string][], releaseDecisions = [] as boolean[] } = {}) {
   let hiccups = 1; // GitHub answers a heavy list with an error page now and then
-  const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [], searchScripts: string[] = [];
+  const saved = new Map<string, any>(), calls: string[][] = [], sets: any[] = [], searchScripts: string[] = [], releaseRequests: any[] = [];
   if (seen) saved.set("seen", Object.fromEntries(pulls.map(p => [keyOf(p), p.head]))); // the look before found them ready too
   vi.stubGlobal("now", async () => time);
   vi.stubGlobal("state", { get: async (k: string) => saved.get(k) ?? null, set: async (k: string, v: any) => saved.set(k, v) });
@@ -102,6 +102,13 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     if (maxOutputBytes > 65536) throw Error("native execution arguments exceed or violate trusted policy");
     const script: string = argv[2], done = (stdout: string, exitCode = 0) => ({ exitCode, stdout, stderr: "HTTP 405", timedOut: false, truncated: false });
     expect(script).toMatch(/^export HOME=~\n/);
+    if (script.includes("herder merge-green release-members")) {
+      const request = JSON.parse(argv[4]);
+      releaseRequests.push(request);
+      const decisions = releaseDecisions.length === request.joiners.length
+        ? releaseDecisions : request.joiners.map(() => false);
+      return done(JSON.stringify(decisions));
+    }
     if (script.includes("search(")) { // two PRs a page
       searchScripts.push(script);
       if (hiccups-- > 0) return done("", 1);
@@ -130,7 +137,7 @@ function world(pulls: Pull[], { threads = [] as Thread[], body = "Requested: ite
     if (verb === refuse) return done("", 1);
     return done(verb === "update-branch" ? update : "");
   });
-  return { saved, calls, sets, searchScripts };
+  return { saved, calls, sets, searchScripts, releaseRequests };
 }
 
 test("legacy batch without a parseable joins line is never squash merged", async () => {
@@ -332,11 +339,24 @@ test("a PR that joins others is merged with its history, so that GitHub closes t
   expect(calls[0]).toEqual(["/merge", "megamen32/App", "9", "abc", "merge"]);
 });
 
-test("a stale broken joiner releases its members, but a stale green joiner still holds them", () => {
-  const oldJoiner = { ...pull, number: 60, joins: [9], committedMs: time - 4 * hour };
-  const member = { ...pull, number: 9 };
-  expect(look(member, [member, { ...oldJoiner, mergeable: "CONFLICTING" }], [], time)).not.toBe("in a batch");
-  expect(look(member, [member, oldJoiner], [], time)).toBe("in a batch");
+test("Rust release decisions keep a stale red joiner out of integration and on ordinary repair", async () => {
+  const old = time - 4 * hour;
+  const joiner = { ...pull, number: 60, joins: [9], createdMs: old, committedMs: old, updatedMs: old, checkedMs: old, checks: [{ ...red, run: null }] };
+  const { calls, sets, releaseRequests } = world([joiner], { mode: "merge", releaseDecisions: [true] });
+  await main();
+  expect(releaseRequests[0]).toMatchObject({
+    now_ms: time,
+    joiners: [{ created_ms: old, committed_ms: old, has_failed_check: true }],
+  });
+  expect(calls.some(([verb]) => verb === "standing-integration.py")).toBe(false);
+  expect(sets).toMatchObject([{ topic: "ci-repair", id: "pr-app-60" }]);
+});
+
+test("a Rust-released joiner no longer keeps its member in check recovery", () => {
+  const member = { ...pull, repo: "megamen32/agent-herder", number: 9, checks: [], committedMs: time - 4 * hour };
+  const joiner = { ...member, number: 60, joins: [9], membersReleased: true };
+  expect(look(member, [member, joiner], [], time)).not.toBe("in a batch");
+  expect(checkRecovery(member, [member, joiner], [], [], {}, time)).toBe("short");
 });
 
 test("a PR joined by hand holds others back from its files only while it is on its way", async () => {
