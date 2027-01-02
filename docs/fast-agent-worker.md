@@ -44,10 +44,12 @@ when possible, or starts a new session in the same worktree with the original
 task and instructions to inspect existing work and delivery receipts first. The
 turn stays running during recovery. The shared runner limits consecutive
 short-lived recoveries without progress, not the total number of rollouts. If
-it cannot restart the worker, hand-out releases the item without charging a
-try or imposing the usual lost-worker delay. Explicit stops, provider quota
-refusals and ordinary worker errors still take their normal paths. Reuse the input ID to check admission rather than delivering the
-task again.
+the admitted turn reports a confirmed restart failure, hand-out releases the
+item without charging a try or imposing the usual lost-worker delay, even if
+Herder observes the failure after the ask deadline. Other failures, including
+errors preparing the temporary prompt file before launching the CLI, explicit
+stops and provider quota refusals, still take their normal paths. Reuse the
+input ID to check admission rather than delivering the task again.
 
 On Linux, a detached helper owns one turn. Before publishing a stop or a completed result, it kills and reaps that turn's local CLI descendants, including commands that started their own process group or session. If the helper was killed and the CLI still holds the turn lock, the runner honors a stop for that turn by signalling only the exact recorded CLI generation. It waits for the lock to be released before publishing the stopped state. Neither path promises cleanup of jobs on external services; after a helper is killed, descendant cleanup is not guaranteed.
 

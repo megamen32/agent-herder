@@ -1,4 +1,35 @@
 use super::*;
+use crate::error::{FAST_AGENT_LEGACY_INTERRUPTION, FAST_AGENT_RESTART_UNAVAILABLE};
+
+// A matched, terminal restart failure is proof of what happened to the ask,
+// even if Herder did not observe it before the wall-clock deadline.
+fn confirmed_restart_failure(observed: &AskObservation) -> bool {
+    observed.terminal_turn
+        && observed.read_error.is_none()
+        && matches!(
+            observed.outcome.as_ref().err().map(String::as_str),
+            Some(FAST_AGENT_LEGACY_INTERRUPTION | FAST_AGENT_RESTART_UNAVAILABLE)
+        )
+}
+
+#[test]
+fn only_confirmed_restart_failure_takes_precedence_over_the_wall_deadline() {
+    for (terminal_turn, read_error, error, expected) in [
+        (true, None, FAST_AGENT_LEGACY_INTERRUPTION, true),
+        (true, None, FAST_AGENT_RESTART_UNAVAILABLE, true),
+        (false, None, FAST_AGENT_RESTART_UNAVAILABLE, false),
+        (true, Some(WorkflowReadError::Timeout), FAST_AGENT_RESTART_UNAVAILABLE, false),
+        (true, None, "delivery outcome unknown", false),
+    ] {
+        let observed = AskObservation {
+            terminal_turn,
+            read_error,
+            outcome: Err(error.into()),
+            ..AskObservation::default()
+        };
+        assert_eq!(confirmed_restart_failure(&observed), expected, "{observed:?}");
+    }
+}
 
 impl WorkflowApplication {
     pub(super) fn poll_local(
@@ -84,7 +115,9 @@ impl WorkflowApplication {
         {
             self.record_opencode_answer(id, &call.key, dispatch, answer, unix_ms());
         }
-        let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
+        let remote_wait = if let Some(error) =
+            wall_timeout(call, dispatch).filter(|_| !confirmed_restart_failure(&observed))
+        {
             if observed.terminal_turn {
                 self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             }
