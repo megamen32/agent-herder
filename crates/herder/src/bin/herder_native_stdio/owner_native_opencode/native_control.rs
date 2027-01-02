@@ -62,6 +62,10 @@ pub(super) fn search_read<T: Send>(
 }
 
 impl BoundedNativeHandoff for NativeControl {
+    fn uses_opencode_model_ids(&self) -> bool {
+        true
+    }
+
     fn session_place(&self, address: &SessionAddress) -> herder::application::scoped_stop::SessionPlace {
         let reader = OpenCodeSessionReader::new(self.control.connection().clone());
         thread_block_on(reader.get_session(address, "herder-session-place"))

@@ -97,13 +97,17 @@ pub(in crate::application::coordination) fn holds(topic: &str, project: &Project
 /// and the name of that repository) that does not take the account.
 pub fn refusal(models: &WorkerModels, paths: &[PathBuf], instance: &str, model: Option<&str>) -> Option<Refusal> {
     let account = account(models, instance, model)?;
+    refusal_for_account(models, paths, &account)
+}
+
+fn refusal_for_account(models: &WorkerModels, paths: &[PathBuf], account: &str) -> Option<Refusal> {
     models.projects.iter()
-        .filter(|(_, project)| !permits(project, &account))
+        .filter(|(_, project)| !permits(project, account))
         .find(|(topic, project)| paths.iter().any(|path| holds(topic, project, path)))
         .map(|(topic, project)| Refusal {
             project: topic.clone(),
-            allowed: project.only_accounts.iter().filter(|name| service(name) == service(&account)).cloned().collect(),
-            account: account.clone(),
+            allowed: project.only_accounts.iter().filter(|name| service(name) == service(account)).cloned().collect(),
+            account: account.to_owned(),
         })
 }
 
@@ -136,6 +140,56 @@ pub fn start_refusal(
         return refusal(models, paths, instance, model).map(StartRefusal::Known);
     }
     owners(models, paths).into_iter().next().map(|project| StartRefusal::Unknown { project })
+}
+
+/// A recorded OpenCode provider can identify a standalone account if the
+/// instance has a configured place on that provider. A provider with named
+/// accounts must still resolve through the existing instance/model mapping.
+pub(crate) fn opencode_delivery_refusal(
+    models: &WorkerModels,
+    paths: &[PathBuf],
+    instance: &str,
+    requested: Option<&str>,
+    recorded: Option<&str>,
+) -> Option<String> {
+    let provider = recorded.and_then(provider_key);
+    let effective = requested.or(recorded);
+    let refusal = match start_refusal(models, paths, instance, effective)? {
+        StartRefusal::Unknown { .. } if effective == recorded
+            && let Some(provider) = provider
+            && standalone_provider(models, instance, provider) =>
+        {
+            refusal_for_account(models, paths, provider).map(StartRefusal::Known)?
+        }
+        refusal => refusal,
+    };
+    let provider = provider.unwrap_or("none recorded");
+    // Keep the observed provider ahead of the advice: public diagnostics are bounded.
+    Some(refusal.text().replacen(
+        "account_not_allowed:",
+        &format!("account_not_allowed: OpenCode provider: {provider};"),
+        1,
+    ))
+}
+
+fn provider_key(model: &str) -> Option<&str> {
+    let (provider, id) = model.split_once('/')?;
+    (!id.is_empty() && !provider.is_empty() && provider.len() <= 128
+        && provider.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.')))
+        .then_some(provider)
+}
+
+fn standalone_provider(models: &WorkerModels, instance: &str, provider: &str) -> bool {
+    let declared_here = models.places.values().any(|place| {
+        place.instance == instance && place.model.as_deref().and_then(provider_key) == Some(provider)
+    });
+    let has_account_mapping = models.account_places.values().flatten().any(|place| {
+        place.split_once('/').is_some_and(|(_, model)| begins(model, provider))
+    }) || models.accounts.values().any(|providers| providers.contains_key(provider))
+        || models.account_providers.values().any(|providers| {
+            providers.contains_key(provider) || providers.values().any(|key| key == provider)
+        });
+    declared_here && !has_account_mapping
 }
 
 /// Pick the first catalog model that both names an account and satisfies every
@@ -262,6 +316,38 @@ mod tests {
                 "no-maha": {"exceptAccounts": ["gpt/maha"]},
             },
         })).unwrap())
+    }
+
+    #[test]
+    fn opencode_delivery_needs_a_recorded_provider_known_to_this_instance() {
+        let models = |rules| serde_json::from_value::<WorkerModels>(serde_json::json!({
+            "projects": {"films": rules},
+            "places": {
+                "Flash": {"instance":"oc","model":"plan/model"},
+                "Shared": {"instance":"oc","model":"pool/model"}
+            },
+            "accountPlaces": {"gpt/banned": ["oc/pool/banned"], "gpt/other": ["other/pool"]}
+        })).unwrap();
+        let paths = ["/w/films".into()];
+        let deny_gpt = models(serde_json::json!({"exceptAccounts":["gpt/banned"]}));
+        let deny_plan = models(serde_json::json!({"exceptAccounts":["plan"]}));
+        let refuse = |models, instance, requested, recorded| {
+            opencode_delivery_refusal(models, &paths, instance, requested, recorded)
+        };
+        assert_eq!(refuse(&deny_gpt, "oc", None, Some("plan/new-model")), None);
+        for (settings, instance, requested, recorded, expected, provider) in [
+            (&deny_plan, "oc", None, Some("plan/model"), "does not take plan", "plan"),
+            (&deny_gpt, "oc", None, Some("pool/banned/model"), "does not take gpt banned", "pool"),
+            (&deny_gpt, "oc", None, Some("pool/model"), "could not be determined", "pool"),
+            (&deny_gpt, "other", None, Some("plan/model"), "could not be determined", "plan"),
+            (&deny_gpt, "oc", Some("plan/model"), Some("unknown/model"), "could not be determined", "unknown"),
+            (&deny_gpt, "oc", None, None, "could not be determined", "none recorded"),
+            (&deny_gpt, "oc", None, Some("unsafe:key/model"), "could not be determined", "none recorded"),
+        ] {
+            let reason = refuse(settings, instance, requested, recorded).unwrap();
+            assert!(reason.contains(expected), "{reason}");
+            assert!(reason.starts_with(&format!("account_not_allowed: OpenCode provider: {provider};")), "{reason}");
+        }
     }
 
     #[test]

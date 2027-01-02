@@ -172,6 +172,10 @@ fn place_of(session: &Value) -> SessionPlace {
 }
 
 impl BoundedNativeHandoff for AhapOpenCode {
+    fn uses_opencode_model_ids(&self) -> bool {
+        self.policy.harness == "opencode"
+    }
+
     fn session_place(&self, address: &SessionAddress) -> SessionPlace {
         if !self.matches(address) { return SessionPlace::default(); }
         self.raw_call("getSession", json!({"id":address.native_session_id})).map(|row| place_of(&row)).unwrap_or_default()

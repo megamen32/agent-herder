@@ -257,7 +257,8 @@ impl ScopedAuthority {
             crate::application::log_queue::line(format!("authority operation=reach_disk error={error}"));
         }
         let refusal_for = |model: Option<&str>| self.account_refusal(
-            &plan.target.instance, model, || control.session_place(&plan.target),
+            &plan.target.instance, model, control.uses_opencode_model_ids(),
+            || control.session_place(&plan.target),
         );
         let (decision, outcome) = if codex {
             match codex_settings::decide(control, &plan.target, message) {
