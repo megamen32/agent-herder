@@ -263,16 +263,26 @@ class GitTest(unittest.TestCase):
                                       capture_output=True, text=True, check=False)
 
             action_path = Path(ci.__file__).resolve().parents[1] / ".github/actions/ci-marks"
-            action_script = textwrap.dedent((action_path / "action.yml").read_text().split("      run: |\n", 1)[1])
+            action_metadata, run_script = (action_path / "action.yml").read_text().split("      run: |\n", 1)
+            action_script = textwrap.dedent(run_script)
+            action_bindings = dict(
+                line.strip().split(": ", 1)
+                for line in action_metadata.split("      env:\n", 1)[1].splitlines()
+            )
             git("init", "-q")
             runner = root / ".git" / "bin"
             runner.mkdir()
             (runner / "python3").symlink_to(sys.executable)
 
-            def run_action(base, head, provider=action_path):
+            def run_action(base, head, provider=action_path, strict="false"):
                 action_env = {**env, "PATH": str(runner) + os.pathsep + env["PATH"],
                               "GITHUB_ACTION_PATH": str(provider), "CI_MARK_BASE": base,
                               "CI_MARK_HEAD": head, "CI_MARK_PR_TEXT": "", "CI_MARK_JOINED": "false"}
+                # The runner binds the public input through action.yml, not the
+                # test's environment. A missing binding must stay missing.
+                action_env.pop("CI_MARK_STRICT", None)
+                if action_bindings.get("CI_MARK_STRICT") == "${{ inputs.strict }}":
+                    action_env["CI_MARK_STRICT"] = strict
                 return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", action_script], cwd=root,
                                       env=action_env, capture_output=True, text=True, check=False)
 
@@ -298,6 +308,8 @@ class GitTest(unittest.TestCase):
                     self.assertEqual(result.returncode, expected, (result.stdout, result.stderr))
                     self.assertIn(message, result.stdout)
                     self.assertEqual(result.stderr, "")
+                    strict_result = run_action(advanced_base, head, strict="true")
+                    self.assertEqual(strict_result.returncode, expected, strict_result)
             write("dated.py", "dirty working tree is not scanned\n")
             result = run("scan", "--json")
             self.assertEqual(result.stderr, "")
@@ -313,6 +325,10 @@ class GitTest(unittest.TestCase):
             result = run("pr", base)
             self.assertEqual(result.returncode, 0)
             self.assertIn("warning: CI marks were not checked", result.stderr)
+            strict = run_action(base, git("rev-parse", "HEAD"), strict="true")
+            self.assertEqual(strict.returncode, 2, strict)
+            self.assertIn("error: CI marks were not checked", strict.stderr)
+
 
 
     def test_joined_prs_use_only_their_own_exemption_lines(self):

@@ -27,3 +27,86 @@ to = "crates/herder/src/adapters/opencode/connection.rs"
 size = "M"
 by = "version:0.4.0"
 text = "Retire the TypeScript client in favor of the Rust OpenCode connection."
+
+# The migration guards adopt the original items instead of creating duplicates.
+[[mark]]
+kind = "no-new-use"
+id = "harness-name-in-http"
+count = 'HarnessKind::|(?:==|!=|=>|\bcase\s+|\bmatches!\(|\.includes\(|\.startsWith\()\s*["\x27](?:codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent|zai|deepseek)["\x27]|["\x27](?:codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent|zai|deepseek)["\x27]\s*=>'
+in = ["crates/herder-http/**"]
+to = "capabilities declared by the adapter"
+size = "M"
+item = "no-harness-names-outside-adapters"
+parent = "one-harness-interface"
+text = "Remove decisions by harness name; use the capability declared by the adapter."
+
+[[mark]]
+kind = "no-new-use"
+id = "harness-name-in-web-ui"
+count = 'HarnessKind::|(?:==|!=|=>|\bcase\s+|\bmatches!\(|\.includes\(|\.startsWith\()\s*["\x27](?:codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent|zai|deepseek)["\x27]|["\x27](?:codex|opencode|claude|chatgpt|zcode|hermes|qoder|minimax|acp|fast-agent|zai|deepseek)["\x27]\s*=>'
+in = ["src/web-ui/**"]
+to = "capabilities declared by the adapter"
+size = "M"
+item = "no-harness-names-outside-adapters"
+parent = "one-harness-interface"
+text = "Render and decide by declared capabilities, not harness identity."
+
+[[mark]]
+kind = "frozen"
+id = "codex-compiled-in"
+paths = ["crates/herder/src/bin/herder_native_stdio/owner_launch/build.rs", "crates/herder/src/bin/herder_native_stdio/owner_codex_inventory.rs"]
+to = "AHAP adapter"
+size = "L"
+item = "ahap-codex-opencode"
+parent = "one-harness-interface"
+text = "Remove the compiled-in Codex owner path after the independent AHAP adapter is proven."
+
+[[mark]]
+kind = "frozen"
+id = "opencode-compiled-in"
+paths = ["crates/herder/src/bin/herder_native_stdio/owner_native_opencode.rs", "crates/herder/src/bin/herder_native_stdio/owner_native_opencode/**"]
+to = "AHAP adapter"
+size = "L"
+item = "ahap-codex-opencode"
+parent = "one-harness-interface"
+text = "Remove the compiled-in OpenCode owner path after the independent AHAP adapter is proven."
+
+[[mark]]
+kind = "frozen"
+id = "extra-harness-read-path"
+paths = ["crates/herder/src/bin/herder_native_stdio/owner_extra_harnesses.rs", "crates/herder/src/bin/herder_native_stdio/owner_extra_harnesses/**"]
+to = "AHAP adapter capabilities"
+size = "M"
+item = "ahap-extra-harnesses"
+parent = "one-harness-interface"
+when = "mark:codex-compiled-in"
+text = "Remove the separate readers after the common path is proven."
+
+[[mark]]
+kind = "change"
+id = "start-local-needs-codex"
+paths = ["scripts/install.sh", "scripts/start-local.py"]
+size = "S"
+item = "every-harness-optional"
+parent = "one-harness-interface"
+text = "Keep the local cabinet independent of Codex; remove this mark with the no-harness startup acceptance."
+
+[[mark]]
+kind = "remove"
+id = "ahap-own-wire"
+paths = ["crates/herder/src/adapters/ahap.rs"]
+to = "MCP on the wire"
+size = "M"
+item = "ahap-mcp-bridge-live"
+parent = "one-harness-interface"
+text = "Replace the v0.1 JSON-RPC AHAP wire path once push events arrive over MCP."
+
+[[mark]]
+kind = "remove"
+id = "meshd-envelope"
+paths = ["crates/herder/src/application/fleet/meshd/wire.rs"]
+to = "plain MCP messages over meshd"
+size = "M"
+item = "ahap-over-network"
+parent = "one-harness-interface"
+text = "Replace herder's custom tool/arguments envelope with plain MCP messages over meshd."

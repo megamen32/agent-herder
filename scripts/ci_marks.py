@@ -339,6 +339,7 @@ def list_lines(report: dict, marks: list[Mark], path: str | None) -> list[str]:
     return [
         f"{row['where']}: {row['kind']} {row['id']} ({row['state']}): {row['text']}"
         + (f"; new work goes to {row['to']}" if row["to"] else "")
+        + "".join(f"; {key}={row[key]}" for key in ("item", "parent") if row[key])
         + (f"; {row['count']} matching lines" if row["count"] is not None else "")
         + (f"; {'; '.join(row['problems'])}" if row["problems"] else "")
         for mark, row in zip(marks, report["marks"])
@@ -573,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--text", default="")
     pr.add_argument("--violation-exit-code", type=int, choices=(1, 3), default=1, help=argparse.SUPPRESS)
     pr.add_argument("--joined-repo", help=argparse.SUPPRESS)
+    pr.add_argument("--strict", action="store_true", help="fail if the comparison could not be completed")
     args = parser.parse_args(argv)
 
     def git(*args: str) -> bytes:
@@ -661,7 +663,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
     except Exception as exc:
         detail = exc.stderr.decode(errors="replace").strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
-        print(f"warning: CI marks were not checked: {detail}", file=sys.stderr)
+        strict = args.command == "pr" and args.strict
+        level = "error" if strict else "warning"
+        print(f"{level}: CI marks were not checked: {detail}", file=sys.stderr)
+        return 2 if strict else 0
     return 0
 
 
