@@ -262,7 +262,7 @@ async fn held_filter_runs_before_limit_on_actual_scoped_http_and_preserves_unkno
     let panel = Panel { sources: fixed_sources(vec![Source::new("owner", "fixture-node", "codex", owner.clone())]), server: owner.into(), harness: "codex".into(), host: "fixture-node".into() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, routes(panel, None, false, false)).await.unwrap() });
+    let server = tokio::spawn(async move { axum::serve(listener, routes(panel, None, false, false, false)).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let read = |query: &str| {
         let url = format!("{base}/api/sessions?{query}");

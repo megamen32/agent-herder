@@ -1,7 +1,23 @@
 use std::{io, os::unix::fs::MetadataExt, path::Path};
 
-/// Reject symlinks and any executable path component writable by another UID.
+/// Distinguishes a refused executable from a refusal of the profile or its authority.
+#[derive(Debug)]
+pub(super) struct ExecutableError(pub io::Error);
+
+impl std::fmt::Display for ExecutableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for ExecutableError {}
+
 pub(super) fn trusted_executable(path: &Path) -> io::Result<()> {
+    check_executable(path).map_err(|error| io::Error::new(error.kind(), ExecutableError(error)))
+}
+
+/// Reject symlinks and any executable path component writable by another UID.
+fn check_executable(path: &Path) -> io::Result<()> {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }

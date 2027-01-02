@@ -98,6 +98,10 @@ class Installer(unittest.TestCase):
             self.assertFalse((home / "current/bin/SHA256SUMS").exists())
             self.assertTrue((home / "current/start-local.py").is_file())
             self.assertTrue((home / "current/platform_service.py").is_file())
+            self.assertEqual(
+                (home / "current/build-keeper/build_lease.py").read_bytes(),
+                (ROOT / "deploy/build-keeper/build_lease.py").read_bytes(),
+            )
             self.assertIn("already installed", install())
 
             install("--channel", "dev")

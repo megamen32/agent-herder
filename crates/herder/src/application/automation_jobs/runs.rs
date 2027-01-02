@@ -93,6 +93,13 @@ impl Index {
         Ok(Store { jobs })
     }
 
+    pub(super) fn changed_ids(&self, before: Option<&Self>) -> Vec<String> {
+        let digests: HashMap<_, _> = before.into_iter().flat_map(|index| &index.jobs)
+            .map(|job| (&job.id, &job.digest)).collect();
+        self.jobs.iter().filter(|job| digests.get(&job.id) != Some(&&job.digest))
+            .map(|job| job.id.clone()).collect()
+    }
+
     pub fn stage(
         path: &Path,
         store: &Store,
@@ -133,5 +140,22 @@ impl Index {
             });
         }
         Ok(Self { jobs })
+    }
+}
+
+#[cfg(test)]
+mod changes {
+    use super::*;
+
+    #[test]
+    fn only_a_new_or_changed_run_is_invalidated() {
+        let entry = |id: &str, digest: &str| Entry {
+            id: id.into(), request_key: id.into(), state: JobState::Running, digest: digest.into(),
+        };
+        let before = Index { jobs: vec![entry("a", "1"), entry("b", "2"), entry("old", "3")] };
+        let after = Index { jobs: vec![entry("b", "2"), entry("a", "4"), entry("new", "5")] };
+        assert_eq!(after.changed_ids(Some(&before)), ["a", "new"]);
+        assert!(after.changed_ids(Some(&after)).is_empty());
+        assert_eq!(after.changed_ids(None), ["b", "a", "new"]);
     }
 }

@@ -3,6 +3,7 @@
 pub mod cli;
 pub(crate) mod legacy;
 mod migration;
+pub mod inventory;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};

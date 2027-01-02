@@ -18,7 +18,7 @@
   .question-card { padding:1rem; }
   .question-options { display:grid; grid-template-columns:1fr; }
   .question-options button, .question-card form > button, .question-inbox-head button { min-height:48px; width:100%; justify-content:center; }
-  
+
 }
 
 /* Native choices remain large keyboard- and touch-friendly targets. */
