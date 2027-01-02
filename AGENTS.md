@@ -20,6 +20,7 @@ One line per topic. Read the linked page before you do that kind of work. Whoeve
 - **One failing harness never breaks another.** Lists and operations of the others go on; the answer names what is missing.
 - **Harnesses are optional and independent.** Herder’s shared list, mail, workflows and pages must work with no harness or with any one harness; a missing or broken adapter does not take down the others.
 - **New harnesses connect only as an external process through [AHAP](docs/external-adapter-protocol.md)**, never built in or around it. A method is missing: extend the protocol first. [Details](docs/agents/code-rules.md#architecture)
+- **AHAP is the harness interface, MCP is its wire form.** Every public AHAP method and event must have a documented standard MCP form and pass the contract-generated mapping test. Keep non-MCP wire code only for a named, demonstrated gap; stdio and Streamable HTTP are transports, not different interfaces. [Mapping](docs/external-adapter-protocol.md#mcp-binding-and-migration-verdict)
 <!-- owner-rule:functional-style:2026-12-10:begin -->
 - **Functional core, imperative shell.** Pure functions decide (no I/O, clock, environment or randomness inside; time and settings are arguments), thin adapters at the edges do effects. A unit test without I/O for every pure function; as few integration tests as possible, each with its own unique temp folder. Code that breaks this is not merged. [Details](docs/agents/code-rules.md#functional-style)
 <!-- owner-rule:functional-style:2026-12-10:end -->

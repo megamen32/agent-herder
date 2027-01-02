@@ -1,8 +1,8 @@
 # External Adapter Protocol (AHAP) — v0.1
 
-**Status:** v0.1; support negotiated per instance.
-**Goal:** let any harness adapter of agent-herder be implemented in any
-language that can speak JSON-RPC 2.0 over stdio (Go, Rust, Python, C, …).
+**Status:** AHAP v0.1 interface; legacy and MCP wire forms during migration.
+**Goal:** share one typed harness interface across adapters in any language.
+AHAP defines methods, effects, events and capabilities; it is not a transport.
 
 In the legacy TS deployment the supervisor owns
 the registry, the event bus, the MCP/HTTP control plane, the autopilot
@@ -13,7 +13,89 @@ moves into a separate subprocess.
 This is the same shape as the existing `AcpAdapter` and `CodexAppServerAdapter`,
 but the protocol is general: any language can implement it.
 
-## Transport
+## MCP binding and migration verdict
+
+**Verdict: MCP only for the target wire.** Keep AHAP as the interface. Audited
+against the current [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28)
+revision (not the draft). No public AHAP information requires a separate
+framing protocol. This is a migration verdict, not a claim that the old
+wire has already been retired. The first slice is a single OpenCode
+adapter process, with `AHAP_WIRE=mcp` in its configured environment; an
+ordinary MCP client launches the same binary with that setting. Leave other
+profiles unchanged. Switch each only once its own effects and receipts work;
+delete the old framing and `herder_ahap_mcp` after its last consumers (including
+`--contract` schema export) have migrated.
+
+Each method in [the table](#methods-harnessadapter) is a standard
+[`tools/call`](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+of the listed name. `arguments` is the AHAP parameter object and
+`structuredContent` is the exact AHAP result, including arrays, scalars and
+explicit null. `tools/list` publishes the contract's `inputSchema` and
+`outputSchema` for the supported subset only; no `instance_id` wrapper in a
+per-instance server. Success uses `resultType: "complete"` and `content: []`;
+clients must consume structured output. Errors and admission receipts are
+different: a successful MCP exchange with `{ok:false}` can be a valid AHAP
+receipt and must not be relabelled as a transport error.
+
+| AHAP surface | MCP form or boundary |
+|---|---|
+| `initialize` (including `ahapVersion`, instance harness, name, optional extensions) | `ahap_describe` checks the same AHAP version and harness and returns the full manifest; it is not legacy MCP `initialize`. Optional `server/discover` declares MCP version and `tools`, independently of AHAP. The client verifies the harness and dispatches only declared methods. No fallback negotiation for possibly sent calls. |
+| `init` and `shutdown` | `ahap_init` initializes the provider when declared; client calls it once. In stdio the client closes stdin and owns the child's lifetime. There is deliberately no in-band MCP tool that shuts down a shared or remote MCP server. |
+| `deliveryModes`, `singleTurn`, `nativeProtocol`, start/continuation, `quota*`, concurrency, `stopHook`, `browserFeatures`, UI handoff, registry archive, attachment and other launcher/control flags | Same AHAP `capabilities` object in `ahap_describe`; never infer a permission, lifecycle hook, account, stop scope, or delivery mode from MCP transport capabilities. `registryArchive` is host-local; `stopHook.ingressId` is not an MCP route. |
+| MCP attachment and skill **management** (`extensions`, `listExtensions`, `applyExtension`, `applySkillSwitch`) | AHAP manifest and contract tools in the method table. The advertised `stdio`/`http` there describes a server attached **to the harness**, not the adapter's own wire. Scope, actions, login and no-secret projection are unchanged. |
+| ChatGPT `chatgptBinding`, signed owner inputs, exact-session `sessionAttachmentDeliveryV1`, `createInsideSession`, provider-specific options | Namespaced/AHAP capability and existing typed options/results, e.g. `ahap_get_session` with `attachmentDeliveryOnly`; do not move signed or privileged inputs to public tools or reinterpret ChatGPT bindings as transport identifiers. These profiles are not moved in this PR. |
+| `accountSync` heartbeat and private native Claude `herder.private.claude.questions.{list,answer,receipt}` / `human_question.invalidated` | Not public contract methods. No public equivalents in this implementation. Keep the existing private runner for now; a later migration needs authenticated owner-only MCP operations and a scoped invalidation stream, preserving the existing binding, not exposing these through `tools/list` of a public process. |
+| Subscribe, poll and every `HarnessEvent` | `ahap_subscribe_events`, then `ahap_poll_events` drains the same ordered `EventBatch` with its loss counter. See the [event table](#events-notifications). Subscribe again after reconnect; do not auto-replay a drain with an ambiguous outcome. Events report harness lifecycle; cancelling a `tools/call` is not `stopSession` or `cancelTurn`. |
+| Unsolicited raw `event` push | No standard arbitrary AHAP notification in modern stdio or Streamable HTTP. Poll delivers the same event DTOs, not the same latency or delivery timing; this slice does not replace existing push consumers. For push, use scoped [`subscriptions/listen`](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions) resource-update notifications as a drain signal (the batch carries the data), or specify a negotiated extension. Do not send an unsolicited notification or mislabel events as request-scoped progress. Retain the old push path until its real consumers are proven on MCP. |
+| 4 MiB including LF; 4096-byte local nonempty string request ID; no batches; event queue 256 items / 2 MiB serialized payload budget | Keep the local bounds and exact request ID echo. MCP stdio already uses newline-delimited JSON-RPC. The 4 MiB cap measures the **MCP** envelope, which leaves slightly less room for data. Oversize replies or lost batches are not evidence of non-admission. No claim these are MCP-wide maxima. Other limits (`limit`, cursor, bounded history, attachments, skill batches) remain AHAP application rules in the DTOs. |
+| Runner replacement / timeout / rollback | Host supervision, not a tool: open another process and verify its `ahap_describe`, retain the method superset and frozen capabilities, drain old calls, close its stdin and retire its owned process group before publishing the replacement. Preserve lazy init, rollback, writer-lease and zero-bytes-written retry rules. A new endpoint or HTTP reconnect does not carry an old receipt or authorize replay. |
+
+The binding here is [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio);
+each request carries `_meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"`
+and an `io.modelcontextprotocol/clientCapabilities` object. An ordinary
+client can call `server/discover`, `tools/list`, then `ahap_init`
+and an advertised tool without herder or the bridge. Legacy handshake-based
+MCP clients are not supported by this slice. The same interface can run over
+[Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+with its HTTP headers, authorization and request-bound streams; this PR does
+not add an HTTP endpoint. Process-local event queues would need an explicit
+per-subscriber scope on that transport.
+
+### Acceptance of the OpenCode slice
+
+The `ahap_opencode_lifecycle` test exercises the shipped adapter binary
+against a loopback OpenCode API fixture: a normal MCP client discovers and
+initializes it; herder's runner submits a turn, drains its completion, submits
+another turn, stops it, and drains its terminal event. This does not substitute
+for a model turn on the real harness. On an allowed build machine, start a
+dedicated OpenCode server with a test model, private home and no production
+workspace, then run:
+
+```sh
+AHAP_MCP_LIVE_OPENCODE_URL=http://127.0.0.1:PORT \
+AHAP_MCP_LIVE_OPENCODE_MODEL=provider/model \
+AHAP_MCP_LIVE_OPENCODE_PASSWORD=… \
+cargo test --locked --manifest-path crates/herder/Cargo.toml \
+  --test ahap_opencode_lifecycle mcp_stdio_live_opencode -- --ignored --nocapture
+```
+
+A real `opencode serve` always requires its password and generates one when
+none is set: start it with an `OPENCODE_SERVER_PASSWORD` of your choice and
+pass the same value as `AHAP_MCP_LIVE_OPENCODE_PASSWORD`, which the test
+forwards to the adapter. Omit it only for a server without authentication.
+
+Save both terminal events and the interrupt acknowledgement; the test does
+not accept an idle row, timeout, or stop receipt alone as turn-end evidence.
+
+Live acceptance, 31 December 2026, server-100: `opencode` v2.6.7 on
+`127.0.0.1:14897` with a private home and the free model
+`opencode/deepseek-v4.1-flash-free`. An independent MCP client discovered and
+initialized the adapter; herder's own client, with no bridge, created a
+session, one turn ended with `turn.completed`, a second turn was stopped
+(`nativeInterrupt: acknowledged`) and ended with `turn.failed`. Nothing was
+lost against the legacy wire, so this adapter's target wire is MCP only.
+
+## Legacy AHAP transport
 
 - One subprocess per instance. Requests on stdin, responses and events on
   stdout, diagnostics on stderr. No batches or reverse requests.
@@ -163,7 +245,7 @@ Other capability fields are optional:
   `chatCreation`, `accountArchiveViaCdp`, `projects`. `nativeProtocol`,
   `nativeStartAdmission`, `nativeAutomaticContinuation` are provider strings.
 
-MCP lists the union after `ahap_list_adapters`, then checks the selected
+The **old aggregate bridge** lists the union after `ahap_list_adapters`, then checks the selected
 `instance_id` for each call. That field is stripped before dispatch. Advertised
 `init` runs lazily before first use. Reconnect requires a fresh handshake.
 
@@ -238,68 +320,68 @@ native history. `pending`, `unknown`, missing receipts and `not_found` do not
 authorize replay. For create, reconcile by name and workspace; for control,
 reread target state. A JSON-RPC ID is not a deduplication key.
 
-| Method | Params | Result | TS | Semantics |
-|---|---|---|---|---|
-| `init` | — | null | R | local |
-| `isReady` | — | boolean | O | read |
-| `getExecutionProfile` | — | string dictionary | O | read |
-| `readCompletionState` | id | CodexTurnState? | O | read |
-| `observeTurn` | id, turnId?, lastMessageId? | ObserveTurnResult | O | read |
-| `validateTurnModel` | model | null | O | read |
-| `listSessions` | options?:ListSessionsOptions | AgentSession[] | R | read |
-| `listActiveSessions` | — | AgentSession[] | O | read |
-| `getSessionSnapshotReceipt` | — | SessionSnapshotReceipt | O | read |
-| `findNamedSessions` | name, cwd | AgentSession[] | O | read |
-| `getSession` | id, options?:{includeMetrics?:boolean, includeLimit?:boolean, attachmentDeliveryOnly?:boolean} | AgentSession? (Claude Web: meta.limit on request); SessionAttachmentMetadata only with the opt-in attachment option | R | read |
-| `getNativeWorkspaceDirectory` | id | {hostId,harness,sessionId,cwd}? | O | read |
-| `getParent` | id | AgentSession? | O | read |
-| `listChildren` | id | AgentSession[] | O | read |
-| `getCoordinationActiveTurnId` | id | string? | O | read |
-| `getCoordinationMessageAdmission` | id, inputId | MessageAdmissionResult | O | read |
-| `getMessageAdmission` | id, inputId, cwd? | MessageAdmissionResult | O | read |
-| `getPermissionState` | id | HarnessPermissionState? | O | read |
-| `getSessionSettings` | id | NativeSessionSettings | O | read |
-| `getServiceTier` | id | SessionServiceTierState | O | read |
-| `getTranscript` | id | string? | O | read |
-| `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read |
-| `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read |
-| `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read |
-| `getArchiveObservation` | id | {messages: SessionMessageView[], index_observations: {id,metadata}[]} | O | read |
-| `listHistory` | options:{ids,fromMs,toMs,after?:{id:number}} | {entries:{id,atMs,role,text}[],read:id[],pending:id[],next?:{id:number}}: what the sessions said and which tools they called in the span; `pending` ones are ready on a later call, and `next` counts the entries already given of a session that goes on, to be passed back in `after` | O | read |
-| `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read |
-| `getFirstUserMessage` | id | SessionMessageView? | O | read |
-| `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read |
-| `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read |
-| `listModels` | — | string[] | O | read |
-| `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read |
-| `applyExtension` | options:{change, kind, name, project?, server?, content?, force?} (change is add, remove, enable or disable; server is a remote `{url, headers?}` or a local `{command, environment?, cwd?}`; content is SKILL.md) | ExtensionReceipt {outcome, changed, scope, status?, error?, source?, login?} | O | once |
-| `applySkillSwitch` | options:{changes:[{change,kind,name,project?}]} (1–256 skill enable or disable changes; one action and scope) | [{name,receipt?:ExtensionReceipt,code?:string}] | O | once |
-| `invalidateHistory` | id | null | O | once |
-| `createSession` | options:CreateSessionOptions (including optional child creation below) | AgentSession | O | once |
-| `renameSession` | id, options:{title} | SessionRenameOutcome | O | once |
-| `sendMessage` | id, options:SendMessageOptions | SendMessageResult | R | once |
-| `sendActiveMessage` | id, options:ActiveOptions | ControlResult | O | once |
-| `stopSession` | id, inputId? | ControlResult | R | once |
-| `cancelTurn` | id, inputId?, inputMessageId? (required with `cancelByInput`) | ControlResult or `{sessionId, inputMessageId, cancelled}` | O | once |
-| `stopTurn` | id | ControlResult (turn cancellation alias) | O | once |
-| `detach` | id | ControlResult | O | once |
-| `terminate` | id | ControlResult | O | once |
-| `archiveSession` | id | ControlResult | O | once |
-| `unarchiveSession` | id | ControlResult | O | once |
-| `compactSession` | id, options:CompactSessionOptions | ControlResult | O | once |
-| `recover` | id, message? | ControlResult | O | once |
-| `forkSession` | id, message? | ControlResult | O | once |
-| `resumeSession` | id | {ok:boolean,error?,notSubmitted?:boolean,nonRetryable?:boolean,admitted?:boolean,quotaBlock?} | O | once |
-| `respondPermission` | id, permissionId, response:allow/deny, remember?:boolean | {ok:boolean,error?} | R | once |
-| `setPermissions` | id, options:SetPermissionsOptions | {ok:boolean,error?} | R | once |
-| `setServiceTier` | id, tier:normal/fast | SessionServiceTierResult | O | once |
-| `changeModel` | id, model | ControlResult | O | once |
-| `setSessionPinned` | id, pinned:boolean | ControlResult | O | once |
-| `subscribeEvents` | — | null | O | local |
-| `pollEvents` | — | {events:HarnessEvent[],dropped:number} | O | once |
-| `listProjects` | — | project array | O | read |
-| `createSessionWithOptions` | options:CreateSessionOptions | AgentSession | O | once |
-| `getQueuedContinuationState` | id | AgentSession? | O | read |
+| Method | Params | Result | TS | Semantics | MCP tool |
+|---|---|---|---|---|---|
+| `init` | — | null | R | local | `ahap_init` |
+| `isReady` | — | boolean | O | read | `ahap_is_ready` |
+| `getExecutionProfile` | — | string dictionary | O | read | `ahap_get_execution_profile` |
+| `readCompletionState` | id | CodexTurnState? | O | read | `ahap_read_completion_state` |
+| `observeTurn` | id, turnId?, lastMessageId? | ObserveTurnResult | O | read | `ahap_observe_turn` |
+| `validateTurnModel` | model | null | O | read | `ahap_validate_turn_model` |
+| `listSessions` | options?:ListSessionsOptions | AgentSession[] | R | read | `ahap_list_sessions` |
+| `listActiveSessions` | — | AgentSession[] | O | read | `ahap_list_active_sessions` |
+| `getSessionSnapshotReceipt` | — | SessionSnapshotReceipt | O | read | `ahap_get_session_snapshot_receipt` |
+| `findNamedSessions` | name, cwd | AgentSession[] | O | read | `ahap_find_named_sessions` |
+| `getSession` | id, options?:{includeMetrics?:boolean, includeLimit?:boolean, attachmentDeliveryOnly?:boolean} | AgentSession? (Claude Web: meta.limit on request); SessionAttachmentMetadata only with the opt-in attachment option | R | read | `ahap_get_session` |
+| `getNativeWorkspaceDirectory` | id | {hostId,harness,sessionId,cwd}? | O | read | `ahap_get_native_workspace_directory` |
+| `getParent` | id | AgentSession? | O | read | `ahap_get_parent` |
+| `listChildren` | id | AgentSession[] | O | read | `ahap_list_children` |
+| `getCoordinationActiveTurnId` | id | string? | O | read | `ahap_get_coordination_active_turn_id` |
+| `getCoordinationMessageAdmission` | id, inputId | MessageAdmissionResult | O | read | `ahap_get_coordination_message_admission` |
+| `getMessageAdmission` | id, inputId, cwd? | MessageAdmissionResult | O | read | `ahap_get_message_admission` |
+| `getPermissionState` | id | HarnessPermissionState? | O | read | `ahap_get_permission_state` |
+| `getSessionSettings` | id | NativeSessionSettings | O | read | `ahap_get_session_settings` |
+| `getServiceTier` | id | SessionServiceTierState | O | read | `ahap_get_service_tier` |
+| `getTranscript` | id | string? | O | read | `ahap_get_transcript` |
+| `getRawTranscript` | id | {bytes_base64,complete:boolean,source,timestampCoverage,limitations?}? | O | read | `ahap_get_raw_transcript` |
+| `getCodexHistoryPage` | id, limit:number, cursor? | CodexHistoryPage? | O | read | `ahap_get_codex_history_page` |
+| `getSessionMessages` | id, limit?:number, recoverInputId? (Claude) | SessionMessageView[]? | O | read | `ahap_get_messages` |
+| `getArchiveObservation` | id | {messages: SessionMessageView[], index_observations: {id,metadata}[]} | O | read | `ahap_get_archive_observation` |
+| `listHistory` | options:{ids,fromMs,toMs,after?:{id:number}} | {entries:{id,atMs,role,text}[],read:id[],pending:id[],next?:{id:number}}: what the sessions said and which tools they called in the span; `pending` ones are ready on a later call, and `next` counts the entries already given of a session that goes on, to be passed back in `after` | O | read | `ahap_list_history` |
+| `getSessionMessagesPage` | id, limit?:number | SessionMessageHistoryPage? | O | read | `ahap_get_session_messages_page` |
+| `getFirstUserMessage` | id | SessionMessageView? | O | read | `ahap_get_first_user_message` |
+| `getNativeMessageLinkage` | id | {latestUserId?,finalAssistantId?,finalAssistantNativeParentMessageId?}? | O | read | `ahap_get_native_message_linkage` |
+| `readModelCatalog` | forceRefresh?:boolean | ModelObservation | O | read | `ahap_read_model_catalog` |
+| `listModels` | — | string[] | O | read | `ahap_list_models` |
+| `listExtensions` | options?:{kind?, cwd?} (kind is mcp or skill, cwd an absolute directory) | Extension[] | O | read | `ahap_list_extensions` |
+| `applyExtension` | options:{change, kind, name, project?, server?, content?, force?} (change is add, remove, enable or disable; server is a remote `{url, headers?}` or a local `{command, environment?, cwd?}`; content is SKILL.md) | ExtensionReceipt {outcome, changed, scope, status?, error?, source?, login?} | O | once | `ahap_apply_extension` |
+| `applySkillSwitch` | options:{changes:[{change,kind,name,project?}]} (1–256 skill enable or disable changes; one action and scope) | [{name,receipt?:ExtensionReceipt,code?:string}] | O | once | `ahap_apply_skill_switch` |
+| `invalidateHistory` | id | null | O | once | `ahap_invalidate_history` |
+| `createSession` | options:CreateSessionOptions (including optional child creation below) | AgentSession | O | once | `ahap_create_session` |
+| `renameSession` | id, options:{title} | SessionRenameOutcome | O | once | `ahap_rename_session` |
+| `sendMessage` | id, options:SendMessageOptions | SendMessageResult | R | once | `ahap_send_message` |
+| `sendActiveMessage` | id, options:ActiveOptions | ControlResult | O | once | `ahap_send_active_message` |
+| `stopSession` | id, inputId? | ControlResult | R | once | `ahap_stop_session` |
+| `cancelTurn` | id, inputId?, inputMessageId? (required with `cancelByInput`) | ControlResult or `{sessionId, inputMessageId, cancelled}` | O | once | `ahap_cancel_turn` |
+| `stopTurn` | id | ControlResult (turn cancellation alias) | O | once | `ahap_stop_turn` |
+| `detach` | id | ControlResult | O | once | `ahap_detach` |
+| `terminate` | id | ControlResult | O | once | `ahap_terminate` |
+| `archiveSession` | id | ControlResult | O | once | `ahap_archive_session` |
+| `unarchiveSession` | id | ControlResult | O | once | `ahap_unarchive_session` |
+| `compactSession` | id, options:CompactSessionOptions | ControlResult | O | once | `ahap_compact_session` |
+| `recover` | id, message? | ControlResult | O | once | `ahap_recover` |
+| `forkSession` | id, message? | ControlResult | O | once | `ahap_fork_session` |
+| `resumeSession` | id | {ok:boolean,error?,notSubmitted?:boolean,nonRetryable?:boolean,admitted?:boolean,quotaBlock?} | O | once | `ahap_resume_session` |
+| `respondPermission` | id, permissionId, response:allow/deny, remember?:boolean | {ok:boolean,error?} | R | once | `ahap_respond_permission` |
+| `setPermissions` | id, options:SetPermissionsOptions | {ok:boolean,error?} | R | once | `ahap_set_permissions` |
+| `setServiceTier` | id, tier:normal/fast | SessionServiceTierResult | O | once | `ahap_set_service_tier` |
+| `changeModel` | id, model | ControlResult | O | once | `ahap_change_model` |
+| `setSessionPinned` | id, pinned:boolean | ControlResult | O | once | `ahap_set_session_pinned` |
+| `subscribeEvents` | — | null | O | local | `ahap_subscribe_events` |
+| `pollEvents` | — | {events:HarnessEvent[],dropped:number} | O | once | `ahap_poll_events` |
+| `listProjects` | — | project array | O | read | `ahap_list_projects` |
+| `createSessionWithOptions` | options:CreateSessionOptions | AgentSession | O | once | `ahap_create_session_with_options` |
+| `getQueuedContinuationState` | id | AgentSession? | O | read | `ahap_get_queued_continuation_state` |
 
 `getArchiveObservation` is optional and returns an empty message envelope when
 there is no retained observation. It is not a request to fetch a chat:
@@ -374,24 +456,24 @@ active. It does not declare support for answering forms.
 
 ## Events (notifications)
 
-The adapter emits these as JSON-RPC notifications with `method:"event"`.
+The legacy push form emits these as JSON-RPC notifications with `method:"event"`.
 The supervisor wraps each into a `HarnessEvent` and fans out to every
 listener (supervisor, permission-control notice-bridge, UI event bus).
 
-| `params.kind` | Meaning |
-|---|---|
-| `session.created` | A new native session appeared. |
-| `session.updated` | A session's metadata changed. |
-| `session.deleted` | A session is gone. |
-| `turn.started` | A model turn started. |
-| `turn.completed` | A model turn finished. |
-| `turn.failed` | A model turn failed. |
-| `message.updated` | A message was appended or edited. |
-| `permission.requested` | The harness is asking the user to allow an action. |
-| `permission.resolved` | A permission request was answered. |
-| `model.changed` | The chat's model was changed. |
-| `process.connected` | Adapter successfully connected to its backend. |
-| `process.disconnected` | Adapter lost its backend. |
+| `params.kind` | Meaning | MCP tool (entry in `structuredContent.events`) |
+|---|---|---|
+| `session.created` | A new native session appeared. | `ahap_poll_events` |
+| `session.updated` | A session's metadata changed. | `ahap_poll_events` |
+| `session.deleted` | A session is gone. | `ahap_poll_events` |
+| `turn.started` | A model turn started. | `ahap_poll_events` |
+| `turn.completed` | A model turn finished. | `ahap_poll_events` |
+| `turn.failed` | A model turn failed. | `ahap_poll_events` |
+| `message.updated` | A message was appended or edited. | `ahap_poll_events` |
+| `permission.requested` | The harness is asking the user to allow an action. | `ahap_poll_events` |
+| `permission.resolved` | A permission request was answered. | `ahap_poll_events` |
+| `model.changed` | The chat's model was changed. | `ahap_poll_events` |
+| `process.connected` | Adapter successfully connected to its backend. | `ahap_poll_events` |
+| `process.disconnected` | Adapter lost its backend. | `ahap_poll_events` |
 
 Notifications carry `params: HarnessEvent` with required `kind` and `harness`,
 optional strings `sessionId`, `at`, `nativeType`, `messageId`, `permissionId`,
@@ -400,15 +482,22 @@ optional `status: AgentStatus`, `completionState: CodexTurnState` and optional
 
 ## Error codes
 
-| Code | Meaning |
-|---|---|
-| `-32700` | Parse error (bad JSON). |
-| `-32600` | Invalid request. |
-| `-32601` | Method not implemented (the adapter declared it unsupported). |
-| `-32602` | Invalid params. |
-| `-32603` | Internal adapter error. |
-| `-32000` | Adapter-specific business error (see `error.data`). |
-| `-32001` | Result exceeds frame budget. Reduce read page size; a mutation may already have happened. |
+| Legacy code | Meaning | MCP representation |
+|---|---|---|
+| `-32700` | Parse error. | Same JSON-RPC code. |
+| `-32600` | Invalid request. | Same code for malformed envelopes; after routing, AHAP phase errors are tool errors. |
+| `-32601` | Method not implemented. | Same code for unknown MCP RPC; unknown/unsupported tool is `-32602`. |
+| `-32602` | Invalid params. | MCP envelope error for malformed `tools/call` or mismatched AHAP describe; tool argument validation after routing is a tool error. |
+| `-32603` | Internal adapter error. | MCP protocol failure or tool error when the adapter was invoked. |
+| `-32000` | Adapter-specific business error. | MCP complete result with `isError: true`, human-readable text and original code/message/data in `_meta["com.github.megamen32.agent-herder/ahapError"]`; no legacy MCP JSON-RPC code. |
+| `-32001` | Result exceeds frame budget; the effect may have happened. | Same tool-error metadata convention. Reduce read pages; reconcile mutations. |
+| — | Unsupported MCP protocol version. | MCP `-32022`, with the supported protocol versions, independent of AHAP version. |
+
+For a routed tool error, the metadata preserves the original AHAP code,
+message and data; unstructured errors and missing receipts never authorize
+a retry. In particular retain `outcome`, `retryable`, `notSubmitted`,
+`admitted`, `nonRetryable`, quota diagnostics, native IDs and the exact
+scope of the call.
 
 `error` has integer `code`, string `message` and optional JSON `data`.
 `data:{method:"sendMessage",outcome:"unknown",retryable:false}` requires

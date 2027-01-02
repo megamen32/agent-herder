@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub mod connection;
+pub mod mcp_stdio;
 pub(crate) mod manifest;
 mod decode;
 pub mod stdio;

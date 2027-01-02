@@ -104,6 +104,13 @@ impl Connection {
         }
     }
 
+    pub(crate) fn mcp(profile: &Profile<'_>) -> Self {
+        Self {
+            phase: profile.advance(Phase::New, &Action::Initialized(Value::Null), true),
+            events: Events::new(Delivery::Poll),
+        }
+    }
+
     // Only the native Claude worker uses the separate private owner stream.
     // The ordinary profile decoder never accepts its private methods.
     pub(crate) fn private_owner_ready(&self)->bool {
@@ -126,6 +133,14 @@ impl Connection {
             Input::Request(line) => line,
         };
         let (id, action) = profile.dispatch(self.phase, &line);
+        self.action(profile, id, action)
+    }
+
+    pub(crate) fn request(&mut self, profile: &Profile<'_>, id: Value, method: &str, args: Value) -> Step {
+        self.action(profile, id, profile.route(self.phase, method, args))
+    }
+
+    fn action(&mut self, profile: &Profile<'_>, id: Value, action: Result<Action, Fault>) -> Step {
         let result = match action {
             Err(e) => Err(e),
             Ok(a @ Action::Initialized(_)) => {

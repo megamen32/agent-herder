@@ -1,3 +1,6 @@
+#[path = "ahap_opencode_lifecycle/mcp.rs"]
+mod mcp;
+
 // Reuse the native stdio fixture without depending on the launcher suite's CI filters.
 #[cfg(target_os = "linux")]
 #[path = "support/fixture_root.rs"]
