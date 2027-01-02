@@ -1,33 +1,12 @@
 use super::*;
 
 #[test]
-fn reader_profile_table() {
-    use super::super::Reader;
-    use std::collections::BTreeMap;
-    let empty = BTreeMap::new();
-    let yaml = BTreeMap::from([("FAST_AGENT_HOME".into(), "/home/a".into())]);
-    let external = BTreeMap::from([("AHAP_HARNESS".into(), "worker".into())]);
-    let invalid = BTreeMap::from([("UNKNOWN".into(), "x".into())]);
-    for (reader, base, script, env, expected) in [
-        (Reader::Yaml, false, false, &yaml, true),
-        (Reader::Yaml, false, false, &empty, true),
-        (Reader::Yaml, false, false, &invalid, false),
-        (Reader::Yaml, true, false, &yaml, false),
-        (Reader::Yaml, false, true, &yaml, false),
-        (Reader::External, false, true, &external, true),
-        (Reader::External, false, false, &empty, true),
-        (
-            Reader::External,
-            false,
-            false,
-            &BTreeMap::from([("AHAP_HARNESS".into(), "".into())]),
-            false,
-        ),
-        (Reader::Mcp, false, false, &empty, true),
-        (Reader::None, false, false, &empty, true),
-    ] {
-        assert_eq!(reader_profile_valid(reader, base, script, env), expected);
-    }
+fn direct_args_table() {
+    assert!(direct_args_valid(&[]));
+    assert!(direct_args_valid(&["two words".into()]));
+    assert!(!direct_args_valid(&["bad\0arg".into()]));
+    assert!(!direct_args_valid(&vec![String::new(); 65]));
+    assert!(!direct_args_valid(&["a".repeat(4097)]));
 }
 
 #[test]
@@ -234,22 +213,6 @@ fn codex_environment_read_gate_table() {
         (false, true, false),
     ] {
         assert_eq!(should_read_codex_thread_id(stdio, caller), expected);
-    }
-}
-
-#[test]
-fn reader_trusted_executable_table() {
-    use super::super::Reader;
-    for (reader, expected) in [
-        (Reader::None, false),
-        (Reader::Archive, false),
-        (Reader::Yaml, false),
-        (Reader::Store, false),
-        (Reader::Mcp, true),
-        (Reader::Acp, true),
-        (Reader::External, true),
-    ] {
-        assert_eq!(reader_requires_trusted_executable(reader), expected);
     }
 }
 

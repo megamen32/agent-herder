@@ -56,7 +56,15 @@ fn resumed_plan_is_recoverable_after_claim_owner_stops_before_snapshot() {
         assert_eq!(next.state, JobState::Running);
         assert_eq!(next.status_message.as_deref(), Some("workflow running"));
         assert_eq!(next.result, claimed.result);
-        assert_eq!(next.metadata, claimed.metadata);
+        // The resume receipt is the only new metadata; the saved plan and
+        // all metadata that existed before the interruption must survive.
+        let mut metadata = next.metadata.unwrap();
+        let receipt = metadata
+            .as_object_mut()
+            .unwrap()
+            .remove(crate::application::automation_jobs::WORKFLOW_OWNER_RECOVERY);
+        assert_eq!(receipt, Some(json!(recovered.updated_at_ms)));
+        assert_eq!(Some(metadata), claimed.metadata);
     });
     drop(second);
 }
