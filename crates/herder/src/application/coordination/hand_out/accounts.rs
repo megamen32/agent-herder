@@ -155,6 +155,38 @@ fn current<'a>(
     items
 }
 
+/// A review remains a blocked task, not a held worker. Recover its reservation
+/// from the workflow's pending effects, which span claim, evidence and asks.
+/// One review may have several effects pending (for example, two GitHub reads).
+#[cfg(any(unix, test))]
+fn pending_reviews<'a>(run_id: &str, run: &'a Value) -> BTreeMap<(&'a str, &'a str), Vec<&'a str>> {
+    let owner = format!("{}{run_id}", super::super::channel::blocked::REVIEWER);
+    let mut reviews: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for call in run["pending"].as_array().into_iter().flatten() {
+        let marker = &call["args"]["blocked_review_dispatch"];
+        let (Some(topic), Some(id)) = (marker["topic"].as_str(), marker["id"].as_str()) else {
+            continue;
+        };
+        if marker["reviewer"] != owner.as_str() {
+            continue;
+        }
+        let models = reviews.entry((topic, id)).or_default();
+        for model in marker["models"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        if call["kind"] == "agent.ask"
+            && let Some(key) = call["key"].as_str()
+            && let Some(model) = run["dispatch"][key]["model"].as_str()
+            && !models.contains(&model)
+        {
+            models.push(model);
+        }
+    }
+    reviews
+}
+
 fn key(id: &str) -> String {
     id.trim().to_lowercase()
 }
@@ -254,6 +286,13 @@ impl Slots {
         if slots.left.is_empty() && slots.pace.is_none() {
             return Ok(slots);
         }
+        for job in live.iter().filter(|job| job.kind == "workflow" && !job.state.terminal()) {
+            if let Some(run) = &job.result {
+                for models in pending_reviews(&job.id, run).values() {
+                    slots.reserve_review(models);
+                }
+            }
+        }
         let mut channels = BTreeMap::new();
         for ((topic, id), ask) in asks.into_iter().filter(|(_, ask)| !ask.answered) {
             let Some(path) = store.topic_path(topic) else {
@@ -320,6 +359,25 @@ impl Slots {
         if self.by_member(route) { self.member_room -= 1; return; }
         let first = route.iter().find(|place| place.members.is_empty());
         self.charge(first.map(|place| place.model.as_deref().unwrap_or(&place.instance)));
+    }
+
+    /// Reserve each account reachable by the review once. A fallback is then
+    /// already accounted for when another hand-out overlaps the first.
+    pub(super) fn take_review(&mut self, route: &[Place]) {
+        let models: Vec<_> = route.iter().map(|place| place.model.as_deref().unwrap_or(&place.instance)).collect();
+        self.reserve_review(&models);
+    }
+
+    fn reserve_review(&mut self, models: &[&str]) {
+        if let (Some(pace), Some(&first)) = (&mut self.pace, models.first()) {
+            pace.charge(first, keys(&self.limits, Some(first)));
+        }
+        let accounts: BTreeSet<_> = models.iter().flat_map(|model| keys(&self.limits, Some(*model))).collect();
+        for account in accounts {
+            if let Some(left) = self.left.get_mut(account) {
+                *left = left.saturating_sub(1);
+            }
+        }
     }
 
     fn charge(&mut self, model: Option<&str>) {
@@ -562,6 +620,39 @@ mod tests {
             let slots = Slots { limits, now, ..Slots::default() };
             assert_eq!(slots.fitting(places(&route), false), wanted.map(|w| places(&w)), "{name}");
         }
+    }
+
+    #[test]
+    fn overlapping_hand_out_counts_a_pending_review_once_per_account() {
+        let route = places(&["p/main", "p/fallback", "q/fallback"]);
+        let limits = json!({
+            "p/main":{"accounts":{"p":{}}},
+            "p/fallback":{"accounts":{"p":{}}},
+            "q/fallback":{"accounts":{"q":{}}},
+        });
+        let empty = || Slots { limits: limits.clone(), left: BTreeMap::from([("p".into(), 1), ("q".into(), 2)]), ..Slots::default() };
+        let mut fresh = empty();
+        fresh.take_review(&route);
+        assert_eq!(fresh.left, BTreeMap::from([("p".into(), 0), ("q".into(), 1)]));
+
+        let marked = |key: &str, kind: &str| json!({"key": key, "kind": kind, "args":{
+            "blocked_review_dispatch":{"topic":"list","id":"blocked","reviewer":"herder-review-run","models":["p/main","p/fallback","q/fallback"]},
+        }});
+        for calls in [
+            vec![marked("one", "git"), marked("two", "git")],
+            vec![marked("ask", "agent.ask")],
+        ] {
+            let mut repeated = empty();
+            let run = json!({"pending":calls,"dispatch":{"ask":{"model":"q/fallback"}}});
+            for models in pending_reviews("run", &run).values() {
+                repeated.reserve_review(models);
+            }
+            assert_eq!(repeated.left, fresh.left);
+            assert!(repeated.fitting(places(&["p/main"]), false).is_none());
+            assert!(repeated.fitting(places(&["q/fallback"]), false).is_some());
+            assert!(pending_reviews("other-run", &run).is_empty());
+        }
+        assert!(pending_reviews("run", &json!({"pending":[],"dispatch":{"ask":{"model":"q/fallback"}}})).is_empty());
     }
 
     fn places(names: &[&str]) -> Vec<Place> {

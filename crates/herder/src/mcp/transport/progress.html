@@ -143,7 +143,7 @@ function itemLabel(t) {
   return { ...(t.title ? { title, what: "" } : { what: title }), detail };
 }
 const blockedText = t => ({
-  follower: "Разбирает агент, который следит за делом. С вас ничего не нужно.",
+  handOut: "Herder разбирает, что делать дальше. С вас ничего не нужно.", follower: "Разбирает агент, который следит за делом. С вас ничего не нужно.",
   planner: "Разбирает планировщик направления. С вас ничего не нужно.",
   coordinator: "Разбирает координатор проекта. С вас ничего не нужно.",
 })[t.blockedHandler?.kind] || "";
@@ -174,7 +174,7 @@ function view(tasks, waiting, running, failed, now, project) {
     if (t.standing === "closed") continue;
     if (t.answered?.text && now - Date.parse(t.at) < 864e5) out.answered.push({ ...row(t), question: t.answered.text, options: arr(t.answered.options), answer: t.answered.answer, known: true });
     if (t.state === "blocked" && t.blockedHandler) {
-      const item = { ...row(t), note: "", plain: true };
+      const item = { ...row(t), age: ago(now - Date.parse(t.blockedSince ?? t.at)), note: "", plain: true };
       if (t.blockedHandler.kind === "owner" && t.question?.text) out.asks.push({ ...item, question: t.question.text, options: arr(t.question.options) });
       else out.stuck.push({ ...item, why: blockedText(t) });
       continue;

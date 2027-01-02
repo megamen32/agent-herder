@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 
 mod accounts;
+mod quota;
+#[cfg(unix)]
+pub(super) mod blocked;
 mod ladder;
 mod pace;
 mod route;
@@ -391,15 +394,14 @@ pub struct Change {
     pub tries: Option<u32>,
 }
 
-/// So many runs without a result before the author has to decide. Until then a fresh worker gets it:
-/// every letter wakes a paid chat, and an author who only coordinates can do nothing but free it again.
+/// So many runs without a result before a blocked review. Until then a fresh worker gets it.
 const RUNS: u32 = 3;
 /// A worker that gave no answer may still be at it; nobody else is sent before this.
 const LOST_PAUSE_MS: i64 = 30 * 60_000;
 /// No place compiled the draft; it is tried again after this.
 const NO_BUILDS_PAUSE_MS: i64 = 6 * 3_600_000;
 
-/// Closed, given to stronger models or a fresh worker, and after `RUNS` back to whoever filed it.
+/// Closed, given to stronger models or a fresh worker, and after `RUNS` queued for blocked review.
 pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
     let result = &answer.result;
     let stronger = match task.size {
@@ -415,8 +417,9 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         Change { state, size: None, assignee: Some(to), note: format!("{note} (run {tries} of {RUNS} without a result): {result}"), due, tries: Some(tries) }
     };
     let free = |note| Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note, due: None, tries: None };
-    let due = answer.until.and_then(time);
-    match (answer.outcome, stronger) {
+    let quota = quota::ended(answer);
+    let due = quota.then(|| answer.until.unwrap_or(now_ms.saturating_add(15 * 60_000))).and_then(time);
+    match (if quota { Ended::Quota } else { answer.outcome }, stronger) {
         (Ended::Done, _) => Change { state: GoalState::Done, size: None, assignee: None, note: result.clone(), due: None, tries: None },
         (Ended::NotDone, Some(size)) => Change { state: GoalState::Open, size: Some(size), assignee: None, note: format!("Not finished: {result}"), due: None, tries: None },
         (Ended::NotDone, None) => again("Not finished by the strongest models", None),
@@ -427,7 +430,7 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}"), due: None, tries: None },
         (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}"), due: None, tries: None },
         // Nobody holds it: with a `due` and no word about the assignee it would stay with the worker.
-        (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("No model had quota until {}: {result}", due.as_deref().unwrap_or("an unknown time")), due, tries: None },
+        (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("The route ended at a model quota limit. Look again at {}: {result}", due.as_deref().unwrap_or("an unknown time")), due, tries: None },
     }
 }
 
@@ -770,9 +773,9 @@ mod tests {
         }
     }
 
-    /// 30.12: an item went back to its author by letter four times, each time after the author had freed it.
+    /// Work gets fresh attempts before the item is blocked and reviewed.
     #[test]
-    fn an_item_goes_to_fresh_workers_before_its_author_hears_of_it() {
+    fn an_item_goes_to_fresh_workers_before_blocked_review() {
         let answer = |outcome| Answer { outcome, result: "why".into(), again: 0, gpt_refused: false, until: None };
         for outcome in [Ended::Lost, Ended::NotDone, Ended::Broken] {
             for (tries, state, assignee, next) in [

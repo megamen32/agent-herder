@@ -565,6 +565,8 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
   for (const letter of list.letters ?? []) {
     try { await herder("mailbox_post", { ...letter, tag: "important" }); } catch (_) { /* the next run writes it */ }
   }
+  const reviewing = Promise.all((list.reviews ?? []).map((start: any) =>
+    herder("review_blocked_item", start)));
   const started = Promise.all(list.start.map((start: any) => work(start.topic, start)));
   for (const item of list.held ?? []) {
     try {
@@ -573,7 +575,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
     } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }
-  const results = await started;
+  const [results] = await Promise.all([started, reviewing]);
   try { await reviewExports(freshExports); } catch (error) { await log(`dot review failed: ${String(error).slice(0, 180)}`); }
   return results;
 }

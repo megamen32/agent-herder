@@ -217,12 +217,26 @@ fn apply(channel: &mut Channel, entry: Entry) -> bool {
             };
             record_goal(channel, key, goal);
         }
-        Entry::Task(line) => {
+        Entry::Task(mut line) => {
             let key = task_key(&line.id);
-            let Some(task) = next_task(channel.tasks.get(&key), line) else {
+            let current = channel.tasks.get(&key);
+            let split = std::mem::take(&mut line.split);
+            if !split.is_empty() && current.is_none_or(|task| task.goal.state != super::GoalState::Blocked) {
+                return false;
+            }
+            let Some(task) = next_task(current, line) else {
                 return false;
             };
+            let children = split.into_iter().map(|line| {
+                let key = task_key(&line.id);
+                if channel.tasks.contains_key(&key) { return None; }
+                Some((key, next_task(None, line)?))
+            }).collect::<Option<Vec<_>>>();
+            let Some(children) = children else { return false; };
             super::tree::record(channel, key, task);
+            for (key, child) in children {
+                super::tree::record(channel, key, child);
+            }
         }
         Entry::Join(member) => {
             let slot = channel

@@ -189,7 +189,6 @@ pub fn due_lines(channel: &Channel, topic: &str, clock: &Clock<'_>) -> Vec<Strin
     let mut asked = Vec::new();
     for (key, task) in &channel.tasks {
         if task.goal.state == GoalState::Blocked {
-            letters.extend(super::blocked::letter(channel, topic, task, clock.now_ms));
             continue;
         }
         if super::remind::come(task, clock.now_ms) && !super::tree::cancelled(channel, task) {

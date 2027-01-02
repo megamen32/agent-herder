@@ -12,10 +12,10 @@ pub fn annotate(channel: &Channel, task: &Task, now_ms: i64, value: &mut Value) 
     if !path.is_empty() {
         value["path"] = json!(path);
     }
-    if let Some(topic) = value["topic"].as_str()
-        && let Some(handler) = super::channel::blocked::handler(channel, topic, task, now_ms)
-    {
-        value["blockedHandler"] = json!(handler);
+    if task.goal.state == super::channel::GoalState::Blocked {
+        let kind = if super::channel::blocked::owner_question(task) { "owner" } else { "handOut" };
+        value["blockedHandler"] = json!({"kind": kind});
+        value["blockedSince"] = json!(task.blocked_since);
     }
     if tree::branch(channel, task) {
         let need = tree::need(channel, task, now_ms);

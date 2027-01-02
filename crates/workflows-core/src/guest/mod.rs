@@ -41,6 +41,9 @@ pub struct ReplayInput<'a> {
     pub tool_owners: &'a [&'a str],
 }
 
+/// Pure expansion of a host-specific operation into ordinary journaled effects.
+pub type CompositeCall = fn(&mut crate::reducer::ReplayState, &str, &str, &Value) -> Option<Value>;
+
 /// Everything the host may hook into one replay. The default runs without limits.
 #[derive(Default)]
 pub struct ReplayControls {
@@ -48,6 +51,7 @@ pub struct ReplayControls {
     /// CPU milliseconds already used and the shared limit (`u64::MAX`: none).
     pub cpu: Option<(u64, Arc<AtomicU64>)>,
     pub native_loader: Option<ReplayLoader>,
+    pub composite_call: Option<CompositeCall>,
     /// Host tests only: exposed to the program as `__testGate()`.
     pub synchronous_test_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
