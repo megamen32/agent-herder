@@ -74,7 +74,13 @@ pub(super) fn update(
         .open(path.with_extension("json.lock"))
         .map_err(|_| Failure::Unavailable)?;
     lock.lock().map_err(|_| Failure::Unavailable)?;
-    let next = change(load(path)?.file)?;
+    let previous = load(path)?.file;
+    let previous_minutes = previous.recover_within_minutes;
+    let next = change(previous)?;
+    let now_ms = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| u64::try_from(time.as_millis()).unwrap_or(u64::MAX));
+    let next = model::preserve_recovery_cutoff(next, previous_minutes, now_ms);
     let mut bytes = serde_json::to_vec_pretty(&next).map_err(|_| Failure::Unavailable)?;
     bytes.push(b'\n');
     write_atomic(path, &bytes).map_err(|_| Failure::Unavailable)?;

@@ -84,6 +84,28 @@ fn parse_file_overlays_defaults_and_forces_version_8() {
     );
 }
 #[test]
+fn live_recovery_window_changes_keep_the_inclusive_cutoff() {
+    const MINUTE: u64 = 60_000;
+    for (previous, next, prior_cutoff, time, expected) in [
+        (60, 90, None, 100, Some(40)),
+        (90, 30, Some(40), 120, Some(90)),
+        (30, 240, Some(90), 119, Some(90)), // a backward clock cannot reopen older work
+        (60, 60, Some(40), 120, Some(40)),  // unrelated/repeated edits don't move it
+        (60, 90, None, 10, None),          // no effective cutoff before the epoch
+    ] {
+        let mut settings = file();
+        settings.recover_within_minutes = next;
+        settings.recovery_not_before_ms = prior_cutoff.map(|minutes| minutes * MINUTE);
+        let changed = preserve_recovery_cutoff(settings, previous, time * MINUTE);
+        let saved = serde_json::to_value(changed).unwrap();
+        assert_eq!(
+            parse_file(&no_env, &saved).unwrap().recovery_not_before_ms,
+            expected.map(|minutes| minutes * MINUTE)
+        );
+    }
+}
+
+#[test]
 fn recovery_age_limit_is_an_hour_until_the_owner_changes_it() {
     let old_file = json!({"version": 8, "enabled": true, "sessions": []});
     let saved = parse_file(&no_env, &old_file).expect("parses");

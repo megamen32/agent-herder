@@ -13,6 +13,8 @@ pub(super) struct Autostart {
     #[serde(default = "recover_within_minutes_by_default")]
     recover_within_minutes: u64,
     #[serde(default)]
+    recovery_not_before_ms: Option<u64>,
+    #[serde(default)]
     wait_for_quota: bool,
     #[serde(default)]
     fallback_for_quota: bool,
@@ -109,6 +111,9 @@ impl Autostart {
     ) -> bool {
         self.enabled(harness, id)
             && now_ms.is_some_and(|now| boundary.worked_within(self.recover_within_minutes, now))
+            && self.recovery_not_before_ms.is_none_or(|cutoff| {
+                boundary.last_work_at_ms.is_some_and(|work| work >= cutoff)
+            })
             && boundary
                 .ancestors
                 .iter()
@@ -162,16 +167,37 @@ pub(super) fn quota_policy(profile: &RecoveryProfile, harness: &str) -> QuotaPol
 
 #[cfg(test)]
 #[test]
-fn chatgpt_boundaries_obey_the_configured_age_limit() {
-    let settings: Autostart = serde_json::from_value(serde_json::json!({"version":8,"enabled":true,"recoverWithinMinutes":60,"sessions":[]})).unwrap();
-    let now = 10 * 60 * 60_000u64;
-    for (age, expected) in [(60 * 60_000, true), (60 * 60_000 + 1, false)] {
-        let started = now - age;
-        let boundary = RecoveryBoundary {
-            turn_id:"failed-turn".into(), input_item_id:"input".into(), cwd:"/fixture".into(),
-            provider:"chatgpt".into(), model:None, started_at_ms:started,
-            last_work_at_ms:Some(started), failure:RecoveryFailure::Retryable, ancestors:vec![],
-        };
-        assert_eq!(settings.admits("chatgpt","chatgpt::fixture",&boundary,Some(now)),expected);
+fn recovery_respects_the_hour_and_does_not_revive_old_work_after_a_live_edit() {
+    const MINUTE: u64 = 60_000;
+    let edited_at = 100 * MINUTE;
+    for (window, cutoff, now, work, expected) in [
+        (60, None, edited_at, Some(edited_at - 59 * MINUTE), true),
+        (60, None, edited_at, Some(edited_at - 60 * MINUTE), true),
+        (60, None, edited_at, Some(edited_at - 60 * MINUTE - 1), false),
+        (90, Some(40 * MINUTE), edited_at + 1, Some(40 * MINUTE - 1), false),
+        (90, Some(40 * MINUTE), edited_at + 1, Some(40 * MINUTE), true),
+        (90, Some(40 * MINUTE), edited_at + 1, Some(edited_at), true),
+        (90, Some(40 * MINUTE), 131 * MINUTE, Some(40 * MINUTE), false),
+        (90, Some(40 * MINUTE), edited_at + 1, None, false),
+    ] {
+        let settings: Autostart = serde_json::from_value(serde_json::json!({
+            "version": 8, "enabled": true, "recoverWithinMinutes": window,
+            "recoveryNotBeforeMs": cutoff, "sessions": []
+        }))
+        .unwrap();
+        for harness in ["chatgpt", "opencode"] {
+            let boundary = RecoveryBoundary {
+                turn_id: "failed-turn".into(),
+                input_item_id: "input".into(),
+                cwd: "/fixture".into(),
+                provider: harness.into(),
+                model: None,
+                started_at_ms: 0,
+                last_work_at_ms: work,
+                failure: RecoveryFailure::Retryable,
+                ancestors: vec![],
+            };
+            assert_eq!(settings.admits(harness, "fixture", &boundary, Some(now)), expected);
+        }
     }
 }
