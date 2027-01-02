@@ -36,4 +36,21 @@ For a different home, set `FAST_AGENT_HOME` on the job-cost reader as well. Use 
 
 On Linux, a detached helper owns one turn. Before publishing a stop or a completed result, it kills and reaps that turn's local CLI descendants, including commands that started their own process group or session. This cleanup does not stop jobs submitted to an external service or cover a `SIGKILL` of the helper itself.
 
+## GLM and MiniMax coding plans
+
+The same worker runs them. Each needs a model overlay in `<home>/model-overlays` named after the model herder asks for, with `/` written as `--`:
+
+```yaml
+name: minimax-coding-plan/MiniMax-M4
+provider: generic
+model: MiniMax-M4
+profile: minimaxai/minimax-m3   # without a known profile FastAgent has no code mode
+connection:
+  base_url: https://api.minimax.io/v1
+  auth: env
+  api_key_env: HERDER_MINIMAX_API_KEY
+```
+
+Point `FAST_AGENT_BIN` at a launcher that runs `exec python3 .../deploy/fast-agent/plan_keys.py /path/to/fast-agent "$@"`. It gives a run the key of the plan it asks for, from where OpenCode keeps it. The run's own commands can read that key, as they can read any key FastAgent itself uses. Usage is recorded under the plan's provider, so job costs count it on that plan. To let an account restriction of a project apply, add the instance and provider to `accountPlaces`. **Undo:** set `instance` of the place back in the worker settings.
+
 **Undo:** remove the places, let active turns finish or stop them, then unregister `fast-agent-local`. Keep both directories for recovery. For older native histories, select `kind: fast-agent-archive` on a separate read-only profile with `FAST_AGENT_HOME` pointing at the old home.

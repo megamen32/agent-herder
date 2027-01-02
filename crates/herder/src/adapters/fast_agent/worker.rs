@@ -124,6 +124,32 @@ fn resumed_trace_bills_only_new_calls() {
     );
 }
 
+/// The provider a run of this model spends: a coding plan by its own name.
+fn billed_to(spec: &str) -> &str {
+    match spec.split_once('/') {
+        _ if spec.starts_with("anthropic.") => "claude",
+        Some((provider, _)) if provider.contains("-coding-plan") => provider,
+        _ => "codex",
+    }
+}
+
+/// Usage on a plan other than GPT or Claude is billed to that plan's provider,
+/// as OpenCode names it, so limits and job costs go to the right account.
+#[test]
+fn a_coding_plan_keeps_its_own_provider_in_the_usage_record() {
+    let trace = json!({"agent":{"model_name":"generic.glm-5.4"},"steps":[{"source":"user"}],
+        "final_metrics":{"total_prompt_tokens":9,"total_cached_tokens":4,"total_completion_tokens":2}});
+    for (spec, provider) in [
+        ("zai-coding-plan-herder-glm-pro/glm-pro/glm-5.4", "zai-coding-plan-herder-glm-pro"),
+        ("minimax-coding-plan/MiniMax-M4", "minimax-coding-plan"),
+        ("opencodex/maha/gpt-6.2-sol-high", "codex"),
+    ] {
+        assert_eq!(usage(&trace, &Value::Null, spec).unwrap()["provider"], provider, "{spec}");
+    }
+    let record = usage(&trace, &Value::Null, "zai-coding-plan-herder-glm-pro/glm-pro/glm-5.4").unwrap();
+    assert_eq!(record["modelUsage"]["glm-5.4"]["inputTokens"], 5);
+}
+
 fn usage(trace: &Value, session: &Value, spec: &str) -> Option<Value> {
     let metrics = &trace["final_metrics"];
     let summary = &session["analysis"]["usage_summary"];
@@ -172,13 +198,9 @@ fn usage(trace: &Value, session: &Value, spec: &str) -> Option<Value> {
     let model = model.split('?').next()?;
     let model = model
         .split_once('.')
-        .filter(|(p, _)| matches!(*p, "anthropic" | "responses" | "openai"))
+        .filter(|(p, _)| matches!(*p, "anthropic" | "responses" | "openai" | "generic"))
         .map_or(model, |(_, m)| m);
-    let provider = if spec.starts_with("anthropic.") {
-        "claude"
-    } else {
-        "codex"
-    };
+    let provider = billed_to(spec);
     Some(
         json!({"type":"result","provider":provider,"calls":calls.max(1),"modelUsage":{(model):{"inputTokens":prompt.saturating_sub(cached),"cacheReadInputTokens":cached,"outputTokens":output}}}),
     )

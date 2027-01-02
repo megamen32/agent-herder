@@ -97,7 +97,8 @@ fn consume(c: &mut Cursor, v: &Value, start: i64) {
         if t < start || d == [0.; 5] {
             continue;
         }
-        let provider = if c.claude.worker && p["provider"] == "codex" { "codex" } else { "claude" };
+        // Only herder's own workers name a provider (FastAgent: codex or a coding plan).
+        let provider = p["provider"].as_str().filter(|_| c.claude.worker).unwrap_or("claude");
         let sum = c
             .days
             .entry(day)
@@ -292,4 +293,14 @@ fn fast_agent_turns_are_independent_usage_records() {
     let total = &c.days.values().next().unwrap()["codex/gpt-6.3-astra"];
     assert_eq!(total.calls, 4);
     assert_eq!(total.tokens, [14., 4., 6., 0.]);
+}
+
+#[test]
+fn a_worker_record_of_a_coding_plan_is_counted_on_that_plan() {
+    let mut c = Cursor::default();
+    c.claude.worker = true;
+    consume(&mut c, &json!({"type":"result","timestamp":"2026-12-28T00:00:00Z",
+        "provider":"zai-coding-plan-herder-glm-pro","calls":1,"modelUsage":{"glm-5.4":{"inputTokens":5}}}), 0);
+    let names: Vec<_> = c.days.values().next().unwrap().keys().cloned().collect();
+    assert_eq!(names, ["zai-coding-plan-herder-glm-pro/glm-5.4"]);
 }
