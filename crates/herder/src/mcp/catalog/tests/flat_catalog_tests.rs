@@ -11,6 +11,20 @@ use super::*;
     }
 
     #[test]
+    fn mailbox_tool_descriptions_restore_the_notice_instructions() {
+        let tools = discovery();
+        for (name, hints) in [
+            ("mailbox_read", ["help:true", "topic and me", "shown in the notice", "forgot"]),
+            ("mailbox_post", ["including ~code", "replyTo", "Answer <topic>#<number>:", "no tool call after it"]),
+        ] {
+            let tool = tools.iter().find(|tool| tool.name == name).expect(name);
+            for hint in hints {
+                assert!(tool.description.contains(hint), "{name}: missing {hint}");
+            }
+        }
+    }
+
+    #[test]
     fn claude_project_export_is_in_the_native_tool_contract() {
         let tool = discovery()
             .into_iter()

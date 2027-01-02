@@ -74,7 +74,7 @@ impl Scan {
                 .map(|wake| {
                     let session = canonical(&wake.session);
                     let taught = self.taught.values().any(|known| known.contains(&session));
-                    let reader = Reader { taught, way: way(channel, &wake.member) };
+                    let reader = Reader { taught, way: way(channel, &wake.member, &session) };
                     TopicWake { topic: topic.clone(), wake, reader }
                 })
                 .collect::<Vec<_>>()
@@ -85,13 +85,13 @@ impl Scan {
 
 /// The wakes that may start now, the longest waiting letter first, so that a
 /// busy topic does not keep another one out of a session they share. `busy`
-/// are the sessions that still take an earlier delivery.
+/// are the canonical sessions that still take an earlier delivery.
 pub fn startable(
     mut due: Vec<TopicWake>,
     busy: &HashSet<String>,
     may_try: impl Fn(&TopicWake) -> bool,
 ) -> Vec<TopicWake> {
-    due.retain(|due| may_try(due) && !busy.contains(&due.wake.session));
+    due.retain(|due| may_try(due) && !busy.contains(&canonical(&due.wake.session)));
     due.sort_by(|a, b| waits_since(a).cmp(&waits_since(b)));
     due
 }
@@ -248,8 +248,8 @@ mod tests {
             let wake = Wake { member: "m".into(), session: session.into(), up_to: 1, letters: vec![letter], lapsed: vec![], roles: vec![], waits: None, asks: vec![], finished: None };
             TopicWake { topic: topic.into(), wake, reader: Reader::default() }
         };
-        let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "2", "T0"), due("later", "3", "T0")];
-        let busy = HashSet::from(["2".to_owned()]);
+        let all = vec![due("a", "1", "T3"), due("b", "1", "T1"), due("c", "https://claude.ai/code/session_2", "T0"), due("later", "3", "T0")];
+        let busy = HashSet::from(["claude-web:session_2".to_owned()]);
         let started = startable(all, &busy, |due| due.topic != "later");
         assert_eq!(started, [due("b", "1", "T1"), due("a", "1", "T3")]);
     }
@@ -277,7 +277,10 @@ mod tests {
         }
         println!("{}\n=====\n{}", texts[0], texts[1]);
         assert_eq!(texts.iter().map(|text| text.contains("This how-to comes once")).collect::<Vec<_>>(), [true, false]);
-        assert!(texts[1].contains("> Up?") && !texts[1].contains("https://"), "{}", texts[1]);
+        assert!(texts[1].contains("> Up?"), "{}", texts[1]);
+        for dropped in ["https://", "mailbox_post", "Answer two#"] {
+            assert!(!texts[1].contains(dropped), "{dropped}: {}", texts[1]);
+        }
     }
 
     #[test]
