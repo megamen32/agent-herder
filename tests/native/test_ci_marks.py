@@ -24,6 +24,29 @@ size = "M"
 
 
 class PureTests(unittest.TestCase):
+    def test_touch_and_brief_lines_filter_marks_and_select_scope(self):
+        frozen = ci.Mark("frozen", "old", {"size": "S", "to": "new.py"},
+                         path="old.py", text="retire")
+        duplicate = ci.Mark("remove", "duplicate", {"size": "S", "to": "replacement.py"},
+                            path="legacy.py", text="retire")
+        duplicate_again = ci.Mark("remove", "duplicate", {"size": "S", "to": "replacement.py"},
+                                  path="legacy.py", text="retire")
+        invalid = ci.Mark("frozen", "bad", {"size": "S"}, path="bad.py", text="retire")
+        self.assertEqual(ci.touch_lines([frozen, invalid], "old.py"), [
+            "CI mark old: old.py is marked frozen; new work goes to new.py.",
+        ])
+        self.assertEqual(ci.touch_lines([frozen], "other.py"), [])
+        self.assertEqual(ci.touch_lines([duplicate, duplicate_again], "legacy.py"), [])
+        self.assertEqual(ci.brief_lines([frozen, duplicate, duplicate_again, invalid],
+                                        ["old.py"], {"old.py": "", "else.py": ""}), [
+            "CI mark old: old.py is marked frozen; new work goes to new.py.",
+        ])
+        scoped = ci.Mark("remove", "scoped", {"size": "M", "to": "replacement.py"},
+                         path=ci.MANIFEST, paths=("app/**/*.py",), text="retire")
+        self.assertEqual(ci.brief_lines([scoped], ["app"], {}), [
+            "CI mark scoped: app/**/*.py is marked remove; new work goes to replacement.py.",
+        ])
+
     def assertRule(self, rule, base, head, text=""):
         findings, _ = ci.pr_findings(base, head, text)
         self.assertTrue(any(f"({rule}," in line for line in findings), findings)
