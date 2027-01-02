@@ -11,6 +11,7 @@ mod document;
 pub(crate) mod extensions;
 mod hooks;
 mod jobs;
+mod limit_reset;
 mod settings;
 mod worker_models;
 use axum::{
@@ -52,7 +53,7 @@ pub fn routes(
                 )
                 .with_state(herder::adapters::deepseek::pace::settings(&home)),
         )
-        .merge(worker_models::routes(ChannelStore::from_env(), server.clone()))
+        .merge(worker_models::routes(ChannelStore::from_env(), server.clone(), sso.clone()))
         .merge(automation::routes(
             home.clone(),
             host.clone(),

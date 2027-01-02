@@ -1,5 +1,7 @@
+import { useSubscriptionResets } from "./quota-resets-board.js";
 // Страница «Лимиты»: все подписки с отметкой прошедшего времени, расход по моделям и ключам.
 // Линза расхода включается на сервере; когда она выключена, её ручки отдают enabled:false.
+import { QuotaResets, ResetMessage, type ResetCard } from "./quota-resets.js";
 import React from "react";
 import { createPortal } from "react-dom";
 import "./model-results.css";
@@ -81,7 +83,7 @@ async function getJson<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; left?: Array<{ model: string; tokens: number; items?: number }> };
+export type Subscription = { id: string; title: string; account?: string | null; accountId?: string; reason?: string; plan?: string | null; known: boolean; windows: LimitWindow[]; resets?: ResetCard; left?: Array<{ model: string; tokens: number; items?: number }> };
 type Band = { low: number; high: number };
 type ModelRate = {
   model: string; level: "good" | "rough" | "none"; estimated: boolean; accuracy: string; steps: number;
@@ -283,29 +285,20 @@ export function LimitRing({ model }: { model?: string }) {
 }
 
 export function SubscriptionLimits({ request }: { request: QuotaRequest }) {
-  const [board, setBoard] = React.useState<LimitBoard | null>();
-  const [saved, setSaved] = React.useState(0);
+  const { board, onSaved, notice, busy, reset } = useSubscriptionResets(request);
   const accounts = useAccountNames();
-  React.useEffect(() => {
-    let active = true;
-    const load = () => request<LimitBoard>("/api/settings/worker-models/subscriptions")
-      .then(data => { if (active) setBoard(Array.isArray(data?.subscriptions) ? data : null); })
-      .catch(() => { if (active) setBoard(previous => previous ?? null); });
-    void load();
-    // The server reads the plans at most every 3 minutes.
-    const timer = setInterval(() => { void load(); }, 180_000);
-    return () => { active = false; clearInterval(timer); };
-  }, [request, saved]);
   return <section className="card limit-board">
     <h2 className="section-title">Подписки</h2>
     {board === undefined ? <p role="status">Читаю лимиты подписок…</p>
       : !board ? <p className="empty">Лимиты подписок сейчас не прочитать. Страница попробует снова через 3 минуты.</p>
       : <>
         <p className="limit-headline">{board.headline}</p>
+        {notice && !board.subscriptions.some(s => s.resets?.account === notice.account) && <ResetMessage notice={notice} />}
         {board.subscriptions.map(s => <div className="limit-sub" key={s.id}>
           <div className="row-top"><strong>{subscriptionName(s)}</strong>{s.plan && <span className="qp-muted">Тариф: {s.plan}</span>}</div>
-          <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={() => setSaved(count => count + 1)} />
-          {s.known && s.windows.length ? s.windows.map(w => <React.Fragment key={w.name}><LimitBar window={w} />{w.targetControl && <QuotaTargetControls target={w.targetControl} request={request} onSaved={() => setSaved(count => count + 1)} />}</React.Fragment>) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
+          <AccountOwner account={accounts.find(account => account.id === s.accountId)} onSaved={onSaved} />
+          {s.known && s.windows.length ? s.windows.map(w => <React.Fragment key={w.name}><LimitBar window={w} />{w.targetControl && <QuotaTargetControls target={w.targetControl} request={request} onSaved={onSaved} />}</React.Fragment>) : <span className="qp-muted">{s.reason ?? "Остаток неизвестен"}</span>}
+          <QuotaResets card={s.resets} busy={busy} onReset={reset} notice={s.resets?.account === notice?.account ? notice : undefined} />
         </div>)}
         <ModelLimitSection accounts={board.modelRates} subscriptions={board.subscriptions} />
       </>}

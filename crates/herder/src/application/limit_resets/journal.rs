@@ -53,6 +53,7 @@ pub struct Claim {
     pub expires_ms: i64,
     pub tries: u32,
     pub refusals: u32,
+    pub manual: bool,
     pub detail: String,
 }
 
