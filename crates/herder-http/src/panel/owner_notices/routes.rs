@@ -6,7 +6,7 @@ use super::{super::{error, Error, Panel}, lock, views, Notices};
 use axum::{extract::State, http::StatusCode, routing::{get, post}, Json, Router};
 use herder::application::owner_notices::{
     finished::Extra,
-    model::{first_line, Settings, State as NoticeState, LINE_CHARS},
+    model::{first_line, Choice, Settings, State as NoticeState, LINE_CHARS},
     page,
 };
 use serde::Deserialize;
