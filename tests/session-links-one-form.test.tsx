@@ -39,7 +39,14 @@ it.each([["opencode", "ses_sample"], ["codex", "thread"], ["fast_agent", "fast"]
     const row = project.view([task], [], [], [], now, "").work[0];
     const branch = project.plan([{...task,level:"goal"}], "")[0];
     const wait = project.waitItems([task], [], new Set(), now)[0];
-    for (const item of [row, branch, wait]) {
+    const callback = project.waitItems([], [], new Set(), now, [{
+      session_ref: "session:child",
+      label: { title, link: assigneeLink },
+      callback_wait_graph: {scope:"authorized_child_instance", edges:[
+        {target:"session:child", waiter:"session:parent", queued:1, in_flight:0},
+      ]},
+    }]).find((item: { id: string }) => item.id === "session:child");
+    for (const item of [row, branch, wait, callback]) {
       expect(item.session).toEqual(assigneeLink);
       expect(item.why ?? item.who ?? "").not.toContain(id);
     }
@@ -47,7 +54,7 @@ it.each([["opencode", "ses_sample"], ["codex", "thread"], ["fast_agent", "fast"]
     const appendSession = new Function("el", append + ";return appendSession")(
       (tag: string, _class: string, text: string) => ({tag, text, addEventListener: noop})
     );
-    for (const item of [row, branch, wait]) {
+    for (const item of [row, branch, wait, callback]) {
       const nodes: unknown[] = [];
       appendSession({append: (node: unknown) => nodes.push(node)}, item.session);
       expect(nodes).toMatchObject([{tag:"a",text:assigneeLink.label,href:assigneeLink.url}]);

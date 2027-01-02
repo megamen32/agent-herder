@@ -7,7 +7,7 @@ an address or caption in the browser or a notification client.
 | Surface | Presentation |
 | --- | --- |
 | Costs | `quota-panel.tsx`, job root and its parent/child branches |
-| Plan, items, waits map | `mcp/transport/{progress,waits}.html`, shared by the site and MCP progress window |
+| Plan, items, activity, waits map | `mcp/transport/{progress,waits}.html`, shared by the site and MCP progress window |
 | Unfinished | `session-metadata.tsx`, from `/api/unfinished` |
 | Session lists | `session-sidebar.tsx`, including the welcome list and previews |
 | Additional web references | Workflow steps and children, search results, permissions, stop and hook settings, and notice/question cards |
@@ -23,3 +23,9 @@ its authorized \`session_context\` once per distinct reference and projects
 the result into the same \`assigneeLink\` field. The plan, items, waits map,
 and embedded progress window consume that field; if the address cannot be
 read they show the member name, not a guessed session or an opaque reference.
+
+
+The activity panel uses the same lookup for the goal's recorded session. The
+callback waits map takes links from already authorized registered endpoints;
+a missing title does not prevent an exact link and an unresolved endpoint
+does not get a guessed link. None of these reads sends a callback.
