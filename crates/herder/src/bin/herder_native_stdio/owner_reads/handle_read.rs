@@ -507,7 +507,7 @@ pub(super) fn handle_with_registry<E: Into<ReadFailure>>(
                 else {
                     continue;
                 };
-                if *address != &hit.session {
+                if *address != hit.session {
                     continue;
                 }
                 fts_hits.insert(reference.0.as_str());
