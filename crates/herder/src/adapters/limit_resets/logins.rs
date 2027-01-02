@@ -209,7 +209,7 @@ fn zai_logins(own: Option<String>, routed: Vec<(String, String, Option<String>)>
 /// The Claude profile folders herder knows; also listed on the sign-in page.
 /// A profile the owner switched off on the site is left out.
 pub(crate) fn claude_dirs() -> Vec<PathBuf> {
-let dirs = claude_folders(
+    let dirs = claude_folders(
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIRS").ok().as_deref(),
         std::env::var("HERDER_CLAUDE_WEB_CONFIG_DIR").ok().as_deref(),
         std::env::var("HOME").ok().as_deref(),
@@ -220,8 +220,13 @@ let dirs = claude_folders(
 /// Pure: the folders of the profiles that are not switched off. The site
 /// knows a profile as `claude:<folder>`.
 fn shown(dirs: Vec<PathBuf>, off: &SwitchedOff) -> Vec<PathBuf> {
+    dirs.into_iter().filter(|dir| profile_is_on(dir, off)).collect()
+}
+
+/// Claude Web and the local CLI share the sign-in card's profile identity.
+pub(crate) fn profile_is_on(dir: &Path, off: &SwitchedOff) -> bool {
     use crate::adapters::claude::signin::profile_id;
-    dirs.into_iter().filter(|dir| !off.account(&format!("claude:{}", profile_id(dir)))).collect()
+    !off.account(&format!("claude:{}", profile_id(dir)))
 }
 
 /// Pure: named settings are the complete list; the home fallback is used only
@@ -278,7 +283,8 @@ pub async fn logins(provider: &Provider) -> Vec<Login> {
     all.extend(omni);
     all.extend(zai_logins(plan_credentials::herder_glm_key(), routed));
     all.extend(minimax_login());
-    all
+    let off = crate::application::switched_off::load();
+    all.into_iter().filter(|login| !off.account(&format!("{}:{}", login.provider, login.id))).collect()
 }
 
 async fn listed_connections(

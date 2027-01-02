@@ -38,3 +38,20 @@ describe("switched off on the site", () => {
     for (const [models, expected] of cases) expect(routedInstances(models)).toEqual(expected);
   });
 });
+
+it("offers active subscription accounts and Claude profiles in Settings, once each", async () => {
+  const { activeAccountSwitches } = await import("../src/web-ui/switched-off.js");
+  const accounts = [
+    { accountId: "codex:maha", title: "ChatGPT", account: "Маха" },
+    { accountId: "claude:claude", title: "Claude" },
+    { title: "Unknown account" },
+  ];
+  const profiles = [{ id: ".claude" }, { id: ".claude-work" }];
+  const cases = [
+    [[], [["codex:maha", "ChatGPT · Маха"], ["claude:.claude", "Claude"], ["claude:.claude-work", "Claude (claude-work)"]]],
+    [["codex:maha", "claude:.claude"], [["claude:.claude-work", "Claude (claude-work)"]]],
+  ] as const;
+  for (const [off, expected] of cases) {
+    expect(activeAccountSwitches(accounts, profiles, off).map(({ id, name }) => [id, name])).toEqual(expected);
+  }
+});

@@ -110,9 +110,9 @@ impl OwnerPolicy {
         if let Discover::Instances { node_ref } = discovery {
             // Short rows only: the full capabilities blob stays behind; the
             // small control flags the panel needs remain (2026-12-27 owner wish).
-            let rows = node_ref
-                .as_ref()
-                .is_none_or(|node| node == &self.instance.node.0)
+            let enabled = !herder::application::switched_off::load().instance(&self.instance.instance_id);
+            let rows = (enabled && node_ref.as_ref()
+                .is_none_or(|node| node == &self.instance.node.0))
                 .then(|| {
                     let mut row = json!({"instance_ref":self.instance.instance_id,
                         "node_ref":self.instance.node.0,"harness":self.harness});

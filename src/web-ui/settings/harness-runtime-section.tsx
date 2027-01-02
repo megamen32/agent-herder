@@ -368,13 +368,13 @@ function HarnessHub({ open }: { open: (next: string | null) => void }): React.Re
         </div>
       </section>
 
-      <section className="herder-settings-block" aria-label="Выключенные аккаунты и харнессы">
-        <h2>Выключенные аккаунты и харнессы</h2>
+      <section className="herder-settings-block" aria-label="Аккаунты и экземпляры харнессов">
+        <h2>Аккаунты и экземпляры харнессов</h2>
         <p className="herder-settings-hint">
           Выключенное никуда не пропадает: профиль, вход и чаты остаются. Пастух перестаёт показывать
           аккаунт в лимитах и раздавать дела его харнессу. Те же кнопки стоят на странице лимитов.
         </p>
-        <SwitchedOffLine />
+        <SwitchedOffLine showActiveAccounts />
       </section>
 
       <section className="herder-settings-block" aria-label="Харнессы">

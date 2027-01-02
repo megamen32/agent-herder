@@ -2,6 +2,7 @@
 use super::{Panel, Value, json};
 use herder::application::fleet::meshd::neighbours::{Neighbour, shared};
 use std::collections::BTreeMap;
+use herder::application::switched_off::SwitchedOff;
 
 fn row(neighbour: &Neighbour, session: &Value) -> Option<Value> {
     let host = neighbour.host.as_deref()?;
@@ -13,7 +14,7 @@ fn row(neighbour: &Neighbour, session: &Value) -> Option<Value> {
 
 /// Rows and, for each silent machine, one note that its rows are old. An address
 /// shared by two instances of one machine cannot be opened, so it is not offered.
-fn rows(neighbours: &[Neighbour]) -> (Vec<Value>, Vec<Value>, bool) {
+fn rows(neighbours: &[Neighbour], off: &SwitchedOff) -> (Vec<Value>, Vec<Value>, bool) {
     let mut unique = BTreeMap::<String, Option<Value>>::new();
     let mut notes = Vec::new();
     let mut held_incomplete = false;
@@ -23,6 +24,9 @@ fn rows(neighbours: &[Neighbour]) -> (Vec<Value>, Vec<Value>, bool) {
         if neighbour.host.is_none() { held_incomplete = true; continue; }
         held_incomplete |= neighbour.partial || !neighbour.silent.is_empty();
         for session in &neighbour.sessions {
+            if !off.shows_instance(session.pointer("/address/instance/instance_id").and_then(Value::as_str)) {
+                continue;
+            }
             let Some(row) = row(neighbour, session) else { held_incomplete = true; continue; };
             let address = json!([row["hostId"], row["harness"], row["id"]]).to_string();
             unique.entry(address).and_modify(|seen| *seen = None).or_insert(Some(row));
@@ -35,9 +39,9 @@ fn rows(neighbours: &[Neighbour]) -> (Vec<Value>, Vec<Value>, bool) {
     (unique.into_values().flatten().collect(), notes, held_incomplete)
 }
 
-pub(super) async fn read() -> (Vec<Value>, Vec<Value>, bool) {
+pub(super) async fn read(off: &SwitchedOff) -> (Vec<Value>, Vec<Value>, bool) {
     match shared() {
-        Some(all) => rows(&all.everyone().await),
+        Some(all) => rows(&all.everyone().await, off),
         None => Default::default(),
     }
 }
@@ -58,7 +62,7 @@ fn rows_name_their_machine_and_survive_its_silence() {
         error: Some("meshd_send_failed"),
         ..Default::default()
     };
-    let (rows, notes, held_incomplete) = rows(&[neighbour]);
+    let (rows, notes, held_incomplete) = rows(&[neighbour], &SwitchedOff::default());
     assert!(held_incomplete);
     assert_eq!(rows.len(), 1);
     assert_eq!((&rows[0]["id"], &rows[0]["hostId"], &rows[0]["remote"]), (&json!("x"), &json!("b"), &json!(true)));
@@ -87,7 +91,7 @@ async fn ambiguous_and_partial_neighbours_do_not_prove_an_empty_held_list() {
         let app = Router::new().route("/api/sessions", get(move |Query(filter): Query<Filter>| {
             let fixture = fixture.clone();
             async move {
-                let (rows, degraded, held_neighbour_incomplete) = rows(&[fixture]);
+                let (rows, degraded, held_neighbour_incomplete) = rows(&[fixture], &SwitchedOff::default());
                 Json(project(Listing { rows, degraded, warming: false, held_neighbour_incomplete }, &filter))
             }
         }));

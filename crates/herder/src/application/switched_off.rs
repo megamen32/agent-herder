@@ -61,6 +61,16 @@ impl SwitchedOff {
 
     pub fn account(&self, id: &str) -> bool {
         self.accounts.contains(id)
+            || match id {
+                "claude:claude" => self.accounts.contains("claude:.claude"),
+                "claude:.claude" => self.accounts.contains("claude:claude"),
+                _ => false,
+            }
+    }
+
+    /// Legacy inventory without an instance ID stays visible.
+    pub fn shows_instance(&self, instance: Option<&str>) -> bool {
+        instance.is_none_or(|id| !self.instance(id))
     }
 
     pub fn instance(&self, instance: &str) -> bool {
@@ -116,6 +126,29 @@ mod tests {
             json!({"accounts": [], "instances": ["x".repeat(129)]}),
         ] {
             assert_eq!(SwitchedOff::checked(&wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn default_claude_limit_and_sign_in_refer_to_the_same_account() {
+        for id in ["claude:.claude", "claude:claude"] {
+            let set = off(json!({"accounts":[id]}));
+            assert!(set.account("claude:claude"));
+            assert!(set.account("claude:.claude"));
+            assert!(!set.account("claude:.claude-work"));
+        }
+    }
+
+    #[test]
+    fn inventory_hides_only_exact_switched_instance_ids() {
+        let set = off(json!({"instances": ["claude-code-local"], "accounts": ["codex:maha"]}));
+        for (instance, visible) in [
+            (Some("claude-code-local"), false),
+            (Some("claude-code-local-2"), true),
+            (Some("codex:maha"), true),
+            (None, true),
+        ] {
+            assert_eq!(set.shows_instance(instance), visible);
         }
     }
 

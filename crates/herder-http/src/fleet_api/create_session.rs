@@ -34,11 +34,12 @@ pub(super) async fn create(
             Json(json!({"inputId":id,"state":"not_attempted","retryable":false,"reason":reason})),
         )
     };
+    let off = herder::application::switched_off::load();
     let mut selected = fleet
         .everyone()
         .await
         .into_iter()
-        .filter(|p| p.host == host && p.harness == harness);
+        .filter(|p| p.host == host && p.harness == harness && !off.instance(&p.instance));
     let mut peer = None;
     for candidate in selected {
         let Ok(meta) = candidate.metadata().await else { continue };
