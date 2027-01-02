@@ -1,7 +1,7 @@
 //! Exact immutable registration-key metadata lookup; not a source permit.
 //! Reuse the already-pinned pager and its existing scoped ListingProofs.
 //! No ordered candidate scan, additional proof-index load, native transcript,
-//! word-index body, revision admission, effect or production activation.
+//! word-index body or revision admission here.
 use super::super::{
     authority::{workspace_allowed, workspace_project},
     valid_id, Record,
@@ -96,8 +96,8 @@ impl MetadataPager<'_> {
         match self.exact_metadata(native) {
             Ok(Some(metadata)) => {
                 CandidatePreparation::PendingFreshResolution(PendingRegistrationCandidate {
-                    principal: self.principal.to_owned(),
-                    generation: self.generation.to_owned(),
+                    principal: self.candidates.principal.to_owned(),
+                    generation: self.candidates.generation.to_owned(),
                     harness: self.harness.to_owned(),
                     metadata,
                 })
@@ -117,17 +117,17 @@ impl MetadataPager<'_> {
         &self,
         native_id: &str,
     ) -> Result<Option<ExactRegistrationMetadata>, &'static str> {
-        if self.db.is_autocommit() {
+        if self.candidates.db.is_autocommit() {
             return Err(UNAVAILABLE);
         }
         if !valid_id(native_id) {
             return Err(DENIED);
         }
         let Some(session) = exact_candidate(
-            self.db,
-            self.principal,
-            self.instance,
-            self.generation,
+            self.candidates.db,
+            self.candidates.principal,
+            self.candidates.instance,
+            self.candidates.generation,
             native_id,
         )?
         else {
@@ -136,18 +136,18 @@ impl MetadataPager<'_> {
         // Same exact proof object as the pager and same project filters as
         // existing semantic discovery; no alternative grant predicate.
         if !self.proofs.member(&session).map_err(|_| UNAVAILABLE)?
-            || !workspace_allowed(self.db, &session, self.denied)?
+            || !workspace_allowed(self.candidates.db, &session, self.denied)?
         {
             return Ok(None);
         }
         let address = SessionAddress {
-            instance: self.instance.clone(),
+            instance: self.candidates.instance.clone(),
             native_session_id: native_id.to_owned(),
         };
         // This is a metadata round-trip, not a replacement for Writer::resolve
         // (which additionally verifies the real store schema on fresh reads).
-        check_reverse_binding(self.db, &session, &address)?;
-        let project = workspace_project(self.db, &session)?;
+        check_reverse_binding(self.candidates.db, &session, &address)?;
+        let project = workspace_project(self.candidates.db, &session)?;
         Ok(Some(ExactRegistrationMetadata {
             session,
             address,
@@ -156,7 +156,7 @@ impl MetadataPager<'_> {
     }
 }
 
-fn exact_candidate(
+pub(in super::super) fn exact_candidate(
     db: &Connection,
     principal: &str,
     instance: &InstanceRef,

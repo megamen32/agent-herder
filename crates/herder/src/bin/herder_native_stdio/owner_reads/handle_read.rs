@@ -24,6 +24,25 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
     native: &impl Fn(&str, Value) -> Result<Value, E>,
     search_metadata: &impl Fn(&Corpus) -> ReadResult<SearchMetadata>,
 ) -> Option<CallToolResult> {
+    handle_with_registry(
+        identity, caller_session, request, policy, instance, workspace, native,
+        search_metadata, search_registry::search_corpus,
+    )
+}
+
+pub(super) type SearchRegistry = fn(&ConnectionIdentity, &OwnerPolicy, &InstanceRef) -> ReadResult<Corpus>;
+
+pub(super) fn handle_with_registry<E: Into<ReadFailure>>(
+    identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+    workspace: &std::path::Path,
+    native: &impl Fn(&str, Value) -> Result<Value, E>,
+    search_metadata: &impl Fn(&Corpus) -> ReadResult<SearchMetadata>,
+    load_registry: SearchRegistry,
+) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
     if let Some(result) = callback_status::scope_list(identity, policy, instance, request) { return Some(result); }
     if let Some(result) = indexed_call(identity, request, policy, instance) {
@@ -327,8 +346,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 return Err("invalid_query");
             }
             let harness = super::super::owner_enroll::profiles::profile(&policy.harness);
-            let limit = REGISTRY_LIMIT;
-            let corpus = registered_corpus_with_limit(identity, policy, instance, limit, None)?;
+            let corpus = load_registry(identity, policy, instance)?;
             let version: i64 = read_store(policy)?
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .map_err(|_| "scope_unavailable")?;
@@ -423,6 +441,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             // it for both count and excerpts. A second policy/authority open
             // here would observe a different snapshot and restore the race.
             let mut allowed = Vec::new();
+            let mut final_bindings = BTreeMap::new();
             let grants = policy.list_grants(&db, identity, instance)?;
             for (session, address) in &allowed_rows {
                 checkpoint()?;
@@ -438,6 +457,7 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     false
                 };
                 if search_binding_allowed(has_grant, exact) {
+                    final_bindings.insert(address.native_session_id.as_str(), (*session, *address));
                     allowed.push(address.clone());
                 }
             }
@@ -481,17 +501,22 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
             })
             .map_err(|error| search_failure_policy(rag.is_some(), &error).code)?;
             let mut hits = Vec::new();
+            let mut fts_hits = std::collections::BTreeSet::new();
             for hit in &page.hits {
-                let Some((reference, _)) = corpus.sessions.iter().find(|(_, a)| a == &hit.session)
+                let Some((reference, address)) = final_bindings.get(hit.session.native_session_id.as_str())
                 else {
                     continue;
                 };
+                if *address != hit.session {
+                    continue;
+                }
+                fts_hits.insert(reference.0.as_str());
                 hits.push(json!({"session_ref":reference.0,"excerpt":hit.excerpt}));
             }
             if rag.is_none() {
                 for (reference, address) in &allowed_rows {
-                    if !allowed.contains(address)
-                        || hits.iter().any(|hit| hit["session_ref"] == reference.0)
+                    if !final_bindings.contains_key(address.native_session_id.as_str())
+                        || fts_hits.contains(reference.0.as_str())
                     {
                         continue;
                     }
@@ -536,6 +561,9 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 let (offset, end, next) =
                     search_page_decision(cursor.map(String::as_str), &snapshot, total)?;
                 let mut limitations = vec!["At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial."];
+                if corpus.truncated {
+                    limitations.push("Not all registration pages were examined within the search budget.");
+                }
                 if !metadata_complete || allowed_metadata.iter().any(Option::is_none) {
                     limitations.push(SEARCH_METADATA_LIMITATION);
                 }
@@ -552,6 +580,9 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 "At most four authorized raw snapshots are refreshed, fewer when they are slow; failed, truncated or remaining snapshots make coverage partial.",
                 "Only the first 50 matches are returned; snapshot-bound pagination is not available.",
             ];
+            if corpus.truncated {
+                limitations.push("Not all registration pages were examined within the search budget.");
+            }
             if !metadata_complete {
                 limitations.push(SEARCH_METADATA_LIMITATION);
             }
@@ -562,12 +593,9 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                 "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
                 "limitations":limitations});
             if let Some(stages) = stages {
-                let bindings = allowed_rows
+                let bindings = final_bindings
                     .iter()
-                    .filter(|(_, address)| allowed.contains(address))
-                    .map(|(reference, address)| {
-                        (address.native_session_id.as_str(), reference.0.as_str())
-                    })
+                    .map(|(&id, (reference, _))| (id, reference.0.as_str()))
                     .collect();
                 stages.combine(
                     &mut result,
@@ -576,9 +604,8 @@ pub(super) fn handle_with_search_metadata<E: Into<ReadFailure>>(
                     started.elapsed().as_millis() - semantic_ms,
                     semantic_ms,
                     |id, row| {
-                        allowed_rows
-                            .iter()
-                            .find(|(_, address)| address.native_session_id == id && allowed.contains(address))
+                        final_bindings
+                            .get(id)
                             .is_some_and(|(session, address)| {
                                 super::super::owner_rag::scoped_payload(&db, session, address, policy, row)
                             })
