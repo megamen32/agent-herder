@@ -327,7 +327,10 @@ fn native_opencode_status_reports_callback_delivery() {
         confirmed: true,
         parent_stopped: false,
     };
-    let now = std::cell::Cell::new(100);
+    // The test advances this outbox by hand. Keep its logical clock ahead of
+    // the real owner process so its reactive callback worker cannot claim it.
+    let wall_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let now = std::cell::Cell::new(wall_ms + 86_400_000);
     let mut core = CompletionCore::new(Writer::open_file(&f.db).unwrap(), || now.get());
     core.accept_payload(&event, json!({"message":"fixture"})).unwrap();
     let result = call_opencode_fixture(
