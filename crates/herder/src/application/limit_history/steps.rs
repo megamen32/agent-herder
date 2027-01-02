@@ -20,7 +20,7 @@ enum Mark {
     Break,
 }
 
-fn spans(readings: &[Reading]) -> Vec<Span> {
+fn spans(readings: &[Reading], breaks: &[i64]) -> Vec<Span> {
     // Steps are measured on the longest window the account has (the week).
     let longest = readings.iter().map(|r| r.period_s).max().unwrap_or_default();
     let mut rows: Vec<&Reading> = readings.iter().filter(|r| r.period_s == longest).collect();
@@ -29,7 +29,8 @@ fn spans(readings: &[Reading]) -> Vec<Span> {
     for row in rows {
         match out.last_mut() {
             // Several sources (plan answers, rollouts) may see the same value.
-            Some(last) if weeks::same_value(last.reset_at, last.percent, row.reset_at, row.percent) => {
+            Some(last) if weeks::same_value(last.reset_at, last.percent, row.reset_at, row.percent)
+                && !crosses_break(breaks, last.first_ms, row.first_ms) => {
                 last.last_ms = last.last_ms.max(row.last_ms);
             }
             _ => out.push(Span { reset_at: row.reset_at, percent: row.percent, first_ms: row.first_ms, last_ms: row.last_ms }),
@@ -38,12 +39,12 @@ fn spans(readings: &[Reading]) -> Vec<Span> {
     out
 }
 
-fn marks(spans: &[Span]) -> Vec<Mark> {
+fn marks(spans: &[Span], breaks: &[i64]) -> Vec<Mark> {
     spans
         .windows(2)
         .filter_map(|pair| {
             let (a, b) = (&pair[0], &pair[1]);
-            if !weeks::continues(a.reset_at, a.percent, b.reset_at, b.percent) {
+            if !weeks::continues(a.reset_at, a.percent, b.reset_at, b.percent) || crosses_break(breaks, a.first_ms, b.first_ms) {
                 return Some(Mark::Break);
             }
             (b.percent > a.percent).then(|| Mark::Change {
@@ -71,9 +72,19 @@ fn tokens(spent: &[Spent], from_ms: i64, to_ms: i64) -> BTreeMap<String, super::
 /// moment joins the neighbouring spans until both ends are sharp. Tokens
 /// belong to a step by the minute they were spent in.
 pub fn steps(readings: &[Reading], spent: &[Spent], from_ms: i64) -> Vec<Step> {
+    steps_with_breaks(readings, spent, from_ms, &[])
+}
+
+/// A discontinuity discovered in other, unmeasured observations. Break
+/// timestamps are sorted; never use the excluded observation's percentage.
+pub(crate) fn crosses_break(breaks: &[i64], from: i64, to: i64) -> bool {
+    breaks.get(breaks.partition_point(|at| *at <= from)).is_some_and(|at| *at <= to)
+}
+
+pub(crate) fn steps_with_breaks(readings: &[Reading], spent: &[Spent], from_ms: i64, breaks: &[i64]) -> Vec<Step> {
     let mut out = Vec::new();
     let mut anchor: Option<(i64, f64)> = None;
-    for mark in marks(&spans(readings)) {
+    for mark in marks(&spans(readings, breaks), breaks) {
         match mark {
             Mark::Break => anchor = None,
             Mark::Change { sharp: false, .. } => {}

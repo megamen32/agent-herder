@@ -125,3 +125,11 @@ fn codex_weeks_151_seconds_apart_stay_in_separate_accounts() {
         BTreeSet::from(["codex@1799105050".to_owned(), "codex:a".to_owned()]),
     );
 }
+
+#[test]
+fn a_discontinuity_belongs_to_the_next_run_not_the_previous_one() {
+    let breaks = [10, 20];
+    for (from, to, expected) in [(0, 9, false), (0, 10, true), (10, 19, false), (10, 20, true), (20, 21, false)] {
+        assert_eq!(super::crosses_break(&breaks, from, to), expected);
+    }
+}

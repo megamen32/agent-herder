@@ -10,7 +10,8 @@ pub async fn read() -> Value {
     {
         let weeks = crate::application::limit_history::account_names(state);
         name_accounts(&mut result["providers"], &crate::application::account_names::load(state), &weeks);
-        result["modelRates"] = Value::Array(crate::application::limit_rates::stored(state));
+        let rates = crate::application::limit_rates::stored(state, &result["providers"]);
+        result["modelRates"] = Value::Array(rates);
     }
     result
 }

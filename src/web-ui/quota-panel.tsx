@@ -89,7 +89,7 @@ type ModelRate = {
   ratioTo?: string | null; ratio?: number | null; ratioInterval?: Band | null;
 };
 /** One subscription of crates/herder/src/application/limit_rates.rs. `timeline`: pieces of [time, percent], cut at each reset. */
-export type AccountRates = { account: string; accountId?: string; title: string; steps: number; days: number; outsideUse: number; models: ModelRate[]; timeline?: Array<Array<[number, number]>> };
+export type AccountRates = { account: string; accountId?: string; title: string; steps: number; days: number; outsideUse: number; rateNote?: string | null; models: ModelRate[]; timeline?: Array<Array<[number, number]>> };
 /** The answer of /api/settings/worker-models/subscriptions (application/coordination/limit_board.rs). */
 export type LimitBoard = { headline: string; subscriptions: Subscription[]; modelRates?: AccountRates[]; checkedAt?: string | null };
 
@@ -152,13 +152,14 @@ function RateDetails({ account }: { account: AccountRates }) {
       <p>1 % недели = ${numberRu(rate.dollarsPerPercent ?? 0)} по ценам API{span(rate.dollarsPerPercentInterval, "$")}{rate.ratio ? `, отношение ${numberRu(rate.ratio)}${span(rate.ratioInterval)}` : ""}.</p>
     </div>)}
     {unknown.length > 0 && <p className="qp-muted">{known.length ? "Мало данных: " : "Данных пока мало: "}{unknown.map(rate => humanModelName(rate.model)).join(", ")}.</p>}
+    {account.rateNote && <p className="qp-muted">{account.rateNote}</p>}
     {account.outsideUse >= 0.05 && <p className="qp-muted">Часть лимита тратится мимо пастуха (около {Math.round(account.outsideUse * 100)} %), поэтому цифры примерные.</p>}
     <p>Посчитано по {account.steps} изменениям процента за {account.days} дней. У каждого запроса записана его модель, поэтому параллельные чаты счёту не мешают.{known.some(rate => rate.estimated) ? " «По цене» значит, что сама модель не измерена и взята общая цифра аккаунта." : ""}</p>
     <RateTimeline pieces={account.timeline ?? []} title={account.title} />
   </details>;
 }
 export function ModelLimitSection({ accounts, subscriptions = [] }: { accounts?: AccountRates[]; subscriptions?: Subscription[] }) {
-  const shown = accounts?.filter(account => account.models?.length) ?? [], subs = subscriptions.filter(sub => sub.known), scale = leftScale(subs);
+  const shown = accounts?.filter(account => account.models?.length || account.rateNote) ?? [], subs = subscriptions.filter(sub => sub.known), scale = leftScale(subs);
   const attached = (a: AccountRates) => !!a.accountId && shown.filter(r => r.accountId === a.accountId).length === 1 && subscriptions.filter(s => s.accountId === a.accountId).length === 1 && subs.some(s => s.accountId === a.accountId);
   if (!shown.length && !subs.length) return null;
   return <div className="qp-model-limits">
