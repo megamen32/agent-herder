@@ -93,11 +93,17 @@ impl Source {
 struct DiskQuery {
     host: String,
     path: Option<String>,
+    cursor: Option<String>,
 }
 
 impl DiskQuery {
     fn valid(&self) -> bool {
-        matches!(self.host.as_str(), SERVER | MAC) && self.path.as_deref().is_none_or(local_path)
+        matches!(self.host.as_str(), SERVER | MAC)
+            && self.path.as_deref().is_none_or(local_path)
+            && self
+                .cursor
+                .as_deref()
+                .is_none_or(|cursor| self.path.is_some() && parse_cursor(cursor).is_some())
     }
 
     fn arguments(&self) -> Value {
@@ -105,9 +111,22 @@ impl DiskQuery {
         if let Some(path) = &self.path {
             arguments["path"] = json!(path);
             arguments["limit"] = json!(80);
+            if let Some(cursor) = self.cursor.as_deref().and_then(parse_cursor) {
+                arguments["cursor"] = cursor;
+            }
         }
         arguments
     }
+}
+
+// Preserve the two upstream cursor types. The browser sends JSON in a query
+// parameter, not a coerced string token. Cap before parsing untrusted input.
+fn parse_cursor(cursor: &str) -> Option<Value> {
+    if cursor.len() > 65_536 {
+        return None;
+    }
+    let value: Value = serde_json::from_str(cursor).ok()?;
+    (value.is_object() || value.as_str().is_some_and(|s| s.len() <= 16_384)).then_some(value)
 }
 
 pub(super) fn routes(panel: Panel, oauth: Option<Arc<crate::oauth::OAuthService>>) -> Router {
@@ -163,6 +182,7 @@ impl From<Problem> for Error {
             Problem::Unavailable | Problem::UnknownHost => {
                 error(StatusCode::SERVICE_UNAVAILABLE, "disk_snapshot_unavailable")
             }
+            Problem::Changed => error(StatusCode::CONFLICT, "disk_snapshot_changed"),
             Problem::MissingFolder => error(StatusCode::NOT_FOUND, "disk_folder_unavailable"),
             Problem::Malformed => error(StatusCode::BAD_GATEWAY, "disk_snapshot_invalid"),
         }
@@ -174,3 +194,6 @@ impl IntoResponse for Problem {
         Error::from(self).into_response()
     }
 }
+
+#[cfg(test)]
+mod paging_tests;
