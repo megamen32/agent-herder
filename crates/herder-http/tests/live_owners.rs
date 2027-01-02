@@ -164,40 +164,59 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
     let ctx = Context::now("test".into()).unwrap();
     let adapter = CLAUDE_WEB
         .replace("2026-11-29T10:00:00Z", &ctx.at)
+        .replace("for line in sys.stdin:", "from pathlib import Path\nfor line in sys.stdin:")
         .replace(
-            "for line in sys.stdin:",
-            "from pathlib import Path\nother=dict(session,id='session_02ab',lastActivity='2000-01-01T00:00:00Z')\nfor line in sys.stdin:",
-        )
-        .replace(
-            "elif m=='getSession':v=session",
-            "elif m=='getSession':v=other if r['params']['id']==other['id'] else session",
-        )
-        .replace(
-            "elif m=='listSessions':v=[session]",
-            "elif m=='listSessions':v=[session,other] if Path('full-inventory').exists() else [session]",
+            "elif m=='getSessionMessages':v=[{'id':'m1','role':'assistant','text':'Answer t#1: yes','timestamp':session['lastActivity']}]",
+            "elif m=='getSessionMessages':\n  Path('transcript-read').touch()\n  v=[{'id':'m1','role':'user','text':Path('owner-message').read_text(),'timestamp':session['lastActivity']}]",
         )
         .replace(
             "else:raise Exception(m)",
             "elif m=='sendMessage':\n  Path('unexpected-send').touch()\n  raise Exception('sweep must not start a turn')\n else:raise Exception(m)",
         );
     let (root, db, gate) = authority(&adapter);
-    let profile = owner_profile(root.path(), &db, &gate, "claude", "claude-web");
-    let owner = herder::local_owner::scoped_profile::open_http_owner(&profile).unwrap();
+    let primary = root.path();
+    let competing = primary.join("competing");
+    fs::create_dir(&competing).unwrap();
+    fs::set_permissions(&competing, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        competing.join("adapter.py"),
+        CLAUDE_WEB
+            .replace("session_01ab", "session_02ab")
+            .replace("for line in sys.stdin:", "from pathlib import Path\nfor line in sys.stdin:")
+            .replace(
+                "elif m=='listSessions':v=[session]",
+                "elif m=='listSessions':v=[session] if Path('full-inventory').exists() else []",
+            ),
+    )
+    .unwrap();
+    let full_inventory = competing.join("full-inventory");
+    fs::write(&full_inventory, "").unwrap();
+    let open = |folder: &Path, instance: &str| {
+        let profile = owner_profile(folder, &db, &gate, "claude", instance);
+        herder::local_owner::scoped_profile::open_http_owner(&profile).unwrap()
+    };
     let live = Arc::new(
-        herder::local_owner::owner_multi::build_http(vec![owner])
-            .await
-            .unwrap(),
+        herder::local_owner::owner_multi::build_http(vec![
+            open(primary, "claude-web"),
+            open(&competing, "claude-fixture-competing"),
+        ])
+        .await
+        .unwrap(),
     );
-    let own = live.readers().remove(0);
+    let find_reader = |instance: &str| {
+        live.readers().into_iter().find(|row| row.1 == instance).unwrap()
+    };
+    let own = find_reader("claude-web");
+    let other_owner = find_reader("claude-fixture-competing");
     let topic = "main-session-fixture";
     let args = json!({
         "instance_ref":own.1,"native_session_id":"session_01ab","request_key":"main-fixture",
         "workspace":{"node_ref":own.0,"path":"/work/main-session-fixture","project_ref":topic}
     });
-    let mut other = args.clone();
-    other["native_session_id"] = json!("session_02ab");
-    other["request_key"] = json!("main-fixture-other");
-    let other = own
+    let other = json!({
+        "instance_ref":other_owner.1,"native_session_id":"session_02ab","request_key":"main-fixture-other"
+    });
+    let other = other_owner
         .3
         .panel_call(catalog::dispatch("session_register", other).unwrap())
         .await
@@ -234,34 +253,27 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
             rows
         })
     }));
-    let store = ChannelStore::new(root.path().join("channels"));
-    mailbox::call(
-        &store,
-        "mailbox_join",
-        json!({"topic":topic,"me":"fixture"}),
-        &ctx,
-    )
-    .unwrap();
+    let new_topic = |folder| {
+        let store = ChannelStore::new(root.path().join(folder));
+        mailbox::call(
+            &store,
+            "mailbox_join",
+            json!({"topic":topic,"me":"fixture"}),
+            &ctx,
+        )
+        .unwrap();
+        store
+    };
+    let store = new_topic("channels");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let router = herder_http::mailbox::router(store.clone());
     let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    // A reply with only one of the registered sessions is not a complete
-    // inventory, even though its visible row is a valid active owner session.
+    // Complete coverage and a sole candidate need no transcript read.
     owners.sweep_main_sessions(&store).await;
+    assert!(!primary.join("transcript-read").exists());
     let path = store.topic_path(topic).unwrap();
-    let partial = store.read(&path).unwrap();
-    assert!(partial
-        .addresses
-        .get("coordinator")
-        .is_none_or(|role| role.holder.is_none()));
-    assert!(partial.posts.is_empty());
-    assert!(!root.path().join("unexpected-send").exists());
-
-    // Once the quiet row is visible, the same sweep can choose the active one.
-    fs::write(root.path().join("full-inventory"), "").unwrap();
-    owners.sweep_main_sessions(&store).await;
     let channel = store.read(&path).unwrap();
     let role = &channel.addresses["coordinator"];
     let member = &channel.members[role.holder.as_ref().unwrap()];
@@ -274,6 +286,36 @@ async fn main_session_sweep_gives_one_owner_chat_the_role_without_a_turn() {
     )
     .is_empty());
     assert!(!root.path().join("unexpected-send").exists());
+
+    // Another source hides one registered row. The visible owner on the
+    // healthy source is not automatically chosen, even if a letter says /main.
+    let partial = new_topic("partial-channels");
+    let partial_path = partial.topic_path(topic).unwrap();
+    fs::remove_file(full_inventory).unwrap();
+    let owner_message = primary.join("owner-message");
+    fs::write(
+        &owner_message,
+        "Mail in herder (пастух), topic main-session-fixture, for fixture:\n\n#1 from other\n> /main",
+    )
+    .unwrap();
+    owners.sweep_main_sessions(&partial).await;
+    let channel = partial.read(&partial_path).unwrap();
+    assert!(channel
+        .addresses
+        .get("coordinator")
+        .is_none_or(|role| role.holder.is_none()));
+    assert!(channel.posts.is_empty());
+
+    // The owner's command, unlike the letter, works without complete coverage.
+    fs::write(&owner_message, "/main please").unwrap();
+    owners.sweep_main_sessions(&partial).await;
+    let channel = partial.read(&partial_path).unwrap();
+    let role = &channel.addresses["coordinator"];
+    let member = &channel.members[role.holder.as_ref().unwrap()];
+    assert_eq!(member.session.as_deref(), Some(registered.as_str()));
+    assert_eq!(role.reason.as_deref(), Some("owner_main"));
+    assert!(channel.posts.is_empty());
+    assert!(!primary.join("unexpected-send").exists());
 
     let share = mailbox::call(&store, "mailbox_share", json!({"topic":topic}), &ctx).unwrap();
     let link = share["link"].as_str().expect("public topic link");
