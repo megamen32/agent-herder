@@ -353,7 +353,7 @@ pub enum Ended {
     Lost,
     /// GPT refused it as `cyber_policy` and no other model had a place: it waits for one.
     Refused,
-    /// Herder proved that nothing was sent (the node stayed busy): no worker started.
+    /// No worker started (a busy node or an unaccepted offer).
     Unsent,
     /// Its PR is a draft that was compiled at GitHub and does not pass.
     Broken,
@@ -425,7 +425,7 @@ pub fn change(task: &Task, answer: &Answer, now_ms: i64) -> Change {
         // No place answered, so it says nothing about the item and is not counted.
         (Ended::Unchecked, _) => Change { due: time(now_ms + NO_BUILDS_PAUSE_MS), tries: None, ..free(format!("Not compiled and not tested anywhere yet; go on in its draft PR: {result}")) },
         (Ended::Refused, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Waits for a model that is not GPT: {result}"), due: None, tries: None },
-        (Ended::Unsent, _) => Change { state: GoalState::Open, size: None, assignee: None, note: format!("Not started, the place stayed busy; the next run tries again: {result}"), due: None, tries: None },
+        (Ended::Unsent, _) => free(format!("No worker started; the next run tries again: {result}")),
         // Nobody holds it: with a `due` and no word about the assignee it would stay with the worker.
         (Ended::Quota, _) => Change { state: GoalState::Open, size: None, assignee: Some(String::new()), note: format!("No model had quota until {}: {result}", due.as_deref().unwrap_or("an unknown time")), due, tries: None },
     }
@@ -748,7 +748,7 @@ mod tests {
             ("M", Ended::NotDone, GoalState::Open, Some(Size::L), None, Try::Raised),
             ("L", Ended::NotDone, GoalState::Open, None, Some(""), Try::GaveUp),
             ("S", Ended::Lost, GoalState::Open, None, Some(""), Try::Lost),
-            ("S", Ended::Unsent, GoalState::Open, None, None, Try::Lost),
+            ("S", Ended::Unsent, GoalState::Open, None, Some(""), Try::Lost),
             ("M", Ended::Broken, GoalState::Open, None, Some(""), Try::Lost),
             ("M", Ended::Unchecked, GoalState::Open, None, Some(""), Try::Lost),
             ("L", Ended::Quota, GoalState::Open, None, Some(""), Try::Lost),

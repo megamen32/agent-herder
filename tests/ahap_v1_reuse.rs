@@ -69,15 +69,22 @@ for line in sys.stdin:
 "#;
 
 fn fixture(harness: &str, mut config: Value) -> (Fixture, AhapOpenCode, SessionAddress) {
-    let dir = std::env::temp_dir().join(format!(
+    let base = format!(
         "herder-v1-reuse-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
+    );
+    let dir = (0u32..)
+        .map(|attempt| std::env::temp_dir().join(format!("{base}-{attempt}")))
+        .find_map(|path| match fs::create_dir(&path) {
+            Ok(()) => Some(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(error) => panic!("cannot create fixture directory {}: {error}", path.display()),
+        })
+        .expect("could not create unique fixture directory");
     fs::write(dir.join("adapter.py"), SCRIPT).unwrap();
     fs::write(
         dir.join("status"),

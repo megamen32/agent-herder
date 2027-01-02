@@ -70,17 +70,24 @@ fn the_letter_asks_first_and_says_how_to_answer_right_after() {
 fn table_what_the_item_says_about_the_member() {
     let late = "The item a went on to another worker; you need not answer it.".to_owned();
     let back = |note: &str| Step::Back { note: note.into(), late: late.clone() };
+    let miss = |note: &str| Step::Miss { note: note.into(), late: late.clone() };
     let reply = |minute: i64| format!("{{\"from\":\"pro100-dot\",\"text\":\"on it\",\"replyTo\":1,\"at\":\"{}\"}}\n", at(minute));
     let letter = "{\"from\":\"herder-hands-r\",\"text\":\"Fix\",\"to\":[\"pro100-dot\"]}\n".to_owned();
     for (case, file, letters, now, wanted) in [
         ("just asked", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 9, Step::Wait),
-        ("not taken in 30 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 30, back("pro100-dot did not take it within 30 minutes.")),
+        ("not taken in 30 minutes", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone(), 30,
+            miss("pro100-dot did not take it within 30 minutes.")),
         ("a take at 20 minutes keeps the item", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))),
             letter.clone() + &reply(20), 32, Step::Wait),
-        ("an answer to the letter counts as taken", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 32, Step::Wait),
-        ("then 45 minutes of nothing", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10), 55, back("pro100-dot took it, then nothing moved for 45 minutes.")),
-        ("an answer to another letter still waits before the deadline", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 29, Step::Wait),
-        ("an answer to another letter does not count at the deadline", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))), letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 30, back("pro100-dot did not take it within 30 minutes.")),
+        ("an answer to the letter counts as taken", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))),
+            letter.clone() + &reply(10), 32, Step::Wait),
+        ("then 45 minutes of nothing", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))),
+            letter.clone() + &reply(10), 55, back("pro100-dot took it, then nothing moved for 45 minutes.")),
+        ("an answer to another letter still waits before the deadline", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))),
+            letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 29, Step::Wait),
+        ("an answer to another letter does not count at the deadline", item("a", "pro100-dot", "open", &format!(r#","at":"{}""#, at(0))),
+            letter.clone() + &reply(10).replace("\"replyTo\":1", "\"replyTo\":7"), 30,
+            miss("pro100-dot did not take it within 30 minutes.")),
         ("active in time", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 26, Step::Wait),
         ("halfway", item("a", "pro100-dot", "active", &format!(r#","at":"{}""#, at(5))), letter.clone(), 28,
             Step::Remind { text: "Finish a.\nAnswer done or blocked with what stops you.".into() }),
@@ -151,4 +158,87 @@ fn a_member_holds_six_items_and_the_least_loaded_counts_its_room() {
     assert_eq!(pick(&got).unwrap().id, "maha-dot");
     let channels = vec![("p".to_owned(), fold(&(join("pro100-dot", "chatgpt:a") + &join("maha-dot", "chatgpt:b") + &held("pro100-dot", 1))))];
     assert_eq!(pick(&seen(&dots, &channels, &Map::new(), 0)).unwrap().id, "maha-dot", "the one with less to do");
+}
+
+#[test]
+fn an_offer_only_moves_the_current_holders_item_or_repeats_its_transfer() {
+    for (holder, state, allowed) in [
+        ("herder-hands-r", "active", true),
+        ("herder-hands-other", "active", false),
+        ("pro100-dot", "open", true),
+        ("pro100-dot", "active", false),
+        ("pro100-dot", "done", false),
+    ] {
+        let channel = fold(&item("a", holder, state, ""));
+        assert_eq!(can_offer(channel.tasks.get("a"), "herder-hands-r", "pro100-dot"), allowed);
+    }
+    assert!(!can_offer(None, "herder-hands-r", "pro100-dot"));
+}
+
+#[test]
+fn only_the_members_answer_or_work_on_the_item_confirms_acceptance() {
+    let given = Given { member: "pro100-dot", given_ms: 0, letter_seq: Some(1), take_ms: TAKE_MS, quiet_ms: QUIET_MS, reminded: false };
+    let reply = json!({"from":"pro100-dot", "text":"on it", "replyTo":1, "at":at(1)}).to_string();
+    let read = r#"{"type":"read","from":"pro100-dot","upTo":1}"#;
+    let unrelated = json!({"from":"pro100-dot", "text":"on another item", "replyTo":2, "at":at(1)}).to_string();
+    for (worker, state, post, want) in [
+        ("pro100-dot", "open", read, false),
+        ("pro100-dot", "open", &unrelated, false),
+        ("pro100-dot", "active", "", true),
+        ("pro100-dot", "open", &reply, true),
+        ("other", "active", &reply, false),
+    ] {
+        let channel = fold(&item("a", worker, state, ""));
+        assert_eq!(accepted(channel.tasks.get("a"), &fold(post), &given), want);
+    }
+}
+
+#[test]
+fn three_distinct_misses_limit_only_that_member_until_it_takes_a_probe() {
+    use crate::application::coordination::hand_out_member_health::notices;
+
+    let dots = ["pro100-dot".to_owned(), "maha-dot".to_owned()];
+    let offer = json!({"from":"herder-hands-r","to":["pro100-dot"],"tag":"important","text":"Take this item"}).to_string();
+    let receipt = |seq: u64, minute: i64, kind: &str| json!({
+        "from":"herder-hands-r","tag":"log","text":"Offer result",
+        "replyTo":seq,"nonce":format!("dot-{kind}-{seq}"),"at":at(minute)
+    }).to_string();
+    let mut roadmap = vec![offer.clone(), receipt(1, 1, "miss"), receipt(1, 1, "miss"),
+        offer.clone(), receipt(4, 3, "miss")];
+    // Deleting unrelated mail leaves a gap in the sequence numbers.
+    let mut project = vec![
+        json!({"id":"unrelated","from":"lead","text":"Earlier mail"}).to_string(),
+        offer.clone(),
+        receipt(2, 2, "miss"),
+        json!({"type":"delete","id":"unrelated","from":"lead"}).to_string(),
+    ];
+    let channels = |roadmap: &[String], project: &[String], held: &str| vec![
+        ("roadmap".into(), fold(&(join("pro100-dot", "chatgpt:a") + &roadmap.join("\n")))),
+        ("project".into(), fold(&(join("maha-dot", "chatgpt:b") + held + &project.join("\n")))),
+    ];
+    let before = channels(&roadmap[..4], &project, "");
+    assert_eq!(seen(&dots, &before, &Map::new(), 4 * MIN)[0].limit, EACH);
+    assert!(notices(&dots, &before).is_empty());
+
+    let limited = channels(&roadmap, &project, "");
+    let people = seen(&dots, &limited, &Map::new(), 4 * MIN);
+    assert_eq!((people[0].limit, people[1].limit, room(&people)), (1, EACH, 1 + EACH));
+    let held = item("probe", "pro100-dot", "active", "");
+    let busy = channels(&roadmap, &project, &held);
+    let people = seen(&dots, &busy, &Map::new(), 4 * MIN);
+    assert_eq!((people[0].why, room(&people)), (Some(BUSY), EACH));
+    assert_eq!(pick(&people).unwrap().id, "maha-dot");
+
+    let letters = notices(&dots, &limited);
+    let [letter] = letters.as_slice() else { panic!("expected exactly one coordinator notice") };
+    assert_eq!((letter.topic.as_str(), letter.to.as_slice()), ("roadmap", &["coordinator".to_owned()][..]));
+    assert_eq!(notices(&dots, &busy)[0].nonce, letter.nonce);
+    roadmap.push(json!({"from":letter.me,"text":letter.text,"nonce":letter.nonce}).to_string());
+    assert!(notices(&dots, &channels(&roadmap, &project, "")).is_empty());
+
+    project.extend([offer, receipt(4, 5, "taken")]);
+    let recovered = channels(&roadmap, &project, &held);
+    let people = seen(&dots, &recovered, &Map::new(), 5 * MIN);
+    assert_eq!((people[0].limit, people[0].why, room(&people)), (EACH, None, 2 * EACH - 1));
+    assert!(notices(&dots, &recovered).is_empty());
 }

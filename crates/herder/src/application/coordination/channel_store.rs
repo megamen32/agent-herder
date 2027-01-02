@@ -108,6 +108,21 @@ impl ChannelStore {
         }
     }
 
+    /// One offer admission at a time across topics and workflow runs.
+    pub(super) fn with_member_offers<R>(&self, offer: impl FnOnce() -> R) -> io::Result<R> {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.root)?;
+        let file = open(&self.root.join("member-offers.lock"))?;
+        let _lock = Lock::exclusive(&file)?;
+        Ok(offer())
+    }
+
+    pub(super) fn read_topics(&self) -> io::Result<Vec<(String, Channel)>> {
+        Ok(self.topics()?.into_iter().filter_map(|topic| {
+            let channel = self.read(&self.topic_path(&topic)?).ok()?;
+            Some((topic, channel))
+        }).collect())
+    }
+
     /// Locks the file, folds it, lets `decide` choose a line and appends it.
     /// The file is created only when there is something to write; `decide`
     /// may run twice (once on the empty channel to find that out).

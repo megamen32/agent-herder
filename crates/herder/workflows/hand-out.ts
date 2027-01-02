@@ -378,6 +378,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       }
     }
     let asked = 0;
+    let offers = 0;
     // Any change of a branch counts as its planner's decision, so a planner waits for the reset in its run.
     const runner = (places: Place[]) => {
       let current = places;
@@ -403,11 +404,13 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       const chosen = (await call("goal_list", { hand: { ...hand, rooms } })).hand;
       if (!chosen.pick) return { back: true, note: `No member of ${members.join(", ")} was free: ${chosen.seen.map((s: any) => `${s.id} ${s.why}`).join("; ")}.` };
       const member = chosen.pick.id;
-      asked += 1;
       const actions: any[] = [];
       const record = (kind: string, detail: unknown, atMs?: number) => actions.push({ kind, detail: String(detail ?? ""), atMs });
       // Written in the member's name, so that herder sends no letter of its own: the one below is the only one.
-      await call("goal_set", { topic, me: member, id: start.id, state: "open", assignee: member });
+      const offer = await call("goal_set", { topic, me: member, id: start.id, state: "open", assignee: member, offerFrom: start.me });
+      if (offer.gone) return { gone: true };
+      if (offer.offered === false || offer.heldBy) return { back: true, note: `${member} no longer had a free slot.` };
+      const attempt = ++offers;
       record("goal_set active", `item=${start.id}; assignee=${member}`);
       const givenMs = await now();
       let reminded = false;
@@ -418,7 +421,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
           topic,
           item: start.id,
           member,
-          attempt: asked,
+          attempt,
           session: chosen.pick.session,
           folder: start.folder,
           prompt,
@@ -437,9 +440,17 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         return { ...result, dotActionExport: exported.id, dotSession: chosen.pick.session };
       };
       const watch = { topic, id: start.id, member, givenMs, letterTopic: chosen.pick.topic, letterSeq: sent.post?.seq, takeMs, quietMs: args.quietMs };
+      let acknowledged = false;
       for (;;) {
         await sleep(args.lookMs ?? 60000);
-        const seen = (await call("goal_list", { watch: { ...watch, reminded } })).watch;
+        const { watch: seen, taken } = await call("goal_list", { watch: { ...watch, reminded } });
+        if (!acknowledged && taken && watch.letterSeq) {
+          await call("mailbox_post", {
+            topic: watch.letterTopic, me: start.me, tag: "log",
+            replyTo: watch.letterSeq, nonce: `dot-taken-${watch.letterSeq}`, text: `${member} took ${start.id}.`,
+          });
+          acknowledged = true;
+        }
         if (seen.step === "remind") {
           await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: seen.text, nonce: letterNonce(start.id, givenMs, "remind") });
           record("mailbox_post reminder", seen.text, await now());
@@ -449,11 +460,26 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         if (seen.step === "wait") continue;
         if (seen.step === "gone") return { gone: true };
         record(`goal_list ${seen.step}`, seen.note);
+        const missed = seen.step === "miss";
+        if (!missed) asked += 1;
+        if (missed && watch.letterSeq) {
+          // Record the miss before freeing the slot, so a concurrent offer sees the reduced limit.
+          try {
+            await call("mailbox_post", {
+              topic: watch.letterTopic, me: start.me, to: [member], tag: "log", text: seen.late,
+              replyTo: watch.letterSeq, nonce: `dot-miss-${watch.letterSeq}`,
+            });
+          } catch (error) {
+            await log(`Dot miss receipt for ${member}/${start.id} failed; returning the item: ${failure(error)}`);
+          }
+        }
         await call("goal_set", { ...item, state: "active", assignee: start.me, note: seen.note });
         if (seen.step === "done") return exportResult({ outcome: "done", result: seen.note, pr: seen.pr, member });
-        await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: letterNonce(start.id, givenMs, "late") });
+        if (!missed || !watch.letterSeq) {
+          await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: letterNonce(start.id, givenMs, "late") });
+        }
         record("mailbox_post hand-back", seen.late, await now());
-        return { back: true, note: seen.note, ...(await exportResult({ outcome: "not_done", result: seen.note, member })) };
+        return { back: true, note: seen.note, ...(await exportResult({ outcome: missed ? "unsent" : "not_done", result: seen.note, member })) };
       }
     };
     let answer: any;
@@ -538,7 +564,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         const note = start.awaited ? `\n${await merged(answer.pr)}` : "";
         answer = { ...answer, result: `${answer.result}\n${answer.pr}${note}` };
       }
-      if (!answer) answer = { outcome: "not_done", result: prompt.slice(start.prompt.length).trim() };
+      if (!answer) answer = { outcome: asked ? "not_done" : "unsent", result: prompt.slice(start.prompt.length).trim() };
     } catch (error) {
       // Herder proved that nothing was sent (the node stayed busy): the item is open for the next run.
       const busy = (error as any)?.unsent === true && (error as any)?.busy === true;
@@ -561,7 +587,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
     };
   };
   const list = await call("goal_list", { start: 100 });
-  // A place whose sign-in was refused is passed over for an hour; its coordinator gets one letter (same nonce, one letter).
+  // Herder gives each coordinator warning a stable nonce, so a retry never writes a second letter.
   for (const letter of list.letters ?? []) {
     try { await herder("mailbox_post", { ...letter, tag: "important" }); } catch (_) { /* the next run writes it */ }
   }
