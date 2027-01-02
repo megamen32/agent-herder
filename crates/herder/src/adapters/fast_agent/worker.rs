@@ -229,7 +229,7 @@ fn execute(
     }
     let home = PathBuf::from(env::var_os("FAST_AGENT_HOME").unwrap());
     let cwd = row["info"]["cwd"].as_str().unwrap();
-    let spec = row["info"]["model"].as_str().unwrap();
+    let spec = row["info"]["model"].as_str().unwrap().to_owned();
     let previous = row["nativeId"].as_str();
     let text = prompt(row, false);
     // Non-JSON prompt files are templates with role and resource delimiters.
@@ -253,7 +253,7 @@ fn execute(
             "-x",
             "--quiet",
             "--model",
-            spec,
+            spec.as_str(),
             "--trajectory-output",
         ])
         .arg(&trajectory)
@@ -281,7 +281,7 @@ fn execute(
     });
     let verified = native.is_some();
     if let Some((id, session)) = native {
-        if let Some(mut record) = usage(&trace, &session, spec) {
+        if let Some(mut record) = usage(&trace, &session, &spec) {
             record["timestamp"] = json!(now());
             if let Ok(mut file) = File::options()
                 .append(true)
@@ -313,7 +313,7 @@ fn execute(
     }
     Ok(if verified {
         let text = answer.trim_end().to_owned();
-        if let Some(model) = observed_opencodex(&trace, spec) {
+        if let Some(model) = observed_opencodex(&trace, &spec) {
             Outcome::AnswerWithModel { text, model }
         } else {
             Outcome::Answer(text)
