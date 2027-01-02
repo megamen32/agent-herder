@@ -400,3 +400,32 @@ def test_ci_marks_workflow_preserves_standing_integration():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_rule_reason_tracks_the_exact_line_without_chat_text():
+    policy = "AGENTS.md"
+    sidecar = policy + ".reasons.toml"
+    row = (
+        '[[rule]]\nline = "- Keep the legacy gate."\n'
+        'why = "Stop the legacy gate from losing jobs."\n'
+        'source = "issue #12"\n'
+        'retire = "remove legacy-gate-rule size=S to=native-gate when=gone:legacy.toml"\n'
+    )
+    before = {policy: "- Keep the legacy gate.\n", sidecar: row, "legacy.toml": None}
+    after = {path: text for path, text in before.items() if path != "legacy.toml"}
+
+    def report(tree):
+        marks, _ = ci.collect_marks(tree)
+        return ci.scan_report("agent-herder", "a" * 40, tree, marks, dt.date(2027, 1, 2))
+
+    first, second = [report(tree)["marks"][0] for tree in (before, after)]
+    assert first["when_true"] is False
+    assert second["when_true"] is True
+    assert first["id"] == second["id"] == "legacy-gate-rule"
+    assert second["where"] == "AGENTS.md:1"
+    assert second["rule"] == "- Keep the legacy gate."
+    assert second["text"] == "Stop the legacy gate from losing jobs."
+    assert not ci.pr_findings(before, after)[0]
+    assert ci.pr_findings(before, {policy: before[policy]})[0]
+    assert ci.pr_findings(before, {**before, policy: before[policy] + "- New guard.\n"})[0]
+    assert not ci.pr_findings(before, {policy: "", sidecar: ""})[0]

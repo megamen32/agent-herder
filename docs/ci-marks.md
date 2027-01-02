@@ -136,6 +136,48 @@ Two different things were mixed under "срок". They are separate keys.
 
 **A guard that carries its reason.** Code or a rule that exists only because of some cause (a workaround, a fallback, a safety check) gets `remove when=<the cause is gone>` with the cause named in the text. When the cause goes, the mark fires and the guard goes with it. No extra key is needed for this.
 
+### Rule reasons
+
+Beside a rule file use `FILE.reasons.toml` (for example `AGENTS.md.reasons.toml`
+or `SKILL.md.reasons.toml`). This is input to the checker, not to the agent
+prompt. List every nonblank `AGENTS.md` line, including headings and
+generated boundary comments; for a skill, check or settings file, list
+the lines that actually impose rules. Match the exact line, not its line
+number, so an insertion does not move a reason onto a different rule.
+
+```toml
+[[rule]]
+line = "- Check the legacy queue before retrying."
+why = "The legacy queue cannot confirm an interrupted write."
+source = "issue #12"
+retire = "remove legacy-queue-rule size=S to=native-receipts when=gone:legacy/queue"
+# owner = true  # if this wording is the owner's instruction
+```
+
+`retire` is optional and is an ordinary `CI-MARK remove` header. The
+sidecar supplies the scope (the one rule line) and the mark's text
+(`why`). Use an observable `when=`; don't make up a date and don't tie
+the removal to someone else's item. If the condition needs a manual
+judgment, omit `retire`. Removing the mark alone does not count as
+removing the rule. For a live rule whose provenance is unknown, record
+the inferred reason as such; try without it only where rollback and
+observation are available. Never infer permission to remove an owner's
+instruction.
+
+The existing `ci_marks.py pr` check validates changed rule/sidecar pairs.
+`ci_marks.py scan --json` sends retirement marks to the same Herder
+workflow; the rest of the reasons stay out of the report. When the signal
+first holds, the workflow makes one item with the observed condition and
+asks for evidence that the harm doesn't return. For `owner = true` it
+asks the owner once instead of handing out a removal. A vanished mark
+by itself isn't proof the harm stayed gone.
+
+The global source is server-100's real `~/AGENTS.md`, not a public Git
+copy. Keep its sidecar next to it on server-100 and check it there with
+`python3 scripts/rule_reasons.py ~/AGENTS.md`. The fleet sync still
+copies only the rule file; the private sidecar is not a GitHub report
+source. It records provenance, not unattended changes to fleet policy.
+
 | `when=` | True when | Who evaluates |
 |---|---|---|
 | `gone:<path>` | the path no longer exists on main | scanner |
