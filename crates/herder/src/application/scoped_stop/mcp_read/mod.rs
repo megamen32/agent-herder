@@ -31,3 +31,6 @@ use native_page::*;
 pub use application::ScopedReadApplication;
 pub use index_observation::IndexObservationSlot;
 pub use reader::ScopedMessageReader;
+
+/// Internal first-page cursor for file attribution; not a public MCP argument.
+pub const FILE_EDITOR_MESSAGE_CURSOR: &str = "message-file-editor-v1";

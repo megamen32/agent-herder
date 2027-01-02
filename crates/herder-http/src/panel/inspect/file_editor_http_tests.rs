@@ -32,14 +32,15 @@ impl ApplicationPort for InspectorOwner {
                         ),
                         ("codex", "fixture-session", Some("fixture-host"))
                     );
-                    json!({"session_ref":"session:fixture","owner":{"instance_ref":"fixture-instance",
+                    json!({"session_ref":"session:fixture","owner":{"instance_ref":"codex-local",
                         "node_ref":"fixture-host","harness":"codex","native_session_id":"fixture-session"}})
                 }
                 catalog::Request::Sessions(catalog::Sessions::List { .. }) => json!({"sessions":[{
                     "session_ref":"session:fixture","id":"fixture-session","native":{"id":"fixture-session","cwd":self.cwd}
                 }]}),
-                catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) => {
+                catalog::Request::Session(catalog::Session::Messages { session_ref, cursor, .. }) => {
                     assert_eq!(session_ref, "session:fixture");
+                    assert_eq!(cursor.as_deref(), Some(herder::application::scoped_stop::mcp_read::FILE_EDITOR_MESSAGE_CURSOR));
                     json!({"page":{"complete":true,"messages":self.messages}})
                 }
                 _ => panic!("unexpected inspection operation {request:?}"),
@@ -117,7 +118,7 @@ async fn inspector_exact_file_editor_uses_commit_or_matching_success_and_never_g
     ));
     let panel = Panel {
         sources: crate::panel::fixed_sources(vec![crate::panel::Source::new(
-            "fixture-instance",
+            "codex-local",
             "fixture-host",
             "codex",
             owner.clone(),

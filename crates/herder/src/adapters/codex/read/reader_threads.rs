@@ -4,6 +4,13 @@ impl CodexReader {
         self.connection.instance_id()
     }
 
+    /// Native rollout events with tool receipts for on-demand file attribution.
+    pub fn file_editor_messages(&self, thread_id: &str) -> Option<Vec<Value>> {
+        (!thread_id.is_empty())
+            .then(|| crate::adapters::codex::ahap_projection::projected_rollout(&self.instance.code_home, thread_id))
+            .flatten()
+    }
+
     pub fn list_threads(
         &mut self,
         cursor: Option<&str>,

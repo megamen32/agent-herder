@@ -82,4 +82,13 @@ impl ScopedMessageReader for CodexReader {
             json!({"messages":messages,"next_cursor":page.next_cursor,"backwards_cursor":page.backwards_cursor}),
         )
     }
+    fn read_file_editor_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
+        if self.instance_id() != address.instance.instance_id {
+            return Err(());
+        }
+        Ok(match self.file_editor_messages(&address.native_session_id) {
+            Some(messages) => json!({"messages":messages,"next_cursor":null,"complete":true}),
+            None => json!({"messages":[],"next_cursor":null,"complete":false}),
+        })
+    }
 }

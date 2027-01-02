@@ -80,4 +80,11 @@ impl ScopedMessageReader for SharedRead {
         let mut r = self.0.lock().map_err(|_| ())?;
         ScopedMessageReader::read_messages(&mut *r, a)
     }
+    fn read_file_editor_messages(
+        &mut self,
+        address: &SessionAddress,
+    ) -> Result<serde_json::Value, ()> {
+        let mut reader = self.0.lock().map_err(|_| ())?;
+        ScopedMessageReader::read_file_editor_messages(&mut *reader, address)
+    }
 }
