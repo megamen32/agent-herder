@@ -222,16 +222,31 @@ fn main_repository(git: &str) -> Option<PathBuf> {
     Some(PathBuf::from(main)).filter(|path| path.is_absolute())
 }
 
-fn worktree_repository(root: &Path, git_file: &str) -> Option<PathBuf> {
-    let git = git_file.trim().strip_prefix("gitdir:")?.trim();
-    // Relative gitdir entries are resolved from the directory containing
-    // the .git file, not Herder's process cwd. Resolve the Git metadata
-    // directory before extracting the project path (also for bare repos).
-    if Path::new(git).is_absolute() {
-        main_repository(git)
+#[derive(Debug, PartialEq, Eq)]
+enum WorktreeGitDir {
+    Absolute(PathBuf),
+    NeedsCanonicalization(PathBuf),
+}
+
+/// Parse the .git file and anchor a relative gitdir at the directory containing it.
+fn worktree_git_dir(root: &Path, git_file: &str) -> Option<WorktreeGitDir> {
+    let git = Path::new(git_file.trim().strip_prefix("gitdir:")?.trim());
+    if git.is_absolute() {
+        Some(WorktreeGitDir::Absolute(git.to_path_buf()))
     } else {
-        main_repository(root.join(git).canonicalize().ok()?.to_str()?)
+        Some(WorktreeGitDir::NeedsCanonicalization(root.join(git)))
     }
+}
+
+fn worktree_repository(root: &Path) -> Option<PathBuf> {
+    let git_file = std::fs::read_to_string(root.join(".git")).ok()?;
+    let git = match worktree_git_dir(root, &git_file)? {
+        WorktreeGitDir::Absolute(path) => path,
+        // Resolve the metadata directory before extracting the project path,
+        // including for linked worktrees of bare repositories.
+        WorktreeGitDir::NeedsCanonicalization(path) => path.canonicalize().ok()?,
+    };
+    main_repository(git.to_str()?)
 }
 
 /// The name of the repository behind the remote `origin`, from a git config.
@@ -248,7 +263,7 @@ fn origin(config: &str) -> Option<PathBuf> {
 pub fn paths(folder: &str) -> Vec<PathBuf> {
     let folder = PathBuf::from(folder);
     let root = folder.ancestors().find(|path| path.join(".git").exists());
-    let main = root.and_then(|root| worktree_repository(root, &std::fs::read_to_string(root.join(".git")).ok()?));
+    let main = root.and_then(worktree_repository);
     let config = main.as_deref().or(root).and_then(|main| std::fs::read_to_string(main.join(".git/config")).ok());
     let name = config.and_then(|text| origin(&text));
     [Some(folder), main, name].into_iter().flatten().collect()
@@ -401,6 +416,32 @@ mod tests {
             assert_eq!(origin(&config), expected.map(PathBuf::from), "{url}");
         }
         assert_eq!(origin("[remote \"origin\"]\n[remote \"fork\"]\n\turl = x/y"), None);
+    }
+
+    #[test]
+    fn a_relative_gitdir_is_anchored_at_each_worktree_root() {
+        use WorktreeGitDir::{Absolute, NeedsCanonicalization};
+
+        for (root, git_file, expected) in [
+            (
+                "/w/one",
+                " gitdir: ../films/.git/worktrees/one\n",
+                Some(NeedsCanonicalization("/w/one/../films/.git/worktrees/one".into())),
+            ),
+            (
+                "/w/elsewhere/two",
+                "gitdir: ../../films.git/worktrees/two\r\n",
+                Some(NeedsCanonicalization("/w/elsewhere/two/../../films.git/worktrees/two".into())),
+            ),
+            (
+                "/w/one",
+                "gitdir: /w/films/.git/worktrees/one",
+                Some(Absolute("/w/films/.git/worktrees/one".into())),
+            ),
+            ("/w/one", "not a gitdir", None),
+        ] {
+            assert_eq!(worktree_git_dir(Path::new(root), git_file), expected, "{git_file:?}");
+        }
     }
 
     #[test]
