@@ -14,14 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5b6d63ab263d44a4e36508e26738ffeae3f0f4ce
-          fetch-depth: 2
+          ref: 1b3ff43fd4e2c0d13fb2b7d88567f715979215f8
+          fetch-depth: 3
           persist-credentials: false
       - name: RED — same fixture with the old delivery guard
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = 62629a8f5e6d8b94bdd66cc5d9728b6c1e542e3a
-          git restore --source=HEAD^ -- crates/herder/src
+          test "$(git rev-parse HEAD~2)" = 62629a8f5e6d8b94bdd66cc5d9728b6c1e542e3a
+          git restore --source=HEAD~2 -- crates/herder/src
           umask 077
           export TMPDIR="$(mktemp -d "$RUNNER_TEMP/red.XXXXXX")"
           log="$TMPDIR/test.log"
@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           git restore --source=HEAD -- crates/herder/src
-          test "$(git rev-parse HEAD)" = 5b6d63ab263d44a4e36508e26738ffeae3f0f4ce
+          test "$(git rev-parse HEAD)" = 1b3ff43fd4e2c0d13fb2b7d88567f715979215f8
           git diff --exit-code HEAD
           umask 077
           export TMPDIR="$(mktemp -d "$RUNNER_TEMP/green.XXXXXX")"
