@@ -9,6 +9,8 @@ describe("hooks on the extensions page", () => {
     expect(partRunView({ ...part, lastRun: null }, time)).toMatchObject({
       description: expect.stringMatching(/^В конце хода/), when: "Ещё не запускался", status: null,
     });
+    expect(partRunView({ ...part, id: "memory-brief", events: ["SessionStart"], lastRun: null }, time).description)
+      .toBe("В начале чата добавляет краткую сводку памяти проекта и общих заметок.");
     const run = { at: "2026-12-30T09:00:00Z", fault: null };
     expect(partRunView({ ...part, lastRun: run }, time)).toMatchObject({ when: "30.12.2026, 09:00", status: "Без сбоя", tone: "ok" });
     expect(partRunView({ ...part, id: "graphify", events: ["PreToolUse"], lastRun: { ...run, at: "invalid", fault: "raw command failure" } }, time))
