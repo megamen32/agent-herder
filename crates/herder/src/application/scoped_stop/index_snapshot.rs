@@ -95,7 +95,14 @@ impl ScopedAuthority {
                 Action::Read,
             )
             .map_err(|_| GateError::Invalid)?;
-        let (_gate, mut writer) = self.lock_bounded(Self::INDEX_WAIT)?;
+        let wait = match crate::application::session_search_budget::current() {
+            Some(budget) => budget
+                .remaining()
+                .ok_or(GateError::Busy)?
+                .min(Self::INDEX_WAIT),
+            None => Self::INDEX_WAIT,
+        };
+        let (_gate, mut writer) = self.lock_bounded(wait)?;
         let address = writer
             .resolve(session)
             .map_err(|_| GateError::Unavailable)?

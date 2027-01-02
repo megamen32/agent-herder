@@ -375,9 +375,12 @@ impl NativeServer {
             result
         });
         let result = if read {
-            match tokio::time::timeout_at(deadline, task).await {
+            match tokio::time::timeout_at(deadline, &mut task).await {
                 Ok(result) if !search || tokio::time::Instant::now() < deadline => result,
                 _ => {
+                    if search {
+                        task.abort(); // Prevent queued searches from starting after their deadline.
+                    }
                     *isolation.retry_after.lock().unwrap() =
                         Some(std::time::Instant::now() + isolation.read_timeout);
                     return Some(failure("owner_read_timeout", isolation.read_timeout));

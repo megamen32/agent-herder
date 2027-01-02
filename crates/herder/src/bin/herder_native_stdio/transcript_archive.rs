@@ -78,7 +78,23 @@ pub(super) fn rollout(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>>
     let source = rollout_file(home, path)?;
     let mut bytes = Vec::new();
     let before = source.metadata()?;
-    (&source).take(before.len()).read_to_end(&mut bytes)?;
+    let mut bounded = (&source).take(before.len());
+    if let Some(budget) = herder::application::session_search_budget::current() {
+        let mut chunk = [0; 64 * 1024];
+        loop {
+            if budget.remaining().is_none() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "session search stopped"));
+            }
+            match bounded.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    } else {
+        bounded.read_to_end(&mut bytes)?;
+    }
     if bytes.len() as u64 != before.len() || source.metadata()?.modified()? != before.modified()? {
         return Err(io::Error::other("rollout changed during snapshot"));
     }

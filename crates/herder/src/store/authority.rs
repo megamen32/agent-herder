@@ -417,6 +417,14 @@ impl Reservation {
         remaining()?;
         let db = Writer::configure(db, version)?;
         db.busy_timeout(remaining()?)?;
+        let search_budget = crate::application::session_search_budget::current();
+        if let Some(budget) = search_budget.as_ref() {
+            // Bound both expensive SQLite work and lock contention by the same
+            // request budget used by native readers. Lease cleanup removes both.
+            let progress_budget = budget.clone();
+            db.progress_handler(1_000, Some(move || progress_budget.remaining().is_none()))?;
+            db.busy_handler(Some(search_busy))?;
+        }
         if self
             .pool
             .as_ref()
@@ -428,6 +436,7 @@ impl Reservation {
             connection: Lease {
                 db: Some(db),
                 permit: Some(self),
+                search_limited: search_budget.is_some(),
             },
         })
     }
@@ -474,15 +483,31 @@ impl Drop for Reservation {
     }
 }
 
+fn search_busy(_: i32) -> bool {
+    let Some(budget) = crate::application::session_search_budget::current() else {
+        return false;
+    };
+    let Some(delay) = crate::application::session_search_budget::retry_delay(
+        budget.remaining(),
+        Duration::from_millis(5),
+    ) else {
+        return false;
+    };
+    std::thread::sleep(delay);
+    budget.remaining().is_some()
+}
+
 pub(crate) struct Lease {
     db: Option<Connection>,
     permit: Option<Reservation>,
+    search_limited: bool,
 }
 impl From<Connection> for Lease {
     fn from(db: Connection) -> Self {
         Self {
             db: Some(db),
             permit: None,
+            search_limited: false,
         }
     }
 }
@@ -508,9 +533,12 @@ impl Drop for Lease {
         let Some(permit) = &self.permit else { return };
         let Some(pool) = &permit.pool else { return };
         let Some(db) = self.db.take() else { return };
-        // A search deadline is request-local. Clear its handler before any
-        // cleanup SQL as well as before lending the connection to another read.
-        if db.progress_handler(0, None::<fn() -> bool>).is_err() {
+        // Clear request-local handlers before rollback or pool reuse. A failed
+        // reset discards the connection rather than leaking search cancellation.
+        if db.progress_handler(0, None::<fn() -> bool>).is_err()
+            || (self.search_limited
+                && db.busy_handler(None::<fn(i32) -> bool>).is_err())
+        {
             return;
         }
         if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
