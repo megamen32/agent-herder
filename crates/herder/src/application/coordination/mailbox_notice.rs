@@ -287,4 +287,18 @@ mod tests {
         assert!(text.contains("#4 from a4 [report]"));
     }
 
+    #[test]
+    fn the_transport_limit_includes_the_rest_of_the_notice() {
+        let lines = "x\n".repeat(5900);
+        assert!(lines.len() <= FULL_CHARS);
+        let Notice { text, given } = shown(vec![
+            item_letter(1, true, lines),
+            letter(2, Some(Tag::Important), "small".into()),
+        ]);
+        assert!(crate::domain::attachment::browser_message_fits(&text),
+            "headers and how-to count as well: {} UTF-16 units", text.encode_utf16().count());
+        assert_eq!(given, [2]);
+        assert!(text.contains("Too long to show here: #1 from a1 [important]"));
+    }
+
 }
