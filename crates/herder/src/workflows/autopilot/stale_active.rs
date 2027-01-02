@@ -1,5 +1,5 @@
 //! Stale active starts. A chat record keeps `active` and its role reservation until the tick stops
-//! the run. When the chat-run job ends outside the tick (a herder restart,
+//! the run. When the chat-run job ends outside the tick (for example,
 //! a cancel), nothing else writes the record, so its roles stay reserved. This module decides from
 //! the job state whether an active start is stale. All functions are pure; the reads and the CAS
 //! save are in `tick_edge::clear_stale_active`.
@@ -33,7 +33,7 @@ pub enum Liveness {
 /// failed, cancelled or completed job is over. Every other state is unknown.
 pub fn liveness(lookup: &RunLookup) -> Liveness {
     match lookup {
-        RunLookup::Job(JobState::Running | JobState::Waiting) => Liveness::Alive,
+        RunLookup::Job(JobState::Running | JobState::Waiting | JobState::Interrupted) => Liveness::Alive,
         RunLookup::NotFound
         | RunLookup::Job(JobState::Failed | JobState::Cancelled | JobState::Completed) => {
             Liveness::Over
@@ -130,7 +130,7 @@ mod tests {
             (RunLookup::Job(JobState::Queued), Some(1_799), false),
             (RunLookup::Job(JobState::Queued), Some(1_800), true),
             (RunLookup::Job(JobState::Cancelling), Some(1_800), true),
-            (RunLookup::Job(JobState::Interrupted), Some(0), false),
+            (RunLookup::Job(JobState::Interrupted), Some(10_000), false),
             (RunLookup::NoRunId, Some(1_799), false),
             (RunLookup::NoRunId, Some(1_800), true),
             (RunLookup::Unread, Some(1_799), false),
@@ -158,7 +158,7 @@ mod tests {
             (RunLookup::NotFound, Liveness::Over),
             (RunLookup::Job(JobState::Queued), Liveness::Unknown),
             (RunLookup::Job(JobState::Cancelling), Liveness::Unknown),
-            (RunLookup::Job(JobState::Interrupted), Liveness::Unknown),
+            (RunLookup::Job(JobState::Interrupted), Liveness::Alive),
             (RunLookup::NoRunId, Liveness::Unknown),
             (RunLookup::Unread, Liveness::Unknown),
         ];
