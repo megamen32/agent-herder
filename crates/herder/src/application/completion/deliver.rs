@@ -56,6 +56,7 @@ pub fn deliver_due_if<S: OutboxStore>(
 ) -> usize {
     let timeout = failure_timeout();
     let Ok(Ok(ready)) = store.look(|writer| super::routes::ready_records(writer.connection(), now())) else {
+        note("parent completion callback pass skipped: ready records unavailable".into());
         return 0;
     };
     let ready: Vec<_> = ready
@@ -64,9 +65,11 @@ pub fn deliver_due_if<S: OutboxStore>(
         .collect();
     let mut sent = 0;
     let mut busy_parents = HashSet::new();
+    let (mut busy_skipped, mut claim_skipped, mut claim_unavailable) = (0usize, 0usize, 0usize);
     for plan in plans(&ready) {
         let item = &plan.items[0];
         if busy_parents.contains(&item.parent) {
+            busy_skipped += 1;
             continue;
         }
         let lease_ms = if item.parent.0.starts_with("claude-web:") {
@@ -82,7 +85,14 @@ pub fn deliver_due_if<S: OutboxStore>(
                 note("parent completion callback bundle manifest missing; outcome unknown".into());
                 continue;
             }
-            _ => continue,
+            Ok(Ok(Claim::Skip | Claim::Missing(false))) => {
+                claim_skipped += 1;
+                continue;
+            }
+            _ => {
+                claim_unavailable += 1;
+                continue;
+            }
         };
         let count = dispatch.leases.len();
         let mut attempted = send(&dispatch.item);
@@ -135,6 +145,9 @@ pub fn deliver_due_if<S: OutboxStore>(
         } else if attempted.is_ok() {
             sent += count;
         }
+    }
+    if busy_skipped + claim_skipped + claim_unavailable > 0 {
+        note(format!("parent completion callback claim skipped: parent_busy={busy_skipped} not_claimed={claim_skipped} unavailable={claim_unavailable}"));
     }
     // A due row may have just learned that its parent is busy. Judge the
     // stored observation before making a failure notice, not before the probe.

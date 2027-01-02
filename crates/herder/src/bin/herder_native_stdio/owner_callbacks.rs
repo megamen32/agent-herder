@@ -259,6 +259,9 @@ pub(super) fn start(bindings: Weak<Roster<BoundOwner>>) -> CallbackWaker {
                 (owners,plan,started.elapsed())
             }).await else { continue };
             let (registered,pending,scheduled)=(plan.registered,plan.pending,plan.scheduled_reads());
+            if let Some(line) = plan.skip_summary() {
+                herder::application::log_queue::line(line);
+            }
             dispatch_plan(owners,state.clone(),plan);
             if registered > 0 && (event || elapsed >= Duration::from_millis(500) || scheduled > 0 || tick.is_multiple_of(15)) {
                 let kind = if event { "event" } else { "scan" };

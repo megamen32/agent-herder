@@ -336,7 +336,10 @@ impl Runner {
                     return message_response(messages, include_observation);
                 }
                 let id = session_id(params)?;
-                if let Some(rows) = params.get("confirmMessageId").and_then(Value::as_str).and_then(|message| sessions.confirmed_row(config, id, message)) {
+                if let Some(message) = params.get("confirmMessageId") {
+                    let rows = message.as_str()
+                        .and_then(|message| sessions.confirmed_row(config, id, message))
+                        .ok_or(RpcError::Invalid)?;
                     return message_response(rows, include_observation);
                 }
                 let messages = match sessions.messages(config, id, size).await {

@@ -53,6 +53,9 @@ fn pure_pass_ignores_recorded_enrollments_before_selecting_pending_work() {
     let mut state=ScanState::default();
     let plan=plan_observed(vec![group(0,rows)],&mut state,ScanKind::Full,1);
     assert_eq!((plan.registered,plan.pending,plan.scheduled_reads()),(631,1,1));
+    let summary = plan.skip_summary().expect("recorded callbacks must be observable");
+    assert!(summary.contains("recorded=630"));
+    assert!(!summary.contains("done-0"));
     assert_eq!(plan.work[0].child.reference,"pending");
     assert_eq!(state.busy,HashSet::from([0]));
 }
