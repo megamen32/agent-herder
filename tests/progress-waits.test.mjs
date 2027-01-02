@@ -371,6 +371,15 @@ test("map filters keep visible chains and neighbours of hidden cards", () => {
   assert.equal(map.chains[0].holder.items[0].id, "working");
 });
 
+test("a branch-only wait stays visible in the filtered wait map", () => {
+  const fixtures = items([task("waiter", { standing: "after", after: ["branch-id"] }),
+    task("branch-id", { standing: "branch", title: "Переход без имён" })]);
+  const map = page.filteredWaitMap(fixtures, "t", new Set(["open", "done"]));
+  assert.deepEqual(map.loose.map(i => i.id), ["waiter"]);
+  assert.equal(map.loose[0].said, "ждёт ветку «Переход без имён»");
+  assert.equal(map.waiting, 0);
+});
+
 test("question text accepts the server's 160 Unicode scalar limit", () => {
   const question = "x".repeat(159) + "😀";
   const rows = page.waitItems([], [], new Set(), now, [], [

@@ -249,9 +249,9 @@ function filteredWaitMap(items, project, hidden) {
     .map(i => [i.key, i])).values()];
   const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
   const original = waitMap(canonical, project), all = members(original), visible = all.filter(i => !hidden.has(i.kind));
-  if (visible.length === all.length) return { ...original, loose: [] };
+  if (visible.length === all.length && !items.some(i => i.said?.startsWith("ждёт ветку «") && !hidden.has(i.filterKind || i.kind))) return { ...original, loose: [] };
   const map = waitMap(visible, project), drawn = new Set(members(map).map(i => i.key));
-  return { ...map, loose: visible.filter(i => !drawn.has(i.key) && i.key !== CHECKS) };
+  return { ...map, loose: [...visible.filter(i => !drawn.has(i.key) && i.key !== CHECKS), ...items.filter(i => i.said?.startsWith("ждёт ветку «") && !hidden.has(i.filterKind || i.kind) && !drawn.has(i.key))] };
 }
 /* За выбранным делом идём только по стрелкам, перед ним — только против. */
 function waitWay(boxes, id) {
