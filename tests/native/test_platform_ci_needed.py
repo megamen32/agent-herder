@@ -12,6 +12,27 @@ spec.loader.exec_module(m)
 
 
 class PlatformCI(unittest.TestCase):
+    def test_batch_base_manifest_validation_without_io(self):
+        sha = "a" * 40
+        member = [1, sha]
+        valid = {"base": sha, "group": [member], "rest": [], "probe": None}
+        self.assertEqual(m.batch_base(m.BATCH_MARKER + __import__("json").dumps(valid)), sha)
+
+        cases = (
+            ("base", 7), ("base", "not-a-sha"),
+            ("group", [[0, sha]]), ("group", [[1, "bad"]]),
+            ("rest", ["not-a-member-list"]), ("rest", [[[1, "bad"]]]),
+            ("probe", [0, sha]), ("probe", [1, "bad"]),
+        )
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                invalid = dict(valid)
+                invalid[field] = value
+                with self.assertRaises(ValueError):
+                    m.batch_base(m.BATCH_MARKER + __import__("json").dumps(invalid))
+        with self.assertRaises(ValueError):
+            m.batch_base("not a batch manifest")
+
     def test_normal_ui_docs_and_linux_native_stay_linux_only(self):
         for changed in (['src/web-ui/quota.tsx'], ['docs/release-channels.md'],
                         ['crates/herder/src/process/linux.rs'], ['crates/herder-http/src/lib.rs']):
