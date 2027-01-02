@@ -80,9 +80,9 @@ impl WorkflowApplication {
         }
         if let Some(answer) = &observed.opencode_answer_model
             && observed.read_error.is_none()
-            && matches!(&observed.outcome, Ok(Some(_)))
+            && let Ok(Some(completion)) = &observed.outcome
         {
-            self.record_opencode_answer(id, &call.key, dispatch, answer, unix_ms());
+            self.record_opencode_answer(id, &call.key, dispatch, answer, &completion.message_id, unix_ms());
         }
         let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
             if observed.terminal_turn {
@@ -394,11 +394,12 @@ impl WorkflowApplication {
                     remote_answer(&status, &messages, last_message_id.as_deref(), turn_id.as_deref())
                 },
             };
-            if !observed_only && let Ok(Some(answer)) = &observed.outcome {
-                observed.opencode_answer_model = super::opencode_model_quota::remote_answer_model(
-                    &messages, turn_id.as_deref(), &answer.message_id,
-                );
-            }
+            let model_observation = if !observed_only {
+                observed.outcome.as_ref().ok().and_then(|answer| answer.as_ref()).and_then(|answer|
+                    super::opencode_model_quota::remote_answer_model(
+                        &messages, turn_id.as_deref(), &answer.message_id,
+                    ).map(|model| (answer.message_id.clone(), model)))
+            } else { None };
             if observed_only {
                 observed.last_assistant = observed.outcome.as_ref().ok()
                     .and_then(|answer| answer.as_ref().map(|answer| answer.text.clone()));
@@ -419,6 +420,12 @@ impl WorkflowApplication {
                 }) {
                     observed.outcome = Ok(None);
                 }
+            }
+            if let Some((message_id, model)) = model_observation
+                && let Ok(Some(answer)) = &observed.outcome
+                && answer.message_id == message_id
+            {
+                observed.opencode_answer_model = Some(model);
             }
             if !observed_only {
                 let now = unix_ms();

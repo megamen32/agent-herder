@@ -98,6 +98,7 @@ pub(in crate::adapters) enum Outcome {
     #[default]
     Unknown,
     Answer(String),
+    AnswerWithModel { text: String, model: String },
     Quota(Option<i64>),
     Failed(String),
     /// The provider refused the account (401/403): retrying the same key repeats it.
@@ -117,7 +118,7 @@ fn outcome(result: Outcome, code: Option<i32>, signal: Option<i32>) -> Outcome {
     let killed = killed.contains(&signal.or(code.map(|code| code - 128)));
     match result {
         Outcome::Unknown if killed => Outcome::Cut,
-        Outcome::Answer(_) if code != Some(0) && !killed => Outcome::Unknown,
+        Outcome::Answer(_) | Outcome::AnswerWithModel { .. } if code != Some(0) && !killed => Outcome::Unknown,
         result => result,
     }
 }
@@ -476,7 +477,7 @@ fn settle(row: &mut Value, outcome: Outcome) -> &'static str {
             mark_unknown(row);
             "unknown"
         }
-        Outcome::Answer(_) => "idle",
+        Outcome::Answer(_) | Outcome::AnswerWithModel { .. } => "idle",
         Outcome::Stopped | Outcome::Cut => "stopped",
     }
 }
@@ -493,9 +494,18 @@ pub(super) fn run(execute: Execute, dir: &Path, mode: &str, owner: Option<super:
         return Ok(());
     }
     let at = now();
+    let model = match &outcome {
+        Outcome::AnswerWithModel { model, .. } => Some(model.clone()),
+        _ => None,
+    };
     let status = match outcome {
-        Outcome::Answer(text) => {
-            let message = json!({"id":uuid()?,"sessionId":row["info"]["id"],"role":"assistant","text":text,"timestamp":at,"endTurn":true,"completionStatus":"finished_successfully"});
+        Outcome::Answer(text) | Outcome::AnswerWithModel { text, .. } => {
+            let mut message = json!({"id":uuid()?,"sessionId":row["info"]["id"],"role":"assistant","text":text,"timestamp":at,"endTurn":true,"completionStatus":"finished_successfully"});
+            if let Some(model) = model {
+                message["observedModel"] = json!({
+                    "harness": row["info"]["harness"], "model": model
+                });
+            }
             row["messages"].as_array_mut().unwrap().push(message);
             row["info"]["event"] = json!("completed");
             "idle"

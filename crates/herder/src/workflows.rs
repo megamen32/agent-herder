@@ -116,6 +116,7 @@ mod app_form;
 pub use app_form::FormReply;
 mod app_question;
 mod app_coordinator_question;
+mod coordinator_question_model;
 mod app_ask_poll;
 
 mod app_dispatch;

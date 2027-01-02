@@ -109,6 +109,7 @@ impl WorkflowApplication {
         next["retry_at"] = json!(unix_ms().saturating_add(RETRY_MS));
 
         if next["answer"].is_null() {
+            self.observe_coordinator_question_model(id, &call.key, dispatch, host).await;
             if let Some(seq) = question["mail_seq"].as_u64() {
                 let cursor = question["mail_cursor"].as_u64().unwrap_or(seq);
                 if let Some(page) = mailbox(

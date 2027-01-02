@@ -32,6 +32,7 @@ struct Worker {
     native: String,
     instance: String,
     remote: bool,
+    observed_model: Option<String>,
 }
 
 fn worker(dispatch: &Value) -> Option<Worker> {
@@ -43,7 +44,7 @@ fn worker(dispatch: &Value) -> Option<Worker> {
     if [harness, native, session, instance].iter().any(|part| part.is_empty()) || native == session {
         return None;
     }
-    Some(Worker { harness: harness.into(), native: native.into(), instance: instance.into(), remote })
+    Some(Worker { harness: harness.into(), native: native.into(), instance: instance.into(), remote, observed_model: None })
 }
 
 fn question_hint(post: &Post) -> Option<(&str, &str)> {
@@ -69,7 +70,7 @@ fn question_worker(job: &JobRecord, post: &Post, topic: &str) -> Option<Worker> 
     if job.id != id {
         return None;
     }
-    let dispatch = unique(active_dispatches(job)?.iter().filter_map(|(key, dispatch)| {
+    let (key, dispatch) = unique(active_dispatches(job)?.iter().filter_map(|(key, dispatch)| {
         let question = &dispatch["question"];
         if dispatch["coordinator_topic"].as_str() != Some(topic)
             || question["mail_seq"].as_u64() != Some(post.seq)
@@ -80,9 +81,59 @@ fn question_worker(job: &JobRecord, post: &Post, topic: &str) -> Option<Worker> 
         let actual_nonce = workflows_core::digest::digest(
             format!("{id}:{key}:{}", question["id"]).as_bytes()
         );
-        (actual_nonce == nonce).then_some(dispatch)
+        (actual_nonce == nonce).then_some((key, dispatch))
     }))?;
+    if let Some((harness, model)) = question_model(job, key, dispatch) {
+        let mut observed = dispatch.clone();
+        observed["harness"] = Value::String(harness.to_owned());
+        let mut worker = worker(&observed)?;
+        worker.observed_model = Some(model.to_owned());
+        return Some(worker);
+    }
     worker(dispatch)
+}
+
+/// Only a successful answer observation for this exact pending ask is evidence.
+/// The requested model and old observations from a reused session are not.
+fn question_model<'a>(job: &JobRecord, key: &str, dispatch: &'a Value) -> Option<(&'a str, &'a str)> {
+    let result = job.result.as_ref()?;
+    unique(result["pending"].as_array()?.iter().filter(|entry| entry["key"] == key))?;
+    if result["journal"].get(key).is_some()
+        || dispatch["dispatched"] != true
+        || dispatch["remote"] != true
+        || dispatch["question"]["state"] != "coordinator"
+        || dispatch["instance"] != dispatch["child_instance"]
+    {
+        return None;
+    }
+    let receipt = &dispatch["actual_model_receipt"];
+    let harness = receipt["harness"].as_str()?;
+    match (dispatch["harness"].as_str()?, harness) {
+        ("opencode", "opencode") | ("" | "fast-agent", "fast-agent") => {}
+        _ => return None,
+    }
+    let model = dispatch["actual_model"].as_str()?;
+    let (provider, id) = model.split_once('/')?;
+    if provider.is_empty() || id.is_empty()
+        || model.chars().any(|c| c.is_whitespace() || c.is_control())
+        || receipt["model"] != model
+        || receipt["remote"] != true
+    {
+        return None;
+    }
+    let message = dispatch["question"]["message_id"].as_str()?;
+    if message.is_empty() || receipt["message_id"] != message {
+        return None;
+    }
+    for field in ["turn_id", "delivery_key", "native_session_id",
+        "session_ref", "child_instance", "instance"]
+    {
+        let observed = receipt[field].as_str()?;
+        if observed.is_empty() || dispatch[field] != observed {
+            return None;
+        }
+    }
+    Some((harness, model))
 }
 
 /// A run can distribute several items, even in one topic. Only the unique
@@ -141,6 +192,15 @@ fn worker_facts(
         return facts;
     };
     facts.session = Some(worker.session());
+    if let Some(model) = &worker.observed_model {
+        facts.account = if worker.harness == "fast-agent" {
+            allowed::observed_backend_account(models, &worker.instance, model)
+        } else {
+            allowed::unambiguous_account(models, &worker.instance, model)
+        };
+        facts.model = Some(model.clone());
+        return facts;
+    }
     let Some(model) = model.filter(|_| worker.can_read_model()) else {
         return facts;
     };
@@ -185,15 +245,15 @@ mod tests {
         })).unwrap();
         let local = Worker {
             harness: "opencode".into(), native: "native".into(),
-            instance: "fixture-instance".into(), remote: false,
+            instance: "fixture-instance".into(), remote: false, observed_model: None,
         };
         let remote = Worker {
             harness: local.harness.clone(), native: local.native.clone(),
-            instance: local.instance.clone(), remote: true,
+            instance: local.instance.clone(), remote: true, observed_model: None,
         };
         let web = Worker {
             harness: "claude-web".into(), native: "chat".into(),
-            instance: "unknown-instance".into(), remote: true,
+            instance: "unknown-instance".into(), remote: true, observed_model: None,
         };
         for (worker, observed, session, model, account, service) in [
             (None, Some("claude-web"), None, None, None, None),

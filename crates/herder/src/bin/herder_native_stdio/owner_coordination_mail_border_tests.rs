@@ -594,3 +594,6 @@ fn the_written_setting_keeps_the_switch() {
     assert!(models.mail_asks_owner, "on by default");
     assert_eq!(models.projects["films"].mail_asks_owner, None);
 }
+
+#[path = "owner_coordination_mail_border_question_model_tests.rs"]
+mod question_model;

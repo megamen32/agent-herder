@@ -58,6 +58,32 @@ pub(super) fn remote_answer_model(
     })
 }
 
+// All fields are taken from the authenticated poll's dispatch, not its
+// request text or the session's current model selection.
+const RECEIPT_FIELDS: [&str; 7] = [
+    "harness", "turn_id", "delivery_key", "native_session_id",
+    "session_ref", "child_instance", "instance",
+];
+
+fn answer_receipt(dispatch: &Value, answer: &OpenCodeAnswerModel, message_id: &str) -> Option<Value> {
+    if dispatch["remote"] != true || dispatch["harness"] != "opencode"
+        || dispatch["instance"] != dispatch["child_instance"]
+        || dispatch["dispatched"] != true || message_id.is_empty()
+        || !qualified(&answer.model) || answer.completed_ms == 0
+    {
+        return None;
+    }
+    let mut receipt = json!({
+        "model": answer.model, "message_id": message_id, "remote": true
+    });
+    for field in RECEIPT_FIELDS {
+        let part = dispatch[field].as_str()?;
+        if part.is_empty() { return None; }
+        receipt[field] = json!(part);
+    }
+    Some(receipt)
+}
+
 fn open(path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_millis(250))?;
@@ -144,6 +170,7 @@ impl WorkflowApplication {
         key: &str,
         dispatch: &Value,
         answer: &OpenCodeAnswerModel,
+        message_id: &str,
         now: u64,
     ) {
         if !qualified(&answer.model) || answer.completed_ms == 0 {
@@ -154,6 +181,16 @@ impl WorkflowApplication {
             if poll_matches(job, key, dispatch) {
                 let stored =
                     &mut job.result.as_mut().expect("active poll has result")["dispatch"][key];
+                if stored["remote"] == true || dispatch["remote"] == true {
+                    // A stale poll may not overwrite the current receipt.
+                    if stored["remote"] != dispatch["remote"]
+                        || RECEIPT_FIELDS.iter().any(|field| stored[*field] != dispatch[*field])
+                    {
+                        return;
+                    }
+                    stored["actual_model_receipt"] =
+                        answer_receipt(dispatch, answer, message_id).unwrap_or(Value::Null);
+                }
                 stored["actual_model"] = json!(answer.model);
                 current = true;
             }
@@ -270,6 +307,32 @@ mod tests {
             "opencodex/main/luna"
         ));
         assert!(switched(&routes, "opencodex/alias", "opencodex/maha/luna"));
+    }
+
+    #[test]
+    fn receipt_needs_observed_remote_turn_identity_not_requested_model() {
+        let mut dispatch = json!({
+            "remote": true, "dispatched": true, "harness": "opencode",
+            "turn_id": "turn", "delivery_key": "delivery", "native_session_id": "native",
+            "session_ref": "session:fixture", "instance": "oc", "child_instance": "oc",
+            "asked_model": REQUESTED
+        });
+        let answer = OpenCodeAnswerModel { model: ACTUAL.into(), completed_ms: 40 };
+        let receipt = answer_receipt(&dispatch, &answer, "assistant").unwrap();
+        assert_eq!(receipt, json!({
+            "model": ACTUAL, "message_id": "assistant", "remote": true,
+            "harness": "opencode", "turn_id": "turn", "delivery_key": "delivery",
+            "native_session_id": "native", "session_ref": "session:fixture",
+            "instance": "oc", "child_instance": "oc"
+        }));
+        assert!(answer_receipt(&dispatch, &answer, "").is_none());
+        for field in RECEIPT_FIELDS {
+            let before = dispatch[field].take();
+            assert!(answer_receipt(&dispatch, &answer, "assistant").is_none(), "{field}");
+            dispatch[field] = before;
+        }
+        dispatch["child_instance"] = json!("wrong");
+        assert!(answer_receipt(&dispatch, &answer, "assistant").is_none());
     }
 
     #[test]
