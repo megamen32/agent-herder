@@ -104,6 +104,10 @@ impl Owners {
         let address = args["session_ref"].as_str().unwrap_or_default();
         let (server, session) = self.owner(address, Use::Deliver).await?;
         args["session_ref"] = json!(session);
+        Self::deliver_on(server, args).await
+    }
+
+    async fn deliver_on(server: Arc<ScopedTaskServer>, args: Value) -> Result<Value, String> {
         let request = catalog::dispatch("deliver_message", args)
             .map_err(|_| "invalid_arguments".to_owned())?;
         let result = server
@@ -127,11 +131,61 @@ impl Owners {
             format!("{code}{why}")
         })
     }
+
+    /// The ordinary mailbox wake has already passed take/hold/handover. Only
+    /// an exact registered route of the primary authenticated principal can
+    /// carry the main-role notice. The chosen server is held through delivery.
+    async fn deliver_with_main_notice(self: Arc<Self>, store: ChannelStore, due: TopicWake, mut args: Value) -> Result<(), String> {
+        use herder::application::coordination::{main_notice, main_session};
+        if !main_session::Settings::load().enabled(&due.topic) {
+            return self.deliver(args).await.map(drop);
+        }
+        let session = args["session_ref"].as_str().unwrap_or_default();
+        let all = self.all();
+        let primary = self.primary.now();
+        let exact = unique(all.iter().map(|owner| owner.server.knows_session(&owner.instance, session)))
+            .and_then(|i| all.get(i))
+            .filter(|owner| owner.server.same_principal_as(&primary));
+        let Some(owner) = exact else { return self.deliver(args).await.map(drop); };
+        let claim = main_notice::attach(&store, &due, &mut args)
+            .map_err(|_| "main_notice_storage_unavailable".to_owned())?;
+        let Some(claim) = claim else { return self.deliver(args).await.map(drop); };
+        Self::send_main_notice(owner, &store, &due.topic, args, claim).await
+    }
+
+    pub(super) async fn deliver_main_notice_into_turn(
+        &self, store: &ChannelStore, topic: &str, session: &str, turn: &str, owner: &Owner,
+    ) {
+        use herder::application::coordination::{main_notice, main_session};
+        if main_session::Settings::load().enabled(topic)
+            && owner.server.same_principal_as(&self.primary.now())
+            && owner.server.knows_session(&owner.instance, session) == Some(true)
+            && let Ok(Some((claim, args))) = main_notice::into_turn(store, topic, session, turn)
+        {
+            let _ = Self::send_main_notice(owner, store, topic, args, claim).await;
+        }
+    }
+
+    async fn send_main_notice(
+        owner: &Owner, store: &ChannelStore, topic: &str, args: Value,
+        claim: herder::application::coordination::main_notice::Claim,
+    ) -> Result<(), String> {
+        use herder::application::coordination::main_notice;
+        let outcome = Self::deliver_on(owner.server.clone(), args).await;
+        let consumed = outcome.is_ok() || outcome.as_ref().is_err_and(|reason| reason == OUTCOME_UNKNOWN);
+        if main_notice::settle(store, topic, &claim, consumed).is_err() {
+            // The durable reservation survives. An unknown send is not
+            // retried under another key even if this receipt cannot be saved.
+            herder::qlog!("main session notice receipt not recorded");
+        }
+        outcome.map(drop)
+    }
 }
 
 /// Starts waking through `deliver_message` of each session's owner.
 pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     let owners = Arc::new(owners);
+    super::main_session_sweep::spawn(store.clone(), owners.clone());
     crate::lease_hold::spawn(store.clone(), owners.clone());
     crate::mailbox_said::spawn(store.clone(), owners.clone());
     let observed = owners.clone();
@@ -176,6 +230,11 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
     });
     let edges = crate::mailbox_first::edges(owners.clone());
     let trial = experiment::production(owners.clone(), read.clone());
+    let notice_owners = owners.clone();
+    let main_notice: MainNoticeDeliver = Arc::new(move |store, due, args| {
+        let owners = notice_owners.clone();
+        Box::pin(async move { owners.deliver_with_main_notice(store, due, args).await })
+    });
     let deliver = move |args: Value| {
         let owners = owners.clone();
         async move { owners.deliver(args).await.map(drop) }
@@ -193,6 +252,7 @@ pub fn spawn_waker(store: ChannelStore, owners: Owners) {
             .experiment(trial)
             .leaving(taken)
             .trying(tries)
+            .with_main_notice_delivery(main_notice)
             .observing(read, Arc::new(herder::application::log_queue::line));
         for round in 0u64.. {
             let full = round.is_multiple_of(FULL_SCAN_TICKS);

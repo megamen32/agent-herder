@@ -145,6 +145,8 @@ pub type Tries = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, bool> + Send + Sync
 pub type Follows = Arc<dyn Fn(TopicWake) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type LimitRead = Arc<dyn Fn(String) -> BoxFuture<'static, Option<Value>> + Send + Sync>;
 pub type Journal = Arc<dyn Fn(String) + Send + Sync>;
+type MainNoticeDeliver = Arc<dyn Fn(ChannelStore, TopicWake, Value) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+pub type StartedByLabels = Arc<dyn Fn(Vec<Value>) -> BoxFuture<'static, Vec<Value>> + Send + Sync>;
 
 enum Ended {
     Handed(bool),
@@ -172,6 +174,7 @@ pub struct Waker {
     follows: Option<Follows>,
     observer: Option<(LimitRead, Journal)>,
     trial: Option<experiment::Trial>,
+    main_notice_deliver: Option<MainNoticeDeliver>,
     /// (topic, member) of letters that stay, and when to ask about them again.
     held: BTreeMap<(String, String), i64>,
     /// Sessions the owner has taken, and when to look again: no letter goes there.
@@ -200,6 +203,10 @@ impl Waker {
     /// `follows` runs beside the waker, which does not wait for it.
     pub fn following(self, follows: Follows) -> Self {
         Self { follows: Some(follows), ..self }
+    }
+
+    fn with_main_notice_delivery(self, deliver: MainNoticeDeliver) -> Self {
+        Self { main_notice_deliver: Some(deliver), ..self }
     }
 
     pub fn observing(self, read: LimitRead, log: Journal) -> Self {
@@ -259,7 +266,13 @@ impl Waker {
             let taken = self.taken.as_ref().map(|taken| taken(session));
             let tried = tries.map(|tries| tries(due.clone()));
             let trial = self.trial.clone().map(|trial| (trial, store.clone(), due.clone(), args.clone()));
-            let sent = deliver(args);
+            // The alternate future is awaited only after owner/hold and
+            // handover checks. Trial gets the original letter, never a notice
+            // intended for the old session.
+            let sent: BoxFuture<'static, Result<(), String>> = match &self.main_notice_deliver {
+                Some(deliver) => deliver(store.clone(), due.clone(), args),
+                None => Box::pin(deliver(args)),
+            };
             let task = self.tasks.spawn(async move {
                 if let Some(taken) = taken
                     && taken.await
@@ -438,6 +451,7 @@ pub struct Owners {
     /// (node, instance, harness) of this process's own owner.
     own: (String, String, String),
     readers: Readers,
+    started_by_labels: Option<StartedByLabels>,
 }
 
 impl Owners {
@@ -451,7 +465,14 @@ impl Owners {
             primary,
             own: (node.into(), id.into(), harness.into()),
             readers,
+            started_by_labels: None,
         }
+    }
+
+    /// Real panel supplies its existing authenticated label-store projection.
+    pub fn with_started_by_labels(mut self, labels: StartedByLabels) -> Self {
+        self.started_by_labels = Some(labels);
+        self
     }
 
     /// The owners as they are at this call.
@@ -511,6 +532,9 @@ impl Owners {
 const OBSERVE: Duration = Duration::from_secs(30);
 /// How long the last messages of a chat may take before a letter goes there anyway.
 const LOOK: Duration = Duration::from_secs(10);
+
+#[path = "mailbox_main_session.rs"]
+mod main_session_sweep;
 
 #[path = "mailbox_delivery.rs"]
 mod delivery;

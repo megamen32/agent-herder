@@ -90,6 +90,8 @@ pub fn introduction(here: &Channel, others: &[Channel], id: &str, at: &str) -> O
             until_ms: None,
             names: vec![],
             owner_said: None,
+            via: None,
+            reason: None,
             at: alias.at.clone(),
             at_ms: alias.at_ms,
         })));

@@ -35,6 +35,7 @@ pub(in super::super) async fn native_opencode_registered_list(
         archived: _,
         parent,
         panel_snapshot,
+        main_session_recent,
         ..
     }) = request
     else {
@@ -61,10 +62,18 @@ pub(in super::super) async fn native_opencode_registered_list(
             Some(sync)
         } else { None };
         let mut observed = BTreeMap::new();
+        let mut recent_coverage = false;
         if !corpus.sessions.is_empty() {
             let recent = reader.list_recent_sessions("herder-owner-registered-list", None, NATIVE_PAGE.max(corpus.sessions.len()) as u32).await;
             let sessions = match recent {
-                Ok(page) => page.sessions,
+                Ok(page) => {
+                    if *main_session_recent {
+                        recent_coverage = page.previous.is_none() && recent_window_covered(
+                            page.sessions.iter().map(|session| session.time.updated),
+                            page.next.is_some(), super::super::registry_cleanup::now_ms());
+                    }
+                    page.sessions
+                },
                 Err(_) if active.is_some() => Vec::new(),
                 Err(e) if e.0 == "session_list_transport" => return Err("session_list_transport"),
                 Err(_) => return Err("source_unavailable"),
@@ -113,10 +122,43 @@ pub(in super::super) async fn native_opencode_registered_list(
         if active.as_ref().is_some_and(|snapshot| !snapshot.complete) {
             value["native_coverage_complete"] = json!(false);
         }
+        if *main_session_recent {
+            // The first native page is explicitly requested in descending
+            // update order. A checked old tail or end-of-list proves the
+            // active window even if older archived rows stayed in the registry.
+            value["main_session_recent_coverage"] = json!(recent_coverage);
+            super::super::registry_archive::project_for_main_session(policy, &mut value);
+        }
         paginate_listing(value, identity, caller_session, instance, request, cursor.as_deref())
     }.await;
     Some(match result {
         Ok(value) => CallToolResult::structured(value),
         Err(code) => error(code),
     })
+}
+
+
+fn recent_window_covered(times: impl IntoIterator<Item = f64>, more: bool, now: i64) -> bool {
+    use herder::application::coordination::channel::TERM_MS;
+    let mut previous = None;
+    for time in times {
+        if !time.is_finite() || time < 0.0 || time > now as f64
+            || previous.is_some_and(|last| time > last) { return false; }
+        previous = Some(time);
+    }
+    !more || previous.is_some_and(|last| last <= now.saturating_sub(TERM_MS) as f64)
+}
+
+#[test]
+fn descending_native_first_page_proves_window_only_with_known_boundary() {
+    let now = 3 * herder::application::coordination::channel::TERM_MS;
+    let old = (now - herder::application::coordination::channel::TERM_MS) as f64;
+    let active = (now - 1) as f64;
+    assert!(recent_window_covered([active, old], true, now));
+    assert!(recent_window_covered([active], false, now));
+    assert!(recent_window_covered([], false, now));
+    assert!(!recent_window_covered([active], true, now));
+    assert!(!recent_window_covered([old, active], true, now));
+    assert!(!recent_window_covered([active, f64::NAN], false, now));
+    assert!(!recent_window_covered([], true, now));
 }

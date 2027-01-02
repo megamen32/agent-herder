@@ -221,6 +221,13 @@ async fn last_answer(panel: &Panel, session: &str) -> Option<String> {
 /// session list shows them.
 pub(crate) async fn sessions(panel: &Panel) -> Vec<Value> {
     let mut rows = panel.listing().await.rows.clone();
+    apply_started_by_choices(&mut rows).await;
+    rows
+}
+
+/// Apply the same owner label override to already authorized listing rows.
+/// Callers must supply the verified host/harness/native key from their scope.
+pub(crate) async fn apply_started_by_choices(rows: &mut [Value]) {
     let key = |r: &Value| {
         labels::address_key(
             r["hostId"].as_str().unwrap_or(""),
@@ -235,12 +242,11 @@ pub(crate) async fn sessions(panel: &Panel) -> Vec<Value> {
             .unwrap_or_default(),
         None => Default::default(),
     };
-    for row in &mut rows {
+    for row in rows {
         if let Some(answer) = choices.get(&key(row)).copied().and_then(chosen) {
             row["startedBy"] = json!(answer);
         }
     }
-    rows
 }
 
 /// A look without a channel (no device yet, or no Web Push): the page still

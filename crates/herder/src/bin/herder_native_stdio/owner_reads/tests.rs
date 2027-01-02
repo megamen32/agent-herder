@@ -234,7 +234,7 @@ use super::*;
             archived: None,
             parent: None,
             limit: None,
-            status: None, panel_snapshot: false, cost_days: None,
+            status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
         })
     }
     fn raw() -> Value {

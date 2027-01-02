@@ -113,7 +113,7 @@ pub(super) fn project(
 }
 
 /// Every marker of the principal. An unreadable store hides nothing.
-pub(super) fn load(policy: &OwnerPolicy, principal: &str) -> BTreeMap<String, Value> {
+fn load_checked(policy: &OwnerPolicy, principal: &str) -> (BTreeMap<String, Value>, bool) {
     let read = |db: &Connection| {
         let mut stmt = db
             .prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1")
@@ -123,16 +123,20 @@ pub(super) fn load(policy: &OwnerPolicy, principal: &str) -> BTreeMap<String, Va
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .ok()?;
-        Some(
-            rows.filter_map(Result::ok)
-                .filter_map(|(key, raw)| Some((key, serde_json::from_str(&raw).ok()?)))
-                .collect::<BTreeMap<_, _>>(),
-        )
+        let mut markers = BTreeMap::new();
+        let mut complete = true;
+        for row in rows {
+            match row.ok().and_then(|(key, raw)| Some((key, serde_json::from_str::<Value>(&raw).ok()?))) {
+                Some((key, marker)) => {
+                    complete &= marker["archived"].is_boolean();
+                    markers.insert(key, marker);
+                }
+                None => complete = false,
+            }
+        }
+        Some((markers, complete))
     };
-    read_store(policy)
-        .ok()
-        .and_then(|store| read(&store))
-        .unwrap_or_default()
+    read_store(policy).ok().and_then(|store| read(&store)).unwrap_or_default()
 }
 
 /// One transaction on the caller's writer; an unchanged value is not rewritten.
@@ -172,6 +176,24 @@ fn hide(policy: &OwnerPolicy, principal: &str, markers: &[(String, Value)]) -> b
     store(&mut writer, principal, markers).is_ok()
 }
 
+/// The background main-session read must not carry out registry cleanup.
+pub(super) fn project_for_main_session(policy: &OwnerPolicy, value: &mut Value) {
+    let Some(rows) = value["sessions"].as_array_mut().map(std::mem::take) else { return; };
+    let (markers, checked) = load_checked(policy, &policy.principal.0);
+    let mut projected = project(rows, &markers, false);
+    if checked {
+        for row in &mut projected {
+            if row["native"]["archived"] != true {
+                row["archived"] = json!(false);
+            }
+        }
+    } else {
+        value["complete"] = json!(false);
+        value["archive_warning"] = json!("Archive state could not be verified");
+    }
+    value["sessions"] = json!(projected);
+}
+
 /// Apply to one owner listing. A hide that cannot be recorded keeps its row
 /// visible. The warning of a hide is returned for the caller to attach after
 /// paging: a page cursor hashes the rows only.
@@ -182,7 +204,7 @@ pub(super) fn apply(
 ) -> Option<String> {
     let rows = value["sessions"].as_array_mut().map(std::mem::take)?;
     let principal = policy.principal.0.as_str();
-    let mut markers = load(policy, principal);
+    let (mut markers, archive_checked) = load_checked(policy, principal);
     let mut warning = None;
     if !show_archived {
         let stale = registry_cleanup::Policy::load();
@@ -197,7 +219,15 @@ pub(super) fn apply(
             });
         }
     }
-    value["sessions"] = json!(project(rows, &markers, show_archived));
+    let mut projected = project(rows, &markers, show_archived);
+    if archive_checked && !show_archived {
+        for row in &mut projected {
+            if row["native"]["archived"] != true {
+                row["archived"] = json!(false);
+            }
+        }
+    }
+    value["sessions"] = json!(projected);
     warning
 }
 

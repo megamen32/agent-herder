@@ -32,7 +32,7 @@ pub fn list_request(instance: &str, cursor: Option<&str>) -> catalog::Request {
         scope: None,
         archived: None,
         parent: None,
-        panel_snapshot: false, cost_days: None,
+        panel_snapshot: false, main_session_recent: false, cost_days: None,
         limit: Some(session_source::LIST_LIMIT),
         status: None,
     })

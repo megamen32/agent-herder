@@ -43,6 +43,10 @@ pub struct AddressLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_said: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     #[serde(default)]
     pub at_ms: i64,
@@ -59,6 +63,13 @@ pub struct Address {
     pub since: Option<String>,
     pub at: Option<String>,
     pub at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Release by the holder, retained for the main-session cooldown.
+    #[serde(skip)]
+    pub released: BTreeMap<String, i64>,
     /// What people call the project this role belongs to.
     pub names: Vec<String>,
     /// Letters addressed to the role that nobody handled yet.
@@ -223,6 +234,18 @@ pub fn fold_address(channel: &mut Channel, line: AddressLine) {
     }
     let slot = channel.addresses.entry(normal_name(&line.name)).or_default();
     let same = slot.holder.is_some() && slot.holder == line.holder;
+    if normal_name(&line.name) == COORDINATOR && !same {
+        channel.main_notice = None;
+    }
+    if line.kind == AddressKind::Role && line.holder.is_none()
+        && slot.holder.as_deref() == Some(line.from.as_str())
+    {
+        slot.released.insert(line.from.clone(), line.at_ms);
+    }
+    if !same || line.via.is_some() {
+        slot.via = line.via.clone();
+        slot.reason = line.reason.clone();
+    }
     let lapsed_before = slot.holder.is_some() && slot.until_ms.is_some_and(|until| line.at_ms >= until);
     if same {
         for seq in std::mem::take(&mut slot.offered) {
@@ -331,6 +354,8 @@ pub fn decide_role(
             until_ms,
             names: req.names.clone(),
             owner_said: said.map(Into::into),
+            via: None,
+            reason: None,
             at: Some(at.into()),
             at_ms: now_ms,
         }))
@@ -400,6 +425,8 @@ pub fn renewal(channel: &Channel, role: &str, me: &str, now_ms: i64, at: &str, i
             until_ms: Some(now_ms + TERM_MS),
             names: vec![],
             owner_said: None,
+            via: None,
+            reason: None,
             at: Some(at.into()),
             at_ms: now_ms,
         }))
@@ -415,6 +442,8 @@ fn alias_line(me: &str, name: &str, holder: Option<&str>, now_ms: i64, at: &str)
         until_ms: None,
         names: vec![],
         owner_said: None,
+        via: None,
+        reason: None,
         at: Some(at.into()),
         at_ms: now_ms,
     }))

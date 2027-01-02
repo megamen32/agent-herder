@@ -10,7 +10,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         catalog::Request::Sessions(catalog::Sessions::List {
             project_ref: project.map(str::to_owned), node_ref: None, instance_ref: None,
             cursor: None, scope: scope.map(str::to_owned), archived: None,
-            parent: parent.map(str::to_owned), limit: None, status: None, panel_snapshot: false, cost_days: None,
+            parent: parent.map(str::to_owned), limit: None, status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
         })
     };
     let read = |request, failure| {
@@ -100,7 +100,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
                 archived: None,
                 parent: parent.map(str::to_owned),
                 limit: None,
-                status: None, panel_snapshot: false, cost_days: None,
+                status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
             })
         };
         let native = |method: &str, _: Value| {
@@ -131,7 +131,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         }
         let request = catalog::Request::Sessions(catalog::Sessions::List {
             project_ref: None, node_ref: None, instance_ref: None, cursor: None, scope: None,
-            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, cost_days: None,
+            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
         });
         let listed = payload(f.invoke(request, |_: &str, _: Value| Ok(json!([
             {"id":"chatgpt::dot_a","title":"Dot"},
@@ -153,7 +153,7 @@ fn unavailable_native_list_keeps_only_authorized_registry_rows_and_typed_reason(
         f.create("alice", "long", &f.policy.instance, "native-long");
         let request = catalog::Request::Sessions(catalog::Sessions::List {
             project_ref: None, node_ref: None, instance_ref: None, cursor: None, scope: None,
-            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, cost_days: None,
+            archived: None, parent: None, limit: None, status: None, panel_snapshot: false, main_session_recent: false, cost_days: None,
         });
         let listed = payload(f.invoke(request, |_: &str, _: Value| Ok(json!([
             {"id":"native-owned","title":"short"},
@@ -464,4 +464,67 @@ fn canonical_semantic_corpus_matches_word_visibility_and_fresh_revocation() {
     Writer::open_file(&f.policy.db).unwrap().connection()
         .execute("UPDATE intents SET state='rejected' WHERE intent_id='own'",[]).unwrap();
     assert!(same().is_empty());
+}
+
+
+#[test]
+fn internal_main_session_page_selects_recent_activity_before_the_fifty_row_limit() {
+    let f = Fixture::new();
+    let now = super::super::super::registry_cleanup::now_ms();
+    let old = now - herder::application::coordination::channel::TERM_MS - 1;
+    let mut native = Vec::new();
+    // A large number of newer registrations with old activity must not push
+    // an older, active registration out of the one bounded result.
+    for (id, at) in [("active-a", now-30_000), ("active-b", now-10_000)] {
+        f.create("alice", id, &f.policy.instance, id);
+        native.push(json!({"id":id,"lastActivity":at,"status":"idle","meta":{"startSign":"terminal"}}));
+    }
+    for i in 0..55 {
+        let id = format!("stale-{i:02}");
+        f.create("alice", &id, &f.policy.instance, &id);
+        native.push(json!({"id":id,"lastActivity":old,"status":"idle"}));
+    }
+    f.create("bob", "foreign", &f.policy.instance, "foreign");
+    native.push(json!({"id":"foreign","lastActivity":now-1,"status":"running"}));
+    f.create("alice","room",&f.policy.instance,"chan_fixture");
+    f.create("alice","thread",&f.policy.instance,"fixture-thread");
+    native.push(json!({"id":"chan_fixture","lastActivity":old,"meta":{"claudeWeb":true,"kind":"project"}}));
+    native.push(json!({"id":"fixture-thread","lastActivity":now-20_000,"parentThreadId":"chan_fixture",
+        "meta":{"claudeWeb":true,"kind":"thread","startSign":"project_thread"}}));
+    let req = catalog::Request::Sessions(catalog::Sessions::List {
+        project_ref:None,node_ref:Some(f.policy.instance.node.0.clone()),
+        instance_ref:Some(f.policy.instance.instance_id.clone()),cursor:None,scope:None,
+        archived:Some(false),parent:None,limit:None,status:None,panel_snapshot:false,
+        main_session_recent:true,cost_days:None,
+    });
+    let calls = Cell::new(0);
+    let response = payload(f.invoke(req, |method: &str, _: Value| {
+        assert_eq!(method, "listSessions");
+        calls.set(calls.get()+1);
+        Ok(json!(native))
+    }));
+    assert_eq!(calls.get(),1);
+    assert_eq!(response["main_session_recent"],true);
+    assert_eq!(response["complete"],true);
+    assert!(response["next_cursor"].is_null());
+    let refs: Vec<_> = response["sessions"].as_array().unwrap().iter()
+        .map(|row| row["session_ref"].as_str().unwrap()).collect();
+    assert_eq!(refs, ["active-b", "thread", "active-a", "room"]);
+    assert!(catalog::dispatch("session_list", json!({"main_session_recent":true})).is_err());
+}
+
+
+#[test]
+fn recent_page_does_not_invent_complete_coverage_or_exceed_the_bound() {
+    let now = 3 * herder::application::coordination::channel::TERM_MS;
+    let rows: Vec<_> = (0..51).map(|i|json!({"id":format!("n-{i}"),"session_ref":format!("s-{i}"),
+        "lastActivity":now-i-1})).collect();
+    let page = super::super::listing::recent_main_session_page(json!({"sessions":rows,
+        "complete":true,"native_coverage_complete":true}), now).unwrap();
+    assert_eq!(page["complete"],false);
+    assert_eq!(page["sessions"].as_array().unwrap().len(),50);
+    let absent = super::super::listing::recent_main_session_page(json!({"sessions":[],
+        "complete":true,"native_coverage_complete":false}),now).unwrap();
+    assert_eq!(absent["complete"],false);
+    assert_eq!(absent["main_session_recent_coverage"],false);
 }

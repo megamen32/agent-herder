@@ -32,7 +32,7 @@ pub(crate) fn has_routines(dirs: &[PathBuf]) -> bool {
     !tasks(dirs).is_empty()
 }
 
-fn repo(url: &str) -> Option<String> {
+pub(in crate::adapters::claude) fn repo(url: &str) -> Option<String> {
     let slug = [
         "https://github.com/",
         "git@github.com:",

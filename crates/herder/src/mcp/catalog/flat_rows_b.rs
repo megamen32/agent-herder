@@ -159,14 +159,14 @@ pub(super) const FLAT_ROWS_B: &[Flat] = &[
         name: "mailbox_post",
         tool: "mailbox_post",
         action: None,
-        description: "Write a letter to a shared mailbox topic (created on first letter). me is your self-chosen id; pass a random nonce so a retry never writes twice; to and replyTo are optional; always set tag: important, question or an answer to a question requests a wake; other letters can wait. Answer a letter: replyTo its number, or no call at all: a line `Answer <topic>#<number>: …` as the last words of your turn. Few letters, each with its whole context. to can be a member id, an alias, or a role such as coordinator@bezhands («отдай координатору»): herder finds who holds it now, and the answer's addresses says where each role is. Without topic the letter goes to the project of its role@project, else agents. wakes with wakeStatus=requested lists wake attempts, not delivery; a failed or unconfirmed wake is reported to the sender. asleep lists those it cannot wake and why. With project bans (pass cwd), held mail needs ownerSaid.",
+        description: "Post to a shared topic (created on first letter). me is your id; use a random nonce for retries. Always tag: important, question or an answer to a question requests a wake; others can wait. Reply via replyTo or end the turn with `Answer <topic>#<number>: …`. «Напиши координатору / главной сессии проекта X» means to coordinator@X; to also takes member/alias/role IDs. addresses gives role holders; omit topic to route to the role project, else agents. wakeStatus=requested is not delivery; failed/unconfirmed wakes report to sender; asleep lists unreachable recipients/reasons. With project bans (pass cwd), held mail needs ownerSaid.",
         read_only: false,
     },
     Flat {
         name: "mailbox_list",
         tool: "mailbox_list",
         action: None,
-        description: "List shared mailbox topics with member counts (ids come from mailbox_read), last letter time, unread counts for me and the current coordinator; use mailbox_read with help:true for the full roster.",
+        description: "List topics: members, last letter, unread, coordinator. «Напиши координатору / главной сессии проекта X»: to coordinator@X. mailbox_read help:true gives roster/ids.",
         read_only: true,
     },
     Flat {

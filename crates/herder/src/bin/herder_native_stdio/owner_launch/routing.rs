@@ -177,7 +177,7 @@ mod tests {
             }),SpecializedRoute::Handle),
             (SpecializedStage::RegisteredList,"sessions",&R::Sessions(catalog::Sessions::List {
                 project_ref:None,node_ref:None,instance_ref:None,cursor:None,scope:None,
-                archived:None,parent:None,panel_snapshot:false,cost_days:None,limit:None,status:None
+                archived:None,parent:None,panel_snapshot: false, main_session_recent: false, cost_days:None,limit:None,status:None
             }),SpecializedRoute::Handle),
             (SpecializedStage::Inventory,"sessions",&R::Sessions(catalog::Sessions::Inventory {
                 node_ref:"n".into(),instance_ref:"i".into(),cwd:None,cursor:None,

@@ -39,6 +39,7 @@ pub enum Entry {
     Task(TaskLine),
     /// Who holds a role or carries an alias, folded by `address`.
     Address(AddressLine),
+    MainNotice(super::main_notice::Event),
     Read {
         from: String,
         #[serde(rename = "upTo")]
@@ -253,6 +254,8 @@ pub struct Channel {
     pub unchanged: BTreeMap<String, u32>,
     /// Roles and aliases by normal name.
     pub addresses: BTreeMap<String, Address>,
+    #[serde(skip)]
+    pub main_notice: Option<super::main_notice::Notice>,
     #[serde(skip)]
     pub key_hash: Option<String>,
     /// How many times the topic link was revoked; the next key differs.
