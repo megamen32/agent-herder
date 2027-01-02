@@ -431,3 +431,11 @@ test("a branch line is short: the Russian title, else the first sentence of the 
   assert.ok(long.length <= 91 && long.endsWith("…"));
   assert.equal(crewPure.shortLine({ text: "", item: "bez-cases" }), "bez-cases");
 });
+
+test("threads of a Dot stand under it, Dots come first, owner-quote preambles are dropped", () => {
+  const row = (from, status = "active") => ({ topic: "t", from, status, text: "Чиню" });
+  const nodes = crewPure.crew([row("claude-x"), row("claude-x"), row("maha-dot/hidden_chats"), row("maha-dot-vk"), row("maha-dot~1f/review")], []);
+  assert.deepEqual(nodes.map(n => [n.name, n.rows.length]), [["maha-dot", 3], ["claude-x", 2]]);
+  assert.equal(crewPure.shortLine({ text: "Слова владельца 31.12 16:01 МСК про relay: «Чтобы он нигде не был прямым»" }), "Чтобы он нигде не был прямым");
+  assert.equal(crewPure.shortLine({ text: "gptadmin-oauth-503" }, "Repair OAuth 503"), "Repair OAuth 503");
+});

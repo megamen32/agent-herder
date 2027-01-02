@@ -64,17 +64,23 @@ function activity(goals, tasks, now) {
   done.sort((a, b) => time(b.at) - time(a.at));
   return { live, done, mirrored };
 }
-/* Исполнитель без служебных хвостов; разовые исполнители (…-job-<хэш>) стоят одним узлом. */
+/* Треды и спутники дота (имя-dot-…, имя-dot/…) стоят под ним; разовые исполнители (…-job-<хэш>) одним узлом. */
 const executorOf = from => {
-  const name = String(from || "").replace(/~[0-9a-f]+$/, "").replace(/-[0-9a-f]{16,}$/, "");
+  const full = String(from || "");
+  const dot = /^[^/~]*?-dot(?=$|[-/~])/.exec(full)?.[0];
+  if (dot) return dot;
+  const name = full.replace(/[/~].*$/, "").replace(/-[0-9a-f]{16,}$/, "");
   return /-job$/.test(name) ? "Разовые исполнители" : name || "Без имени";
 };
 /* Одна короткая строка: русское название дела, иначе первое предложение цели. */
 function shortLine(row, title) {
   const russian = text => /[а-яё]/i.test(text);
   const line = text => String(text || "").split("\n").find(x => x.trim())?.replace(/^\s*(Goal|Цель):\s*/i, "").trim() || "";
-  const named = line(title), said = line(row.text);
-  const text = (named && (russian(named) || !russian(said)) ? named : said) || row.item || row.topic || "";
+  /* «Слова владельца 31.12 про X: «…»» начинается с самого дела, не с того, кто и когда просил. */
+  const plain = text => { const cut = text.replace(/^(Слова владельца|Владелец|Owner).{0,140}?:\s+[«"]?/i, ""); return cut === text ? text : cut.replace(/[»"]\.?$/, ""); };
+  const named = line(title), said = plain(line(row.text));
+  const useTitle = named && (russian(named) || !russian(said) || !said.includes(" "));
+  const text = (useTitle ? named : said) || row.item || row.topic || "";
   const first = /^(.{12,}?[.!?;])\s/.exec(text)?.[1].replace(/[.;]$/, "") || text;
   if (first.length <= 90) return first;
   const cut = first.slice(0, 90), at = cut.lastIndexOf(" ");
@@ -91,8 +97,8 @@ function crew(live, tasks) {
     node.counts[row.status]++;
     node.rows.push({ ...row, brief: shortLine(row, titles.get(activityKey(row.topic, row.item))) });
   }
-  const last = node => node.name === "Разовые исполнители" ? 1 : 0;
-  return [...nodes.values()].sort((a, b) => last(a) - last(b) || b.counts.active - a.counts.active ||
+  const place = node => node.name === "Разовые исполнители" ? 2 : node.name.endsWith("-dot") ? 0 : 1;
+  return [...nodes.values()].sort((a, b) => place(a) - place(b) || b.counts.active - a.counts.active ||
     b.rows.length - a.rows.length || a.name.localeCompare(b.name));
 }
 /* pure:end */
