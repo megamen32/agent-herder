@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -131,6 +132,41 @@ class MacRunner(unittest.TestCase):
         self.assertTrue(provenance.replay(proof, lambda a, b: tree if (a, b) == (base, head) else None))
         self.assertFalse(provenance.replay(proof, lambda *_: "e" * 40))
         self.assertFalse(provenance.replay(proof, lambda *_: None))
+
+    def test_batch_replay_against_real_git_merge_tree(self):
+        # A fabricated join with the right parents but a different tree must
+        # fail even if the manifest repeats that fabricated tree.
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args], text=True,
+                                               stderr=subprocess.DEVNULL).strip()
+            git("init", "-q")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("config", "core.hooksPath", "/dev/null")
+            def commit(name):
+                (Path(repo) / name).write_text(name)
+                git("add", name)
+                git("commit", "-qm", name)
+                return git("rev-parse", "HEAD")
+            base = commit("base")
+            git("checkout", "-qb", "first")
+            first = commit("first")
+            git("checkout", "-qb", "second", base)
+            second = commit("second")
+            git("checkout", "-q", "--detach", base)
+            git("merge", "--no-ff", "-m", "Join #1", first)
+            one = git("rev-parse", "HEAD")
+            first_tree = git("rev-parse", "HEAD^{tree}")
+            git("merge", "--no-ff", "-m", "Join #2", second)
+            two = git("rev-parse", "HEAD")
+            second_tree = git("rev-parse", "HEAD^{tree}")
+            proof = {"manifest": {"base": base, "members": [
+                {"head": first, "merge": one, "tree": first_tree},
+                {"head": second, "merge": two, "tree": second_tree}]}}
+            self.assertTrue(provenance.replay(proof, lambda a, b: git("merge-tree", "--write-tree", a, b)))
+            proof["manifest"]["members"][1]["tree"] = first_tree
+            self.assertFalse(provenance.replay(proof, lambda a, b: git("merge-tree", "--write-tree", a, b)))
 
     def test_capacity_is_native_named_idle_with_disk_headroom(self):
         free = 32 * worker.GIB
