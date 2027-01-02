@@ -118,9 +118,8 @@ impl WorkflowStore {
         resume_untagged: bool,
         native_exec: Option<Arc<NativeExec>>,
     ) -> WorkflowRuntime {
-        let app = self
-            .application
-            .with_legacy_jobs(cabinet.is_some() && resume_untagged);
+        let owns_legacy_jobs = unavailable_owns_legacy_jobs(cabinet.is_some(), resume_untagged);
+        let app = self.application.with_legacy_jobs(owns_legacy_jobs);
         let app = match cabinet {
             Some(host) => app.with_host(host),
             None => app,
@@ -134,6 +133,10 @@ impl WorkflowStore {
             sync_at_startup: false,
         }
     }
+}
+
+fn unavailable_owns_legacy_jobs(has_cabinet: bool, resume_untagged: bool) -> bool {
+    has_cabinet && resume_untagged
 }
 
 pub struct WorkflowRuntime {
@@ -321,6 +324,22 @@ mod tests {
         ] {
             let request = dispatch(tool, args).unwrap().request;
             assert_eq!(route(&request), expected, "{tool}");
+        }
+    }
+
+    #[test]
+    fn unavailable_legacy_jobs_require_a_cabinet_and_resume_permission() {
+        for (has_cabinet, resume_untagged, expected) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                unavailable_owns_legacy_jobs(has_cabinet, resume_untagged),
+                expected,
+                "has_cabinet={has_cabinet}, resume_untagged={resume_untagged}"
+            );
         }
     }
 
