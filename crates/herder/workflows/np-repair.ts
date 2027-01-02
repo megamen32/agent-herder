@@ -347,14 +347,21 @@ export function itemBrief(c: Config, job: Job) {
       "Put that JSON object as a string in the shared item’s result. Use outer outcome=not_done for inner not_done and outer outcome=done for the other reports. Do not mark the incident resolved yourself." };
 }
 
+// The reserve is only for an explicitly critical/emergency incident.
+// Missing or malformed severity is ordinary, never permission to invoke a model.
+function criticalIncident(job: Job): boolean {
+  const severity = job.incident?.severity;
+  return typeof severity === "string" && ["critical", "emergency"].includes(severity.toLowerCase());
+}
+
 export function queueMove(item: Item, key: string, job: Job, queuedAt: number, ms: number, scheduling: boolean): Move {
-  if (item.state === "cancelled") return item.note === reserveNote(key) ? "direct" : "report";
+  const critical = criticalIncident(job);
+  if (item.state === "cancelled") return critical && item.note === reserveNote(key) ? "direct" : "report";
   if (item.state === "done" || item.state === "blocked") return "report";
-  if (item.state !== "open" || item.assignee) return "wait";
-  const critical = ["critical", "emergency"].includes(job.incident?.severity?.toLowerCase() ?? "");
+  if (item.state !== "open" || item.assignee || !critical) return "wait";
   const configurationFailed = item.notStarted && !/^(The|All) accounts on this route/.test(item.notStarted);
   if (!scheduling || item.handOut === false || configurationFailed || item.note?.startsWith("Not started, the place stayed busy")
-      || critical && ms - queuedAt >= criticalWaitMs) return "cancel";
+      || ms - queuedAt >= criticalWaitMs) return "cancel";
   return "wait";
 }
 
@@ -385,6 +392,9 @@ async function ensureItem(c: Config, job: Job, ref: ItemRef, key: string): Promi
     const readBack = await readItem(ref);
     if (readBack) return readBack;
     await log({ job: job.job_id, warning: `Hand-out filing failed: ${String(error).slice(0, 200)}` });
+    // Ordinary incidents keep their queued claim. A future tick renews the
+    // lease and retries the same file-once key, not a direct reservation.
+    if (!criticalIncident(job)) throw error;
     // Tombstone first: if the first write won the race this is a no-op, not
     // permission to start a second worker. Both writes use the same id.
     await herder("goal_set", { ...file, state: "cancelled", note: reserveNote(key) }, { onCut: "throw" });
@@ -489,6 +499,9 @@ async function queued(c: Config, ref: ItemRef, row: Row, save: Save) {
 }
 
 async function direct(c: Config, ref: ItemRef, row: Row, save: Save, resumed: boolean) {
+  // Even a stale reserve row/tombstone cannot grant an ordinary incident a
+  // native start. An ambiguous old start remains visible, never duplicated.
+  if (!row.job || !criticalIncident(row.job)) return "direct reserve requires a critical incident";
   const item = await readItem(ref);
   if (item?.state !== "cancelled" || item.note !== reserveNote(row.key!)) return "no reserve receipt";
   const route = reserveRoute(item, ref.cwd);
