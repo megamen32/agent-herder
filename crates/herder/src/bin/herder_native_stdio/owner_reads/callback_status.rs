@@ -297,17 +297,19 @@ pub(in super::super) fn observe(
         herder::application::completion::session_callbacks(&db, child)
             .map_err(|_| "scope_unavailable")
     });
-    project(observation, child, receipts, |reference|
+    project(observation, child, &instance.instance_id, receipts, |reference|
         authorize(identity, policy, instance, &SessionRef(reference.to_owned())).is_ok())
 }
 
 fn project(
     mut observation: Value,
     child: &str,
+    instance_ref: &str,
     receipts: super::ReadResult<Vec<Value>>,
     authorize_ref: impl FnMut(&str) -> bool,
 ) -> Value {
     observation["session_ref"] = json!(child);
+    observation["instance_ref"] = json!(instance_ref);
     let (rows, graph) = match receipts {
         Ok(rows) => {
             let graph = wait_projection(child, &rows, authorize_ref);
@@ -325,18 +327,18 @@ fn project(
 
 #[test]
 fn handoff_delivery_authoritative_projection() {
-    let observed = json!({"status":"idle","session_ref":"wrong","callbacks":[{"state":"acked"}],
+    let observed = json!({"status":"idle","session_ref":"wrong","instance_ref":"untrusted","callbacks":[{"state":"acked"}],
         "model":"fixture-model","lastActivityAt":100,"status_authoritative":true,
         "limit":42,"meta":{"contextTokens":12,"cutChars":3,"turnTimes":[10]}});
     let receipts = vec![json!({"child":"c","parent":"p","state":"acked","finished":true})];
     assert_eq!(
-        project(observed.clone(), "c", Ok(receipts.clone()), |r| r == "c"),
-        json!({"status":"idle","session_ref":"c","callbacks":receipts,
+        project(observed.clone(), "c", "owner-1", Ok(receipts.clone()), |r| r == "c"),
+        json!({"status":"idle","session_ref":"c","instance_ref":"owner-1","callbacks":receipts,
             "callback_wait_graph":{"scope":"authorized_child_instance","complete":true,"edges":[]},
             "model":"fixture-model","lastActivityAt":100,"status_authoritative":true,
             "limit":42,"meta":{"contextTokens":12,"cutChars":3,"turnTimes":[10]}})
     );
-    let unavailable = project(observed, "c", Err("scope_unavailable"), |_| false);
+    let unavailable = project(observed, "c", "owner-1", Err("scope_unavailable"), |_| false);
     assert_eq!(unavailable["callbacks"], json!([]));
     assert_eq!(unavailable["callback_warning"], "scope_unavailable");
     assert_eq!(unavailable["callback_wait_graph"], json!({"scope":"authorized_child_instance","complete":false,"edges":[]}));

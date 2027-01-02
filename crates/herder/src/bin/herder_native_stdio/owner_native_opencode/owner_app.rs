@@ -123,6 +123,7 @@ impl OwnerApp {
         );
         CallToolResult::structured(json!({
             "session_ref": canonical.0,
+            "instance_ref": self.instance.instance_id,
             "callbacks": callbacks,
             "callback_wait_graph": callback_wait_graph,
             "status": status,

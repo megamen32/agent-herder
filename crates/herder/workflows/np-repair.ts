@@ -12,14 +12,15 @@ const minute = 60000;
 const leaseSeconds = 600;
 const beatMs = 4 * minute; // well inside the lease
 
-export type Config = {
+type Config = {
   enabled: boolean;
   npUrl: string;      // https://notify.example
   tokenFile: string;  // absolute path of the private file holding the worker token
   herderUrl: string;  // https address of this herder's UI, shown on the incident card
   projects: { [project: string]: string }; // Notice Place project -> folder of its checkout
-  route?: AskStep[];  // optional; herder's own model choice when absent
+  routes: Record<string, AskStep[]>;  // validated and resolved by the Rust host
   maxMs?: number;
+  workflowInstance?: string; // instance serving this workflow's run receipts; production codex-local
 };
 export type Option = { id: string; title: string; off_watch?: boolean };
 export type Job = {
@@ -55,19 +56,6 @@ const ANSWER = {
 };
 
 const finished = ["completed", "failed", "cancelled"];
-const https = (url: unknown) => typeof url === "string" && /^https:\/\/[^\s/]+/.test(url);
-
-// Pure: settings that may be used, or why not. Off is not an error.
-export function checkConfig(raw: unknown): Config | string {
-  let c = raw as Config | null;
-  if (typeof raw === "string") try { c = JSON.parse(raw); } catch { return "invalid config"; }
-  if (!c?.enabled) return "off";
-  const folders = Object.entries(c.projects ?? {});
-  if (!https(c.npUrl) || !https(c.herderUrl) || !c.tokenFile?.startsWith("/") || !folders.length
-      || folders.some(([project, folder]) => !project || typeof folder !== "string" || !folder.startsWith("/"))) return "invalid config";
-  return c;
-}
-
 // Pure: what to do for one project. `previous` is the state of the run that wrote the row last
 // (null when unknown or not found); a run that still lives keeps its job.
 export function nextStep(row: Row | null, previous: string | null): Step {
@@ -87,12 +75,13 @@ export const textAnswerPrompt = (prompt: string) =>
 
 // Pure: the last JSON object with an outcome in a free text; without one the text itself tells the owner.
 export function answerFromText(said: unknown): Answer {
-  if (said && typeof said === "object") return said as Answer;
+  if (said && typeof said === "object" && OUTCOMES.includes((said as Answer).outcome)
+      && typeof (said as Answer).summary === "string" && (said as Answer).summary.trim()) return said as Answer;
   const text = String(said ?? "");
   for (let from = text.lastIndexOf("{"); from >= 0; from = from ? text.lastIndexOf("{", from - 1) : -1) {
     try {
       const value = JSON.parse(text.slice(from, text.lastIndexOf("}") + 1));
-      if (OUTCOMES.includes(value?.outcome)) return value;
+      if (OUTCOMES.includes(value?.outcome) && typeof value.summary === "string" && value.summary.trim()) return value;
     } catch { /* an inner brace: look further left */ }
   }
   return { outcome: "not_done", summary: text.slice(-500) || "no answer", options: [] };
@@ -200,61 +189,68 @@ async function np(c: Config, path: string, body: unknown) {
   return parseHttp(r.stdout, r.timedOut ? null : r.exitCode);
 }
 
-async function runState(runId: string | null | undefined): Promise<{ state: string | null; child?: string }> {
+async function runState(c: Config, runId: string | null | undefined): Promise<{ state: string | null; child?: string }> {
   if (!runId) return { state: null };
   try {
-    const run = (await herder("workflow_status", { run_id: runId }))?.run;
-    return { state: run?.state ?? null, child: run?.child_session_ref ?? undefined };
+    const receipt = await herder("workflow_status", { run_id: runId, instance_ref: c.workflowInstance ?? "codex-local" });
+    if (receipt?.code === "workflow_run_not_found") return { state: null };
+    return { state: receipt?.run?.state ?? "unknown", child: receipt?.run?.child_session_ref ?? undefined };
   } catch (error) {
     if (String(error).includes("not_found")) return { state: null };
     return { state: "unknown" }; // unreadable is not proof that it ended
   }
 }
 
-async function project(c: Config, name: string, folder: string) {
+async function permittedSession(ref: string, route: AskStep[]): Promise<boolean> {
+  const snapshot = await herder("session_status", { session_ref: ref });
+  return await decide("np_repair_permits", { snapshot, route }) === true;
+}
+
+async function project(c: Config, name: string) {
   const key = `job:${name}`;
   const found = (await state.list()).find(entry => entry.key === key);
   let revision = found?.revision ?? 0;
   let row: Row = found?.value ?? { phase: "idle", seed: String(await now()), n: 0 };
   const save = async (next: Row) => { revision = (await state.set(key, next, { expectedRevision: revision })).revision; row = next; };
-  const previous = row.phase === "idle" ? { state: null } : await runState(found?.last_writer_run);
+  const previous = row.phase === "idle" ? { state: null } : await runState(c, found?.last_writer_run);
   const step = nextStep(found ? row : null, previous.state);
   if (step === "wait") return "busy";
   if (!found) await save(row);
 
   if (step === "claim") {
     const claimKey = requestKey(name, row);
-    const claimed = await np(c, "/v1/repair-jobs/claim", { request_key: claimKey, lease_seconds: leaseSeconds });
+    const claimed = await np(c, "/v1/repair-jobs/claim", { request_key: claimKey, lease_seconds: leaseSeconds, project: name });
     if (claimed.status !== 200) return `claim failed: HTTP ${claimed.status}`;
     const job: Job | null = claimed.json?.job ?? null;
     if (!job) return "empty";
-    if (job.project && job.project !== name) return `job of another project: ${job.project}`;
+    if (job.project !== name) return `job of another project: ${job.project}`;
     const child = job.kind === "continuation" ? job.continuation?.session_id : undefined;
     await save({ ...row, phase: "asking", key: claimKey, job, child, replies: 0 });
-    return work(c, folder, row, save, false);
+    return work(c, row, save, false);
   }
   if (step === "resume") {
     // Unknown outcome of the start: look for the session before starting again.
     const child = row.child ?? previous.child;
     await save({ ...row, child });
-    return work(c, folder, row, save, Boolean(child));
+    return work(c, row, save, Boolean(child));
   }
   return finish(c, row, save);
 }
 
-async function work(c: Config, folder: string, start: Row, save: (row: Row) => Promise<void>, resumed: boolean) {
+async function work(c: Config, start: Row, save: (row: Row) => Promise<void>, resumed: boolean) {
   const job = start.job!, key = start.key!;
   let row = start, over = false;
   const runId = (await state.list()).find(entry => entry.key === `job:${job.project}`)?.last_writer_run;
   const update = async (patch: Partial<Row>) => { if (!over) { row = { ...row, ...patch }; await save(row); } };
-  const route = (c.route?.length ? c.route : [{ retries: 2 }]).map(place => ({ ...place, cwd: folder }));
-  const options = { route, schema: ANSWER, maxMs: c.maxMs ?? 6 * 3600000, questions: false, onlyUnsent: true };
+  const route = c.routes[job.project];
+  const maxMs = c.maxMs ?? 6 * 3600000;
+  const options = { route, schema: ANSWER, maxMs, questions: false, onlyUnsent: true };
 
   const beat = async () => {
     for (;;) {
-      await sleep(beatMs);
+      await sleep(Math.min(beatMs, Math.max(1000, Math.floor(maxMs / 2))));
       if (over) return;
-      const child = row.child ?? (await runState(runId)).child;
+      const child = row.child ?? (await runState(c, runId)).child;
       if (child && child !== row.child) await update({ child });
       const said = await np(c, `/v1/repair-jobs/${encodeURIComponent(job.job_id)}/heartbeat`,
         { request_key: key, lease_seconds: leaseSeconds, ...(child ? { session: sessionOf(child, c.herderUrl) } : {}) });
@@ -262,6 +258,13 @@ async function work(c: Config, folder: string, start: Row, save: (row: Row) => P
       if (said.status === 409 || said.status === 404) { await log({ warning: `heartbeat refused: HTTP ${said.status}`, job: job.job_id }); return; }
       const fresh = freshReplies(said.json?.operator_replies, row.replies ?? 0);
       if (!child || !fresh.length) continue;
+      try {
+        if (!await permittedSession(child, route)) continue;
+      } catch {
+        await log({ warning: "session status could not verify the repair route; reply deferred", job: job.job_id });
+        continue;
+      }
+      if (over) return;
       for (const [i, reply] of fresh.entries()) {
         await deliver({ session_ref: child, message: replyPrompt(reply.text), request_key: `np-repair:${job.job_id}:reply:${(row.replies ?? 0) + i}` });
       }
@@ -272,10 +275,13 @@ async function work(c: Config, folder: string, start: Row, save: (row: Row) => P
     let answer: Answer;
     try {
       const prompt = resumed ? continuePrompt(job) : workerPrompt(job);
-      if (!row.child) answer = await ask<Answer>(prompt, options);
+      if (!row.child) answer = answerFromText(await ask(prompt, options));
       else {
+        if (!await permittedSession(row.child, route)) {
+          throw Error("existing session has no verified instance and model on this project's route");
+        }
         const { schema, ...plain } = { ...options, session: row.child };
-        try { answer = await ask<Answer>(prompt, { ...plain, schema }); }
+        try { answer = answerFromText(await ask(prompt, { ...plain, schema })); }
         catch (error) {
           if (!refusesSchema(error)) throw error;
           answer = answerFromText(await ask(textAnswerPrompt(prompt), plain));
@@ -284,7 +290,7 @@ async function work(c: Config, folder: string, start: Row, save: (row: Row) => P
     } catch (error) {
       answer = { outcome: "not_done", summary: `The worker session failed: ${String((error as Error)?.message ?? error)}`.slice(0, 500), options: [] };
     }
-    const child = row.child ?? (await runState(runId)).child;
+    const child = row.child ?? (await runState(c, runId)).child;
     await update({ phase: "reporting", answer, child });
     over = true;
     return finish(c, row, save);
@@ -301,13 +307,22 @@ async function finish(c: Config, row: Row, save: (row: Row) => Promise<void>) {
   return said.status === 200 ? `reported ${row.answer!.outcome}` : `report refused: HTTP ${said.status}`;
 }
 
-export default async function main() {
-  const c = checkConfig(await state.get("config"));
+export default async function main(args?: { project?: string }) {
+  const c: Config | string = await decide("np_repair_routes", { config: await state.get("config") });
   if (typeof c === "string") return c;
-  const told: { [project: string]: string } = {};
-  await Promise.all(Object.entries(c.projects).map(async ([name, folder]) => {
-    try { told[name] = await project(c, name, folder); }
+  if (args?.project !== undefined) {
+    return Object.prototype.hasOwnProperty.call(c.routes, args.project) ? project(c, args.project) : "invalid project";
+  }
+  // The host can unambiguously return a child session only for a run with
+  // one child. Rotate who polls first; empty and busy queues cost no child.
+  const names = Object.keys(c.projects);
+  const first = Math.floor(await now() / minute) % names.length;
+  const told: Record<string, string> = {};
+  for (let offset = 0; offset < names.length; offset++) {
+    const name = names[(first + offset) % names.length];
+    try { told[name] = await project(c, name); }
     catch (error) { told[name] = `failed: ${String((error as Error)?.message ?? error).slice(0, 300)}`; }
-  }));
+    if (told[name] !== "empty" && told[name] !== "busy" && !told[name].startsWith("claim failed:")) break;
+  }
   return told;
 }
