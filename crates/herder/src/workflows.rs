@@ -98,7 +98,7 @@ mod app_resume;
 mod resume_dispatch_guard;
 
 mod app_tick;
-mod archive_policy;
+pub(crate) mod archive_policy;
 mod handoff;
 mod archive_sweep;
 mod app_resource;

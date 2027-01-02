@@ -208,6 +208,23 @@ pub fn item(prompt: &str) -> Option<(&str, &str)> {
     Some((topic.strip_suffix("\".")?, id))
 }
 
+/// The role the hand-out actually asked for, not a title or a model name.
+pub(crate) fn work_role(prompt: &str) -> Option<crate::application::coordination::model_results::WorkRole> {
+    use crate::application::coordination::model_results::WorkRole;
+    let (topic, _) = item(prompt)?;
+    if prompt.lines().next()?.contains(": you decide the next step of this one branch") {
+        return Some(WorkRole::Planner);
+    }
+    let first_text = prompt.lines().nth(2).unwrap_or_default();
+    if (topic == "ci-repair" && first_text.starts_with("This pull request is finished but cannot be merged: https://github.com/"))
+        || prompt.contains("\n\nThe previous try did not finish it: ")
+        || prompt.lines().any(|line| matches!(line, "PR conflict:" | "Failed checks:"))
+    {
+        return Some(WorkRole::Repairer);
+    }
+    Some(WorkRole::Worker)
+}
+
 pub fn owner_wrote(messages: &[Value], answer: Option<&str>, delivered: &[String]) -> bool {
     let boundary = answer
         .and_then(|id| messages.iter().find(|m| m["id"] == id && m["role"] == "assistant"))

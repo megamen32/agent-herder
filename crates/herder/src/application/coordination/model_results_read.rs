@@ -23,8 +23,8 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Bumped when the meaning of the saved asks changes: a cursor of another
 /// reading is dropped and the finished runs are read again from the start.
-/// 3: retain the answering model separately from the requested model.
-const READING: u32 = 3;
+/// 4: keep work receipt and role alongside the separately tracked answering model.
+const READING: u32 = 4;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -67,7 +67,7 @@ fn read_history(path: &Path, cursor: &mut Cursor) -> std::io::Result<bool> {
             return Ok(true);
         }
         // The last line of a job wins; lines without an ask of the hand-out are skipped unparsed.
-        if line.windows(13).any(|w| w == b"hand_out_item")
+        if (line.windows(13).any(|w| w == b"hand_out_item") || line.windows(10).any(|w| w == b"dotSession"))
             && let Ok(job) = serde_json::from_slice::<JobRecord>(&line)
         {
             let asks = asks_of(&job);
@@ -116,8 +116,8 @@ pub fn tried(store: &ChannelStore, jobs: &JobRegistry) -> BTreeMap<(String, Size
     super::model_results::tried(&attempts(&asks, &sizes))
 }
 
-/// Load attempts without pricing them, so hand-out never has to read usage history.
-fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized>, Vec<&'static str>) {
+/// Every try there is, with what could not be read.
+pub(super) fn recorded(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<std::sync::Arc<JobRecord>>, Vec<&'static str>) {
     let mut issues = Vec::new();
     let file = store.root().join("model-results.json");
     let lock = fs::OpenOptions::new().create(true).append(true).open(store.root().join("model-results.lock"));
@@ -134,13 +134,60 @@ fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized
             Err(_) => issues.push("Завершённые запуски не прочитались."),
         }
         crate::adapters::worker_usage::save(&file, &json!(cursor));
+    } else {
+        issues.push("История запусков в это время обновляется или недоступна.");
     }
     let mut runs = cursor.runs;
-    match jobs.live() {
-        Ok(live) => runs.extend(live.iter().map(|job| (job.id.clone(), asks_of(job)))),
-        Err(_) => issues.push("Идущие запуски не прочитались."),
+    let live = jobs.live().unwrap_or_else(|_| {
+        issues.push("Идущие запуски не прочитались.");
+        Vec::new()
+    });
+    runs.extend(live.iter().map(|job| (job.id.clone(), asks_of(job))));
+    let asks = runs.into_values().flatten().collect();
+    (asks, live, issues)
+}
+
+/// Include recent finished runs immediately while the bounded, shared
+/// cost/work cursor catches up with older history.
+pub(super) fn work_records(store: &ChannelStore, jobs: &JobRegistry, now_ms: i64) ->
+    (Vec<Dispatch>, Vec<std::sync::Arc<JobRecord>>, Vec<&'static str>)
+{
+    use crate::application::automation_jobs::Newest;
+    let (asks, mut live, mut issues) = recorded(store, jobs);
+    let cutoff = u64::try_from(now_ms).unwrap_or_default().saturating_sub(48 * 60 * 60 * 1000);
+    let recent = jobs.newest_in_time(
+        Newest::Updated,
+        64,
+        |_, updated| updated >= cutoff,
+        true,
+        Default::default(),
+        |job| {
+            job.kind == "workflow"
+                && job.metadata.as_ref().and_then(|m| m["workflow_name"].as_str())
+                    .is_some_and(|name| matches!(name, "hand-out" | "merge-green"))
+        },
+    );
+    let mut by_run = BTreeMap::<String, Vec<Dispatch>>::new();
+    for ask in asks {
+        by_run.entry(ask.run.clone()).or_default().push(ask);
     }
-    let mut asks: Vec<Dispatch> = runs.into_values().flatten().collect();
+    match recent {
+        Ok(recent) => {
+            let known: BTreeSet<_> = live.iter().map(|job| job.id.clone()).collect();
+            for job in recent.into_iter().filter(|job| !known.contains(&job.id)) {
+                by_run.insert(job.id.clone(), asks_of(&job));
+                live.push(job);
+            }
+        }
+        Err(_) => issues.push("Недавние завершённые запуски не прочитались."),
+    }
+    (by_run.into_values().flatten().collect(), live, issues)
+}
+
+/// Load attempts without pricing them, so hand-out never has to read usage history.
+fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized>, Vec<&'static str>) {
+    let (mut asks, _, issues) = recorded(store, jobs);
+    asks.retain(|ask| !ask.model.is_empty());
     let mut items = BTreeMap::<String, BTreeSet<String>>::new();
     for ask in &mut asks {
         ask.item = ask.item.trim().to_lowercase();

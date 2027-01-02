@@ -15,7 +15,7 @@ use super::plan::{Gain, Size, released, results, starter, waited_for};
 use super::tag::Tag;
 use super::trial::Trial;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeMap};
 
 /// The member with this area gets whatever nobody else has declared.
 pub const ANY_AREA: &str = "*";
@@ -111,6 +111,13 @@ fn none_yet(tries: &u32) -> bool {
     *tries == 0
 }
 
+/// The recorded transition into a closed state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Closure {
+    pub at: Option<String>,
+    pub episode: usize,
+}
+
 /// `goal.from` is who filed it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,6 +157,10 @@ pub struct Task {
     pub due_for_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// When each qualified edge was installed for this state and assignee.
+    /// A missing event time stays unknown through unrelated edits.
+    #[serde(skip)]
+    pub(crate) after_since: BTreeMap<String, Option<i64>>,
     /// A condition in words; its branch's planner looks at it again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
@@ -169,6 +180,10 @@ pub struct Task {
     /// First change into the current blocked state, not subsequent notes.
     #[serde(skip)]
     pub blocked_since: Option<String>,
+    /// Replayed from state transitions, not from edits to a closed item.
+    /// Kept through reopening to distinguish closures recorded at the same time.
+    #[serde(skip)]
+    pub(crate) last_close: Option<Closure>,
     /// For the comparison of lessons, not for agents.
     #[serde(skip)]
     pub trial: Option<Trial>,
@@ -239,7 +254,7 @@ pub fn check_task_line(line: &TaskLine) -> Result<(), Code> {
         return Err("invalid_due");
     }
     let after = line.after.as_deref().unwrap_or_default();
-    if after.len() > MAX_AFTER || after.iter().any(|id| validate_member(id).is_err()) {
+    if after.len() > MAX_AFTER || after.iter().any(|id| !super::scoped_plan::valid_after(id)) {
         return Err("invalid_after");
     }
     if line.until.as_deref().is_some_and(|until| until.len() > MAX_UNTIL_BYTES || until.chars().any(char::is_control)) {
@@ -270,6 +285,18 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         let title = line.title.as_ref().map_or_else(|| task.title.clone(), |_| given(&line.title).map(Into::into));
         return Some(Task { followers, title, ..task.clone() });
     }
+    let last_close = current.and_then(|task| task.last_close.as_ref());
+    let last_close = if asked.is_some_and(|state| !state.open())
+        && current.is_none_or(|task| task.goal.state.open())
+    {
+        Some(Closure {
+            at: line.goal.at.clone(),
+            episode: last_close.map_or(1, |close| close.episode + 1),
+        })
+    } else {
+        last_close.cloned()
+    };
+    let event_at = line.goal.at.as_deref().and_then(parse_due);
     let goal = match current {
         None => next_goal(
             None,
@@ -346,6 +373,24 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
     let new_kind_reason = if kind_set { line.kind_reason.clone() } else { line.kind_reason.clone().or_else(|| current.and_then(|task| {
         (!text_changed || task.kind_by.is_none()).then(|| task.kind_reason.clone()).flatten()
     })) };
+    let after = line
+        .after
+        .unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone()));
+    let same_offer = current.filter(|task| {
+        task.goal.state == goal.state && task.assignee.as_deref() == assignee
+    });
+    let after_since = after
+        .iter()
+        .filter(|reference| reference.contains('/'))
+        .map(|reference| {
+            let key = super::scoped_plan::reference_key("", reference);
+            let at = same_offer
+                .and_then(|task| task.after_since.get(&key))
+                .copied()
+                .unwrap_or(event_at);
+            (key, at)
+        })
+        .collect();
     Some(Task {
         id: current.map_or(line.id, |task| task.id.clone()),
         title: kept(&line.title, current.and_then(|task| task.title.clone())),
@@ -362,7 +407,8 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             Some(_) => line.due_for_hand_out && given(&line.due).is_some(),
             None => current.is_some_and(|task| task.due_for_hand_out),
         },
-        after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
+        after,
+        after_since,
         until: kept(&line.until, current.and_then(|task| task.until.clone())),
         remind: goal.state == GoalState::Open && line.remind.unwrap_or(current.is_some_and(|task| task.remind)),
         cwd: line.cwd.or_else(|| current.and_then(|task| task.cwd.clone())),
@@ -376,6 +422,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
                 None => goal.at.clone(),
             }
         }).flatten(),
+        last_close,
         trial: line.trial.or_else(|| current.and_then(|task| task.trial.clone())),
         without_gpt: line.without_gpt.unwrap_or_else(|| current.is_some_and(|task| task.without_gpt)),
         returned_by,
@@ -462,7 +509,7 @@ pub(super) fn start_of(text: &str) -> String {
     format!("{}… (the rest is in goal_list)", &text[..end])
 }
 
-fn letter(topic: &str, task: &Task, to: &str) -> String {
+pub(super) fn letter(topic: &str, task: &Task, to: &str) -> String {
     let check = task
         .goal
         .check

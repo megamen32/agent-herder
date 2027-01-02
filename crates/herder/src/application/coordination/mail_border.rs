@@ -258,7 +258,7 @@ fn named(
             .or_else(|| args["cwd"].as_str().and_then(topic_for_workspace)),
     };
     let channel = topic.as_deref().and_then(|topic| store.topic_path(topic)).map(|path| store.read(&path)).transpose()?;
-    let (Some(topic), Some(channel)) = (topic, channel) else { return Ok(Named::default()) };
+    let (Some(topic), Some(mut channel)) = (topic, channel) else { return Ok(Named::default()) };
     let one = |to: Option<String>, label: &str, found: Option<(Facts, Verdict)>| {
         let (facts, verdict) = found.unwrap_or_else(|| {
             let facts = Facts { member: label.into(), account: None, model: None, service: None, session: None };
@@ -275,6 +275,9 @@ fn named(
         if !item.shared() {
             return Ok(named);
         }
+        let proposed = item.after.as_deref().unwrap_or_default();
+        let graph = super::plan_read::reachable(store, &topic, &channel, proposed);
+        super::plan_read::scope_for(&topic, &mut channel, &graph, proposed);
         let decision = goals::item_decision(store, &channel, &topic, &item, ctx).map_err(io::Error::other)?;
         for to in decision.reached.iter().filter(|to| to.as_str() != item.me()) {
             named.recipients.push(one(None, to, found(store, &channel, models, projects, &mut all, to)?));

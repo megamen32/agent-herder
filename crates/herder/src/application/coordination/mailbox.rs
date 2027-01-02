@@ -386,15 +386,24 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context) -> Res
 
 /// The same call for the MCP boundary, whose refusal says what was wrong with it.
 #[cfg(unix)]
-pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
+pub fn call_with_jobs(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
     jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
+    call_with_work_sessions(store, name, args, ctx, jobs, &|_| None)
+}
+
+/// The owner transport supplies the authorized session-binding reader.
+#[cfg(unix)]
+pub fn call_with_work_sessions(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>,
+    resolve: &dyn Fn(&str) -> Option<(String, String)>,
+) -> Result<Value, Refusal> {
     if matches!(name, "project_memory_read" | "project_memory_write") {
         return super::project_memory::call(name, args, ctx);
     }
     let _ = mailbox_address::settle_topic(store, name, &mut args);
     let caller = args["me"].as_str().map(|me| super::mailbox_marks::without_code(me).trim().to_owned());
     let topic = args["topic"].as_str().map(str::to_owned);
-    let result = dispatch(store, name, args, ctx, jobs);
+    let result = dispatch(store, name, args, ctx, jobs, resolve);
     if let (Ok(answer), Some(me)) = (&result, caller) {
         if matches!(name, "mailbox_read" | "mailbox_post" | "goal_set")
             && answer["code"] != "ambiguous_goal"
@@ -406,8 +415,17 @@ pub fn call_with_jobs(store: &ChannelStore, name: &str, mut args: Value, ctx: &C
 }
 
 #[cfg(unix)]
+fn free_work_scoped(store: &ChannelStore, mut channel: Channel, topic: &str, me: &str, now: i64, limit: usize) -> Option<Value> {
+    let graph = super::plan_read::reachable(store, topic, &channel, &[]);
+    super::plan_read::scope(topic, &mut channel, &graph);
+    free_work(&channel, topic, me, now, limit)
+}
+
+#[cfg(unix)]
 fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
-    jobs: Option<&crate::application::automation_jobs::JobRegistry>) -> Result<Value, Refusal> {
+    jobs: Option<&crate::application::automation_jobs::JobRegistry>,
+    resolve: &dyn Fn(&str) -> Option<(String, String)>,
+) -> Result<Value, Refusal> {
     let ctx = &super::mailbox_marks::recognise(store, &mut args, ctx);
     match name {
         "mailbox_list" => {
@@ -468,12 +486,6 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                     if let Some(me) = me {
                         view["wake"] = wake_json(channel, &args.topic, me);
                     }
-                    if let Some(work) = me
-                        .filter(|_| introduce)
-                        .and_then(|me| free_work(channel, &args.topic, me, ctx.now_ms, ON_JOIN))
-                    {
-                        view["freeWork"] = work;
-                    }
                     Outcome { line, result: (introduce, view, roles, compact) }
                 })
                 .map_err(io)?;
@@ -487,6 +499,12 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                 view["roles"] = roles;
                 if args.help != Some(true) {
                     view["members"] = compact;
+                }
+                if let Some(work) = me.and_then(|me| {
+                    let channel = store.read(&path).ok()?;
+                    free_work_scoped(store, channel, &args.topic, me, ctx.now_ms, ON_JOIN)
+                }) {
+                    view["freeWork"] = work;
                 }
             } else if let Some(fields) = view.as_object_mut() {
                 fields.remove("members");
@@ -507,7 +525,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             let _ = bind_caller(store, &path, me, ctx, true);
             if let Ok(channel) = store.read(&path) {
                 sent["wake"] = wake_json(&channel, &args.topic, me);
-                if let Some(work) = free_work(&channel, &args.topic, me, ctx.now_ms, ON_POST) {
+                if let Some(work) = free_work_scoped(store, channel, &args.topic, me, ctx.now_ms, ON_POST) {
                     sent["freeWork"] = work;
                 }
             }
@@ -561,7 +579,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
                     if let Some(lines) = channel.as_ref().and_then(|channel| super::goal_tree::tell_once(store, &args.topic, &me, channel)) {
                         joined["tree"] = json!(lines);
                     }
-                    let work = channel.and_then(|channel| free_work(&channel, &args.topic, &me, ctx.now_ms, ON_JOIN));
+                    let work = channel.and_then(|channel| free_work_scoped(store, channel, &args.topic, &me, ctx.now_ms, ON_JOIN));
                     if let Some(work) = work {
                         joined["freeWork"] = work;
                     }
@@ -583,7 +601,7 @@ fn dispatch(store: &ChannelStore, name: &str, mut args: Value, ctx: &Context,
             let base = ctx.public_base.trim_end_matches('/');
             Ok(json!({"link": format!("{base}/mailbox/new?k={key}")}))
         }
-        "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx, jobs),
+        "goal_set" | "goal_list" => super::goals::call(store, name, args, ctx, jobs, resolve),
         _ => Err("unsupported".into()),
     }
 }

@@ -8,7 +8,7 @@ use super::follow;
 use super::gather::{About, marked};
 use super::goal::GoalState;
 use super::model::{Channel, Kind};
-use super::plan::{chains, closed_before, gains, unmet};
+use super::plan::{blockers, chains, gains, last_prerequisite_close};
 use super::tag::Tag;
 use super::task::{Clock, Task, member_for, start_of, task_key};
 use chrono::{DateTime, NaiveDate};
@@ -110,10 +110,10 @@ pub(super) fn leaf(channel: &Channel, task: &Task, now_ms: i64) -> Standing {
         }
         GoalState::Open => match due_ms(task) {
             Some(due) if due > now_ms => Standing::Later,
-            _ if !unmet(channel, task).is_empty() => Standing::After,
+            _ if !blockers(channel, task).is_empty() => Standing::After,
             due => {
                 // Nobody was asked while other items held it.
-                let freed = closed_before(channel, task).filter_map(changed_ms).max();
+                let freed = last_prerequisite_close(channel, task);
                 let asked_at = due.max(changed_ms(task)).max(freed);
                 let waiting = asked_at.is_some_and(|at| now_ms - at < ANSWER_MS);
                 // A reply to the hand-out letter can count as taking the

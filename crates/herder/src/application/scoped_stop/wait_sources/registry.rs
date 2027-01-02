@@ -178,6 +178,15 @@ impl DependencyRegistry {
         }
         Ok(source)
     }
+    /// Native name for a previously recorded work receipt, using the same
+    /// read grant and unambiguous owner lookup as session observation.
+    pub fn recorded_work_session(&self, identity: &ConnectionIdentity, session: &str) -> Option<(String, String)> {
+        let session = SessionRef(session.into());
+        let source = self.by_session(identity, &session).ok()?;
+        let (address, _) = source.maybe_address(identity, &session).ok()??;
+        Some((source.harness.clone(), address.native_session_id))
+    }
+
     /// Canonical metadata only. In particular, active HumanStop does not conceal
     /// an authorized native mapping needed for read-only receipt reconciliation.
     pub fn resolve_native(

@@ -104,3 +104,25 @@ fn what_a_free_member_takes_costs_the_project_no_number() {
     assert_eq!(ids(0), 1, "the held item of a member takes no number, one start is left");
     assert_eq!(ids(2), 3, "two go to the member, one to the model");
 }
+
+#[test]
+fn hand_out_releases_cross_topic_work_after_its_prerequisite_closes() {
+    use crate::application::coordination::channel::scoped_plan::{Plan, Scope};
+    use std::sync::Arc;
+    let mut p = fold(&item("ship", r#","size":"S","after":["other/api"]"#));
+    let other = |closed| fold(&item("api", if closed { r#","state":"done","note":"ready""# } else { "" }));
+    let other_open = other(false);
+    let first = Arc::new(Plan::from_channels([("p", &p), ("other", &other_open)]));
+    p.scope = Some(Scope::new("p", first.clone(), &p));
+    let mut provider = other_open;
+    provider.scope = Some(Scope::new("other", first, &provider));
+    assert!(crate::application::coordination::channel::waited_for(&provider, "api"));
+    let start = |c: &Channel| startable(configured, c, "p", &models(), 1, 0, "r1", &[], &mut Slots::default());
+    assert!(start(&p).is_empty());
+    let other_done = other(true);
+    let next = Arc::new(Plan::from_channels([("p", &p), ("other", &other_done)]));
+    p.scope = Some(Scope::new("p", next, &p));
+    let started = start(&p);
+    assert_eq!(started[0].id, "ship");
+    assert!(started[0].prompt.contains("other/api: ready"));
+}

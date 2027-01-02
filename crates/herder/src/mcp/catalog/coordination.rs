@@ -441,8 +441,10 @@ pub(super) struct GoalList {
     start: Option<u32>,
     /// Plan branches: title, need, measure, counts, decision, question. All topics: 8 KB + omitted counts per topic.
     brief: Option<bool>,
-    /// Topic item: full text, path, direct children.
+    /// Topic item: full text, path, children, sessions, waits.
     id: Option<String>,
+    /// session_ref: items this session works or worked on.
+    session: Option<String>,
     /// Hand-out free member + letter: {topic,id,members,rooms?,prompt,folder}.
     hand: Option<serde_json::Value>,
     /// Hand-out status: {topic,id,member,givenMs,letterTopic,letterSeq?,takeMs?,quietMs?}.

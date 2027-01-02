@@ -16,6 +16,7 @@ fn ask(run: &str, item: &str, model: &str, at: u64, said: Said) -> Dispatch {
         session: Some(format!("{run}-{item}-{at}")),
         said,
         end: End::Unknown,
+        work: None,
     }
 }
 

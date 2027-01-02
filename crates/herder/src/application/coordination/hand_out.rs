@@ -324,10 +324,7 @@ const PR_PART: &str = "If the item ends in a PR, test the change as far as this 
 
 /// What the worker needs and nothing else.
 fn prompt(channel: &Channel, topic: &str, task: &Task, advice: &str) -> String {
-    let before = task.after.iter().filter_map(|id| channel.tasks.get(&id.trim().to_lowercase()));
-    let left: String = before
-        .filter_map(|task| Some(format!("\n- {}: {}", task.id, task.goal.note.as_deref()?)))
-        .collect();
+    let left = super::channel::before_notes(channel, task);
     let part = |title: &str, text: Option<&str>| text.filter(|text| !text.is_empty()).map(|text| format!("{title}{text}"));
     let parts = [
         Some(format!("{}: you do this one item of the shared list \"{topic}\".\n\n{}", task.id, task.goal.text)),

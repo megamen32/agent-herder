@@ -85,6 +85,7 @@ impl OwnerCoordination {
         let registry = self.registry.clone();
         let host = self.local_host.clone();
         let jobs = self.jobs.clone();
+        let identity = identity.clone();
         let answer = tokio::task::spawn_blocking(move || {
             let mut context = mailbox::Context::now(via).map_err(|_| "coordination_unavailable")?;
             context.session = session;
@@ -99,7 +100,8 @@ impl OwnerCoordination {
             if let Some(border) = border.as_ref().filter(|border| border.none()) {
                 return Ok(border.warning());
             }
-            let mut result = mailbox::call_with_jobs(&channels, &name, args, &context, jobs.as_deref())?;
+            let resolve = |session: &str| registry.recorded_work_session(&identity, session);
+            let mut result = mailbox::call_with_work_sessions(&channels, &name, args, &context, jobs.as_deref(), &resolve)?;
             if let Some(border) = border {
                 border.merge(&mut result);
             }

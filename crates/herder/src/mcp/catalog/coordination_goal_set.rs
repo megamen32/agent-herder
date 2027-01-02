@@ -57,7 +57,8 @@ pub(super) struct GoalSet {
     /// Reserved for the hand-out: `due` is its own look-again time and is
     /// discarded when the item is explicitly opened for work again without a due.
     due_for_hand_out: Option<bool>,
-    /// Shared item: ids to close first. Until then nobody is asked to do it;
+    /// Shared item: ids to close first (use topic/id for another topic).
+    /// Until then nobody is asked to do it;
     /// then its assignee gets a letter with their results. Name only items
     /// whose result it needs or that touch the same files.
     after: Option<Vec<String>>,

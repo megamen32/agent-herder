@@ -83,7 +83,7 @@ pub fn handler<'a>(
     Some(Handler::Coordinator { name })
 }
 
-pub(super) fn letter(
+pub(in super::super) fn letter(
     c: &Channel,
     topic: &str,
     task: &Task,

@@ -61,6 +61,22 @@ pub fn end_of(finals: Option<&Value>, ended: bool, item: &str) -> End {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkRole {
+    Worker,
+    Repairer,
+    Planner,
+}
+
+/// Only saved receipts, not an assignee name or a child creation request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkReceipt {
+    pub session_ref: String,
+    pub role: Option<WorkRole>,
+    pub pr: Option<String>,
+}
+
 /// One ask of the hand-out, as its workflow run saved it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Dispatch {
@@ -76,6 +92,8 @@ pub struct Dispatch {
     pub said: Said,
     #[serde(default)]
     pub end: End,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkReceipt>,
 }
 
 /// A size an item got at a moment, from the item events of its topic.
@@ -135,6 +153,14 @@ pub fn said(journal: Option<&Value>, ended: bool) -> Said {
     }
 }
 
+/// The actual start decisions in the recorded goal_list responses.
+pub(crate) fn starts_of(saved: &Value) -> impl Iterator<Item = &Value> {
+    saved["journal"].as_object().into_iter().flat_map(|journal| journal.values()).flat_map(|entry| {
+        let row = entry.pointer("/settlement/result").unwrap_or(entry);
+        row["value"]["start"].as_array().into_iter().flatten()
+    })
+}
+
 /// The asks of the hand-out in one saved run (`dispatch` and `journal`);
 /// `finals` is the value the run returned, when it returned one.
 pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool) -> Vec<Dispatch> {
@@ -146,7 +172,8 @@ pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool)
         else {
             continue;
         };
-        let said = said(saved["journal"].get(key), ended);
+        let journal = saved["journal"].get(key);
+        let said = said(journal, ended);
         let answered = matches!(said, Said::Done | Said::NotDone | Said::Failed);
         out.push(Dispatch {
             run: run.into(),
@@ -160,9 +187,51 @@ pub fn dispatches(run: &str, saved: &Value, finals: Option<&Value>, ended: bool)
             session: d["native_session_id"].as_str().or(d["session_ref"].as_str()).map(str::to_owned),
             said,
             end: end_of(finals, ended, id),
+            work: work_receipt(saved, d, key, journal),
+        });
+    }
+    for entry in finals.and_then(Value::as_array).into_iter().flatten() {
+        let (Some(id), Some(session_ref)) = (entry["id"].as_str(), entry["dotSession"].as_str()) else { continue };
+        let mut starts = starts_of(saved).filter_map(|start| {
+            let prompt = start["prompt"].as_str()?;
+            let (topic, item) = crate::workflows::archive_policy::item(prompt)?;
+            (item == id).then_some((topic, prompt))
+        });
+        let Some((topic, prompt)) = starts.next() else { continue };
+        if starts.any(|(other, _)| other != topic) { continue; }
+        out.push(Dispatch {
+            run: run.into(), topic: topic.into(), item: id.into(), model: String::new(), actual_model: None,
+            at_ms: 0, answered_ms: None, session: None, said: Said::Done, end: end_of(finals, ended, id),
+            work: Some(WorkReceipt {
+                session_ref: session_ref.into(), role: crate::workflows::archive_policy::work_role(prompt),
+                pr: entry["pr"].as_str().map(str::to_owned),
+            }),
         });
     }
     out
+}
+
+fn work_receipt(saved: &Value, dispatch: &Value, key: &str, journal: Option<&Value>) -> Option<WorkReceipt> {
+    let answer = journal.map(|row| row.pointer("/settlement/result").unwrap_or(row));
+    let ok = answer.filter(|row| row["ok"] == true);
+    let turn = dispatch["turn_id"].as_str().is_some_and(|id| !id.is_empty());
+    if !turn && ok.is_none() {
+        return None;
+    }
+    let session_ref = dispatch["session_ref"].as_str().filter(|id| !id.is_empty())?.to_owned();
+    let pending_role = || saved["pending"].as_array().into_iter().flatten()
+        .find(|row| row["key"] == key && row["kind"] == "agent.ask")
+        .and_then(|row| crate::workflows::archive_policy::work_role(row["args"]["prompt"].as_str()?));
+    let from_start = || starts_of(saved).find_map(|start| {
+        let prompt = start["prompt"].as_str()?;
+        let (topic, id) = crate::workflows::archive_policy::item(prompt)?;
+        (dispatch["hand_out_item"][0] == topic && dispatch["hand_out_item"][1] == id)
+            .then(|| crate::workflows::archive_policy::work_role(prompt)).flatten()
+    });
+    let role = serde_json::from_value(dispatch["hand_out_role"].clone()).ok()
+        .or_else(pending_role).or_else(from_start);
+    let pr = ok.and_then(|row| row["value"]["pr"].as_str()).map(str::to_owned);
+    Some(WorkReceipt { session_ref, role, pr })
 }
 
 fn answering_model(ask: &Dispatch) -> &str {
