@@ -33,6 +33,12 @@ fn discovery_and_errors_use_the_current_mcp_envelope() {
         json!([binding::VERSION])
     );
     assert_eq!(frames[1]["result"]["tools"].as_array().unwrap().len(), 3);
+    // MCP 2026-07-28 CacheableResult requires hints on both discovery results.
+    // No cache may reuse our adapter's profile across authorization contexts.
+    for result in [&frames[0]["result"], &frames[1]["result"]] {
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(result["cacheScope"], "private");
+    }
     assert_eq!(frames[2]["error"]["code"], -32602);
     assert_eq!(frames[3]["error"]["code"], -32022);
     assert_eq!(
