@@ -22,6 +22,8 @@ mod journal_store;
 mod hand_out_route;
 #[cfg(unix)]
 mod hand_out_revision;
+#[cfg(unix)]
+mod hand_out_late_receipt;
 mod release_sync;
 mod remote_poll_writes;
 mod nightly_live_path;

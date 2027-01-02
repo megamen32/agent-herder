@@ -72,7 +72,7 @@ pub use browser_relay::*;
 mod remote_poll; mod remote_pace; use remote_pace::*;
 pub use remote_poll::*;
 mod sent_prompt;
-mod ask_timing;
+mod ask_timing; mod receipt_recovery;
 pub use ask_timing::*;
 mod app_types;
 pub use app_types::*;
