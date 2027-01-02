@@ -16,13 +16,16 @@ HERE = Path(__file__).resolve().parent
 class Decisions(unittest.TestCase):
     def test_only_output_only_commands_with_known_arguments_and_environment(self):
         for tool, args in [("cargo", ["check", "--locked"]), ("cargo", ["test", "--lib"]),
-                           ("go", ["test", "./..."]), ("npm", ["test"]), ("pytest", [])]:
+                           ("go", ["test", "./..."]), ("pytest", [])]:
             with self.subTest(tool=tool, args=args):
                 self.assertTrue(remote.portable(tool, args, {"HOME", "PATH"}))
         for tool, args, env in [("cargo", ["run"], {}), ("cargo", ["build"], {}),
                                 ("cargo", ["check", "--manifest-path=elsewhere"], {}),
-                                ("npm", ["run", "build"], {}), ("pytest", ["local_test.py"], {}),
+                                ("npm", ["test"], {}), ("npm", ["run", "build"], {}),
+                                ("pytest", ["local_test.py"], {}),
                                 ("python", [], {}), ("go", ["test"], {"GOFLAGS": "-tags custom"}),
+                                ("go", ["test", "./..."], {"CGO_ENABLED": "0"}),
+                                ("go", ["test", "./..."], {"CGO_CFLAGS": "-O2"}),
                                 ("pytest", [], {"VIRTUAL_ENV": "/work/venv"})]:
             with self.subTest(tool=tool, args=args, env=env):
                 self.assertFalse(remote.portable(tool, args, env))

@@ -31,7 +31,7 @@ SSH_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
 # Decisions. Treat unknown command/environment semantics as local-only.
 def portable(tool, args, environment):
-    if any(key.startswith(("CARGO_", "RUST", "GO", "NPM_", "npm_", "NODE_", "PYTEST_", "GIT_"))
+    if any(key.startswith(("CARGO_", "RUST", "GO", "CGO_", "NPM_", "npm_", "NODE_", "PYTEST_", "GIT_"))
            or key in {"VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH", "CC", "CXX", "CFLAGS", "LDFLAGS"}
            for key in environment):
         return False
@@ -39,7 +39,8 @@ def portable(tool, args, environment):
         return args[:1] in (["check"], ["test"]) and set(args[1:]) <= CARGO_FLAGS
     if tool == "go":
         return args in (["test"], ["test", "./..."], ["vet"], ["vet", "./..."])
-    return (tool == "npm" and args == ["test"]) or (tool == "pytest" and not args)
+    # A fresh checkout has no node_modules; npm's download cache does not install them.
+    return tool == "pytest" and not args
 
 
 def worker_allowed(target, origin):
