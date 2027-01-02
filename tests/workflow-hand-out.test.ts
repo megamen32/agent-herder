@@ -377,6 +377,17 @@ test.each([
   expect(deadRunNote(item, run)).toBe(expected);
 });
 
+test("a stale completed holder is released but waiting and interrupted runs stay held", () => {
+  const item = { topic: "p", id: "a", me: "herder-hands-run-1", run_id: "run-1" };
+  const minute = 60000;
+  expect(deadRunNote(item, { state: "completed", updated_at_ms: minute }, 20 * minute)).toBeUndefined();
+  expect(deadRunNote(item, { state: "completed", updated_at_ms: minute }, 32 * minute))
+    .toBe("Hand-out run run-1 ended completed: ended without an answer for this item");
+  for (const state of ["waiting", "interrupted"]) {
+    expect(deadRunNote(item, { state, updated_at_ms: minute }, 32 * minute)).toBeUndefined();
+  }
+});
+
 test.each([
   [[{ instance: "a" }, { instance: "b" }], [{ models: [{ instance: "a" }, { instance: "b" }] }]],
   [[{ members: ["d"] }, { instance: "a" }, { members: ["e"] }, { instance: "b" }],
