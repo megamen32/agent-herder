@@ -35,6 +35,8 @@ mod owner_list;
 mod preflight;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod production;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod public_ingress;
 use herder_http::fleet_api;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::mcp::catalog_watch::Closing;
@@ -46,7 +48,7 @@ mod neighbour_tools;
 mod mail_event_stream;
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    StreamableHttpService, session::local::LocalSessionManager,
 };
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -167,6 +169,8 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
     let (mut config, mut web, mut insecure) = (None, None, false);
     let mut profile_list = None;
     let mut public_origin = None;
+    let mut ingress_setting = None;
+    let mut bezhook_config = None;
     let mut issue_token = None;
     while let Some(flag) = args.next() {
         if flag == "--insecure-no-auth" {
@@ -185,6 +189,16 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
             "--auth-config" => config = Some(value),
             "--web-root" => web = Some(PathBuf::from(value)),
             "--public-origin" => public_origin = Some(value),
+            "--mcp-ingress" => {
+                if ingress_setting.replace(value).is_some() {
+                    return Err("--mcp-ingress given twice".into());
+                }
+            }
+            "--mcp-bezhook" => {
+                if bezhook_config.replace(PathBuf::from(value)).is_some() {
+                    return Err("--mcp-bezhook given twice".into());
+                }
+            }
             "--issue-oauth-token" => issue_token = Some(PathBuf::from(value)),
             _ => return Err("unknown option".into()),
         }
@@ -250,6 +264,19 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
             resource: format!("{origin}/mcp"),
         };
     }
+    let mut ingress = match ingress_setting {
+        Some(setting) if issue_token.is_none() => {
+            Some(public_ingress::Ingress::bind(&setting, address, &origin, &cfg).await?)
+        }
+        Some(_) => return Err("--mcp-ingress cannot be combined with --issue-oauth-token".into()),
+        None => None,
+    };
+    if let Some(path) = bezhook_config {
+        match &mut ingress {
+            Some(ingress) => ingress.enable_publication(&path, &origin, address),
+            None => herder::qlog!("herder-http: --mcp-bezhook ignored without --mcp-ingress"),
+        }
+    }
     let profiles = profile_paths
         .iter()
         .map(|path| local_owner::scoped_profile::open_http_owner(path))
@@ -294,7 +321,7 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
             let handler = live.clone();
             return serve_http(
                 listener, address, origin, web, cfg, insecure, local_workflow_rest, owner, Some(live),
-                move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth,
+                move || handler.primary(), server, Arc::new(Vec::new), ownership, oauth, ingress,
             ).await;
         }
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
@@ -318,6 +345,7 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
             no_readers,
             ownership,
             oauth.clone(),
+            ingress,
         )
         .await;
     }
@@ -345,6 +373,7 @@ async fn run(ownership: &mut production::Ownership, raw_args: Vec<String>) -> Re
         readers,
         ownership,
         oauth,
+        ingress,
     )
     .await
 }
@@ -436,6 +465,7 @@ async fn serve_http<S: ServerHandler + 'static>(
     readers: preflight::Readers,
     ownership: &mut production::Ownership,
     oauth: Arc<oauth::OAuthService>,
+    mut ingress: Option<public_ingress::Ingress>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
     let workflow_sso = matches!(auth_mode, "oauth" | "none").then(|| oauth.clone());
@@ -445,8 +475,8 @@ async fn serve_http<S: ServerHandler + 'static>(
         .ok_or("invalid origin")?
         .1
         .to_owned();
-    let middleware_host = host.clone();
-    let middleware_origin = origin.clone();
+    let (middleware_host, middleware_origin) =
+        public_ingress::cabinet_authority(ingress.is_some(), address, &host, &origin);
     let harness = owner.kind.clone();
     let node = owner.node.clone();
     let caller_node = node.clone();
@@ -465,7 +495,9 @@ async fn serve_http<S: ServerHandler + 'static>(
     #[cfg(unix)]
     herder::application::fleet::meshd::neighbours::start(&node);
     #[cfg(unix)]
-    meshd_service::serve(server.clone(), readers.clone());
+    let mesh_service_bound = meshd_service::serve(server.clone(), readers.clone());
+    #[cfg(not(unix))]
+    let mesh_service_bound = false;
     let fleet = Arc::new(fleet_api::Fleet {
         local_host: node.clone(),
         profile: instance,
@@ -498,21 +530,39 @@ async fn serve_http<S: ServerHandler + 'static>(
     let mail_events = mailbox.clone().filter(|_| auth_mode == "oauth")
         .map(|store| mail_event_stream::MailEvents::new(store, oauth.clone()));
     let advertise_mail_events = mail_events.is_some();
-    let service = StreamableHttpService::new(
-        {
-            // The owners are read anew for every request: a listed owner may join a running herder.
-            let (node, instance, launched, readers) = (node.clone(), fleet.profile.clone(), fleet.sender.is_some(), readers.clone());
-            let fleet = fleet.clone();
-            move || Ok(neighbour_tools::Fleet::new(Arc::new(make_handler()), (&node, &instance), launched, &readers(), questions.clone(), fleet.clone())
-                .with_mail_events(advertise_mail_events))
-        },
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_allowed_hosts([host])
-            .with_allowed_origins([origin.clone()]),
-    );
+    let factory = {
+        // The owners are read anew for every request: a listed owner may join a running herder.
+        let (node, instance, launched, readers) = (
+            node.clone(),
+            fleet.profile.clone(),
+            fleet.sender.is_some(),
+            readers.clone(),
+        );
+        let fleet = fleet.clone();
+        let make_handler = Arc::new(make_handler);
+        move || {
+            Ok(neighbour_tools::Fleet::new(
+                Arc::new(make_handler()),
+                (&node, &instance),
+                launched,
+                &readers(),
+                questions.clone(),
+                fleet.clone(),
+            ).with_mail_events(advertise_mail_events))
+        }
+    };
+    let make_service = |host: &str, origin: &str| {
+        StreamableHttpService::new(
+            factory.clone(),
+            Arc::new(LocalSessionManager::default()),
+            public_ingress::mcp_http_config(host, origin),
+        )
+    };
+    // The progress board calls the cabinet service in-process with the cabinet Host.
+    let service = make_service(&middleware_host, &middleware_origin);
+    let public_mcp = ingress
+        .as_ref()
+        .map(|_| Router::new().route_service("/mcp", make_service(&host, &origin)));
     let cache_identity = workflow_sso
         .clone()
         .map(|sso| browser_cache_identity::routes(fleet.clone(), sso))
@@ -536,6 +586,10 @@ async fn serve_http<S: ServerHandler + 'static>(
             harness,
             workflow_sso.clone(),
             fleet,
+            operator::McpAddresses {
+                public: ingress.as_ref().map(|ingress| ingress.connection.clone()),
+                mesh_service_bound,
+            },
         ).layer(axum::Extension(panel::SessionStopRead::new(panel.clone(),guard_sessions,workflow_sso.clone()))))
         .merge(panel::routes(
             panel,
@@ -660,6 +714,11 @@ async fn serve_http<S: ServerHandler + 'static>(
     };
     // Clients that watch the tool list keep a request open: it ends with the signal.
     let (close, closing) = tokio::sync::watch::channel(false);
+    let publisher = ingress.as_mut().and_then(|ingress| ingress.publisher.take());
+    let public = match (ingress, public_mcp) {
+        (Some(ingress), Some(mcp)) => Some(ingress.routes(mcp, oauth.clone(), Closing(closing.clone()))?),
+        _ => None,
+    };
     let app = protected
         .merge(oauth.routes())
         .merge(hooks::router(hooks::HookState {
@@ -696,13 +755,19 @@ async fn serve_http<S: ServerHandler + 'static>(
         herder_http::telegram_mirror::spawn(wake_owners.clone());
         herder_http::mailbox::spawn_waker(store, wake_owners);
     }
+    if let Some((listener, _)) = &public {
+        herder::qlog!("herder-http: MCP ingress at {}", listener.local_addr()?);
+    }
     herder::qlog!("herder-http: listening on {address}");
-    let result = drain.serve(listener, app, shutdown, production::dismiss_runners).await;
+    let publication = publisher.map(|publisher| publisher.start());
+    let result = drain.serve((listener, app), public, shutdown, production::dismiss_runners).await;
+    if let Some(publication) = publication {
+        publication.stop().await;
+    }
     ownership.drain = drain;
     result?;
     Ok(())
 }
-
 
 #[cfg(test)]
 mod search_lifetime_test;

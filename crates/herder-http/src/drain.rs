@@ -23,7 +23,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     runtime::Handle,
-    sync::{oneshot, watch},
+    sync::watch,
 };
 
 /// Pure: how long HTTP may go on before the runners are dismissed beside it. A long answer can hold it to its own limit, and
@@ -219,39 +219,41 @@ impl Drain {
 
     pub async fn serve(
         &mut self,
-        listener: TcpListener,
-        app: Router,
+        cabinet: (TcpListener, Router),
+        public: Option<(TcpListener, Router)>,
         signal: impl Future<Output = Vec<String>>,
         dismiss: impl FnOnce(Duration) + Send + 'static,
     ) -> io::Result<()> {
         let counts = Arc::new(Counts::default());
-        let requests = counts.clone();
         let (end_subscriptions, stop_begun) = watch::channel(false);
-        let app = app.layer(middleware::from_fn(move |req: Request, next: Next| {
-            let counts = requests.clone();
+        let (stop, stopped) = watch::channel(false);
+        let servers = std::iter::once(cabinet).chain(public).map(|(listener, app)| {
+            let counts = counts.clone();
             let stop_begun = stop_begun.clone();
-            async move {
-                let method = req.method().clone();
-                counts.handlers.fetch_add(1, Ordering::Relaxed);
-                let _handler = Handler(counts.clone());
-                let answer = next.run(req).await;
-                let until = endless(&method, answer.headers().get(CONTENT_TYPE))
-                    .then(|| Box::pin(stopping(stop_begun)) as Stop);
-                answer.map(|body| {
-                    counts.bodies.fetch_add(1, Ordering::Relaxed);
-                    Body::new(ResponseBody(body, counts, until))
+            let mut stopped = stopped.clone();
+            let app = app.layer(middleware::from_fn(move |req: Request, next: Next| {
+                let counts = counts.clone();
+                let stop_begun = stop_begun.clone();
+                async move {
+                    let method = req.method().clone();
+                    counts.handlers.fetch_add(1, Ordering::Relaxed);
+                    let _handler = Handler(counts.clone());
+                    let answer = next.run(req).await;
+                    let until = endless(&method, answer.headers().get(CONTENT_TYPE))
+                        .then(|| Box::pin(stopping(stop_begun)) as Stop);
+                    answer.map(|body| {
+                        counts.bodies.fetch_add(1, Ordering::Relaxed);
+                        Body::new(ResponseBody(body, counts, until))
+                    })
+                }
+            }));
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
                 })
-            }
-        }));
-        let (stop, stopped) = oneshot::channel();
-        let server = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            let _ = stopped.await;
-        })
-        .into_future();
+                .into_future()
+        });
+        let server = async { futures_util::future::try_join_all(servers).await.map(|_| ()) };
         tokio::pin!(server);
         let active = tokio::select! {
             result = &mut server => return result,
@@ -259,7 +261,7 @@ impl Drain {
         };
         self.track_panels(active.iter().map(String::as_str));
         let started = Instant::now();
-        let _ = stop.send(());
+        stop.send_replace(true);
         end_subscriptions.send_replace(true);
         let metrics = Handle::current().metrics();
         let (tx, rx) = mpsc::channel();

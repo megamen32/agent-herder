@@ -6,7 +6,29 @@ impl Peer {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn configured(profile: herder::local_owner::scoped_profile::FleetPeerProfile) -> Self {
         use herder::application::fleet::{owner_http::OwnerHttp, relay::Relay};
+        use herder::application::fleet::meshd::{MeshdClient, address};
         use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        match address::parse(&profile.endpoint) {
+            Ok(Some(key)) => {
+                return Self::meshd(
+                    profile.host,
+                    profile.instance,
+                    profile.harness,
+                    key.to_owned(),
+                    MeshdClient::from_env().map(Arc::new),
+                    None,
+                );
+            }
+            Err(error) => {
+                return Self {
+                    host: profile.host,
+                    instance: profile.instance,
+                    harness: profile.harness,
+                    call: Box::new(move |_, _| Box::pin(async move { Err(error.code()) })),
+                };
+            }
+            Ok(None) => {}
+        }
         let build = || {
             let endpoint = profile.endpoint.parse().ok()?;
             let mut headers = HeaderMap::new();
@@ -41,7 +63,7 @@ impl Peer {
                 profile.instance,
                 profile.harness,
                 mesh_peer,
-                herder::application::fleet::meshd::MeshdClient::from_env().map(Arc::new),
+                MeshdClient::from_env().map(Arc::new),
                 base.map(|peer| (fallback_name, peer)),
             ),
             (Some(peer), None) => peer,
