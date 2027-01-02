@@ -297,5 +297,87 @@ class StandingIntegrationTest(unittest.TestCase):
         self.assertEqual(gh.audit()["result"], "no completed integration push")
 
 
+class FreshAdmissionTest(unittest.TestCase):
+    """Exercise the real publisher, joining and compare-and-swap boundaries."""
+    BASE, OLD, TIP, HEAD_A, HEAD_B = (c * 40 for c in "abcde")
+    A, B = [1, HEAD_A], [2, HEAD_B]
+
+    def publisher(self, observations):
+        gh = object.__new__(queue.GitHub)
+        gh.repo = "example/repo"
+        gh.record_workflows = Mock()
+        gh.refs = Mock(return_value={"integration": self.OLD})
+        gh.status = Mock()
+        published, manifests = [], []
+        fetched = None
+
+        def api(path, *args):
+            if path.startswith("pulls?state=open"):
+                return []
+            number = int(path.split("/")[-1])
+            states = observations[number]
+            state = states.pop(0) if len(states) > 1 else states[0]
+            if isinstance(state, Exception):
+                raise state
+            head = self.A[1] if number == 1 else self.B[1]
+            return {"state": "open", "draft": False, "title": "fixture", "labels": [],
+                    "body": "", "base": {"ref": "main"},
+                    "head": {"sha": head, "repo": {"full_name": gh.repo}}, **state}
+
+        def git(*args, **kwargs):
+            nonlocal fetched
+            if args[0] == "fetch":
+                fetched = int(args[-1].split("/")[2])
+            elif args == ("rev-parse", "FETCH_HEAD"):
+                return 0, self.A[1] if fetched == 1 else self.B[1]
+            elif args[0] == "merge-base":
+                return 1, ""
+            elif args[0] == "commit" and args[-1].startswith(queue.MARKER):
+                manifests.append(args[-1])
+            elif args == ("rev-parse", "HEAD"):
+                return 0, self.TIP
+            elif args == ("log", "-1", "--format=%B", self.TIP):
+                return 0, manifests[-1]
+            elif args[0] == "push":
+                published.append(queue.json.loads(manifests[-1][len(queue.MARKER):]))
+            return 0, ""
+
+        gh.api = Mock(side_effect=api)
+        gh.git = Mock(side_effect=git)
+        return gh, published
+
+    def test_draft_in_earlier_ready_snapshot_does_not_join_but_sibling_can(self):
+        gh, published = self.publisher({1: [{"draft": True}], 2: [{}]})
+        self.assertTrue(gh.publish(self.BASE, self.OLD, [self.A, self.B], []))
+        self.assertEqual([m["group"] for m in published], [[self.B]])
+        gh.status.assert_not_called()
+
+    def test_draft_after_join_cannot_publish_and_next_look_keeps_sibling(self):
+        gh, published = self.publisher({1: [{}, {"draft": True}], 2: [{}]})
+        self.assertFalse(gh.publish(self.BASE, self.OLD, [self.A, self.B], []))
+        self.assertEqual(published, [])
+        gh.status.assert_not_called()
+        self.assertTrue(gh.publish(self.BASE, self.OLD, [self.B], []))
+        self.assertEqual([m["group"] for m in published], [[self.B]])
+
+    def test_withdrawn_probe_does_not_consume_a_clean_base_run(self):
+        gh, published = self.publisher({1: [{"draft": True}], 2: [{}]})
+        self.assertFalse(gh.publish(self.BASE, self.OLD, [], [[self.B]], probe=self.A))
+        self.assertEqual(published, [])
+        gh.status.assert_not_called()
+
+    def test_lookup_failure_never_publishes_or_marks_candidates_and_next_look_can(self):
+        for observations in ([queue.CommandError("temporary GitHub lookup failure"), {}],
+                             [{}, queue.CommandError("temporary GitHub lookup failure"), {}]):
+            with self.subTest(observations=observations):
+                gh, published = self.publisher({1: list(observations), 2: [{}]})
+                with self.assertRaisesRegex(queue.CommandError, "temporary GitHub lookup failure"):
+                    gh.publish(self.BASE, self.OLD, [self.A, self.B], [])
+                self.assertEqual(published, [])
+                gh.status.assert_not_called()
+                self.assertTrue(gh.publish(self.BASE, self.OLD, [self.A, self.B], []))
+                self.assertEqual([m["group"] for m in published], [[self.A, self.B]])
+
+
 if __name__ == "__main__":
     unittest.main()
