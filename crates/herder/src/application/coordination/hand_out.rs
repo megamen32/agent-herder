@@ -12,6 +12,7 @@ use std::cmp::Reverse;
 mod accounts;
 mod ladder;
 mod pace;
+pub(super) mod routing;
 mod route;
 pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
@@ -112,7 +113,15 @@ pub(super) fn every_name(models: &WorkerModels, steps: &[String], usual: Vec<Str
 
 /// The places a folder takes: it may lie in another project as well, whose accounts count too.
 pub(super) fn in_folder(models: &WorkerModels, mut route: Vec<Place>, folder: &str) -> Vec<Place> {
-    route.retain(|place| allowed::refusal(models, &[folder.into()], &place.instance, place.model.as_deref()).is_none());
+    let paths = [folder.into()];
+    route.retain_mut(|place| {
+        if place.instance.is_empty() {
+            place.members.retain(|member| allowed::refusal(models, &paths, member, None).is_none());
+            !place.members.is_empty()
+        } else {
+            allowed::refusal(models, &paths, &place.instance, place.model.as_deref()).is_none()
+        }
+    });
     route
 }
 

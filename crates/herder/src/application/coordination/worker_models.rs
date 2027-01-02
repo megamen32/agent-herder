@@ -415,10 +415,14 @@ pub fn ranked(mut models: WorkerModels, limits: &serde_json::Value, now: i64, pl
 
 /// Who may do an item of this size in the project, the first choice first.
 pub fn for_item(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
-    let project = models.projects.get(topic);
-    let own = project.and_then(|project| project.sizes.get(&size));
-    let list = own.or_else(|| models.sizes.get(&size)).cloned().unwrap_or_default();
-    list.into_iter().flat_map(Level::names).filter(|name| takes_name(models, topic, name)).collect()
+    let mut names = size_names(models, topic, size);
+    names.retain(|name| takes_name(models, topic, name));
+    names
+}
+
+pub(super) fn size_names(models: &WorkerModels, topic: &str, size: Size) -> Vec<String> {
+    let own = models.projects.get(topic).and_then(|project| project.sizes.get(&size));
+    own.or_else(|| models.sizes.get(&size)).into_iter().flatten().cloned().flat_map(Level::names).collect()
 }
 
 fn named_in(parts: &[String], name: &str) -> bool {
