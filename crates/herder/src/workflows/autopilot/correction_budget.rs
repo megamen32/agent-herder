@@ -1,7 +1,11 @@
 //! Fit only the leader's proposed step, before a fresh correction is persisted and handed out.
 //! The complete owner brief and the transport prefixes cannot be shortened.
 use super::{ChatRecord, prompts, text_runs, tick::Effect};
-use crate::{adapters::chatgpt::autopilot_loop::delivery_key, domain::attachment::BROWSER_MESSAGE_UNITS};
+use crate::{
+    adapters::chatgpt::autopilot_loop::delivery_key,
+    application::text_commands::ask,
+    domain::attachment::BROWSER_MESSAGE_UNITS,
+};
 
 const MARK: &str = "\n\n[Предложение сокращено; не додумывай пропущенную часть.]";
 const TOO_LONG: &str = "Поправка не отправлена: исходная задача и обязательное пояснение не помещаются. Сократите исходную задачу, сохранив ограничения.";
@@ -30,7 +34,11 @@ fn fit(suggestion: &str, render: impl Fn(&str) -> String, limit: usize) -> Optio
 }
 
 fn message(first: bool, suggestion: &str, task: Option<&str>, opening: Option<&str>, mention: Option<&str>) -> String {
-    prompts::with_mention(mention, &text_runs::followup(opening, &prompts::correction_text_with_task(first, suggestion, task)))
+    let message = prompts::with_mention(
+        mention,
+        &text_runs::followup(opening, &prompts::correction_text_with_task(first, suggestion, task)),
+    );
+    ask::with_instruction(&message).into_owned()
 }
 
 /// Effects here are new, not old persisted intents. A shortened suggestion is also saved in the
@@ -38,7 +46,8 @@ fn message(first: bool, suggestion: &str, task: Option<&str>, opening: Option<&s
 pub(super) fn prepare(chat: &mut ChatRecord, effects: &mut [Effect], mention: Option<&str>) -> Result<(), &'static str> {
     for effect in effects {
         let Effect::SendCorrection { text, delivery_key: key } = effect else { continue };
-        let full = prompts::with_mention(mention, text);
+        let mentioned = prompts::with_mention(mention, text);
+        let full = ask::with_instruction(&mentioned).into_owned();
         if units(&full) <= BROWSER_MESSAGE_UNITS {
             *text = full;
             continue;
@@ -72,6 +81,7 @@ mod tests {
             assert_eq!(fit("Check CI", render, BROWSER_MESSAGE_UNITS), Some((short, "Check CI".into())));
             let (sent, kept) = fit(&suggestion, render, BROWSER_MESSAGE_UNITS).unwrap();
             assert!(units(&sent) <= BROWSER_MESSAGE_UNITS);
+            assert!(units(&ask::with_instruction(&sent)) <= BROWSER_MESSAGE_UNITS);
             assert!(sent.contains(&task) && sent.contains(&kept) && kept.ends_with(MARK));
             assert_ne!(kept, suggestion);
         }
