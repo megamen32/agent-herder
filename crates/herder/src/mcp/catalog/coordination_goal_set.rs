@@ -48,6 +48,8 @@ pub(super) struct GoalSet {
     owner_due: Option<String>,
     /// Full source plan/spec on its parent: each point with a descendant id or reason. Close names gaps. [] clears.
     plan_points: Option<Vec<crate::application::coordination::channel::PlanPoint>>,
+    /// Hand-out only: clear its recheck date when explicitly reopened without a due.
+    due_for_hand_out: Option<bool>,
     /// Item ids that must close first; their results go to the assignee. Use only real dependencies.
     after: Option<Vec<String>>,
     /// Condition in words; explain in note. Planner revisits on due (default one week); empty clears.

@@ -74,6 +74,8 @@ pub(super) struct SetArgs {
     due: Option<String>,
     owner_due: Option<String>,
     plan_points: Option<Vec<super::channel::PlanPoint>>,
+    #[serde(default)]
+    due_for_hand_out: bool,
     after: Option<Vec<String>>,
     until: Option<String>,
     remind: Option<bool>,
@@ -232,6 +234,7 @@ pub(super) fn item_decision(
         owner_due: args.owner_due.clone(),
         date_from_goal_set: args.due.is_some() || args.remind == Some(true) || args.until.is_some(),
         plan_points: args.plan_points.clone(),
+        due_for_hand_out: args.due_for_hand_out && hand_out::is_hands(me),
         after: args.after.clone(),
         until: args.until.clone(),
         remind: args.remind,
@@ -375,8 +378,15 @@ fn answered(channel: &Channel, line: TaskLine, answer: Option<&hand_out::Answer>
     let internal = change.due.is_some();
     let due_by = if internal { Some(super::channel::DueBy::HandOut) } else { line.due_by };
     let date_from_goal_set = !internal && line.date_from_goal_set;
+    // The unchecked draft is herder's own recheck timer. A lost worker's
+    // safety pause or a provider's quota hold is not a check wait.
+    let due_for_hand_out = if internal {
+        answer.outcome == hand_out::Ended::Unchecked
+    } else {
+        line.due_for_hand_out
+    };
     let due = change.due.or(line.due);
-    TaskLine { due_by, date_from_goal_set, size: change.size, assignee: change.assignee, due, trial, tries: change.tries, without_gpt, goal, ..line }
+    TaskLine { size: change.size, assignee: change.assignee, due, due_by, date_from_goal_set, due_for_hand_out, trial, tries: change.tries, without_gpt, goal, ..line }
 }
 
 /// Shared items: what waits for the owner, then what nobody works on, then the
@@ -529,7 +539,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 // The answer of the owner has to find whoever asks.
                 let waits = follows || args.question.is_some();
                 // The caller knows its session better than the connection does.
-
+                let caller = Context { session: own_session.or(ctx.session.clone()), ..ctx.clone() };
                 let (task, plan, decided) = store
                     .transact(&path, |channel| {
                         match item_decision(store, channel, &topic, &args, &ctx) {
@@ -575,7 +585,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     "file": path,
                 }));
             }
-            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.owner_due.is_some() || args.plan_points.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
+            if args.answer.is_some() || args.answer_revision.is_some() || args.area.is_some() || args.assignee.is_some() || args.needs_owner.is_some() || args.question.is_some() || args.choice.is_some() || args.say.is_some() || args.due.is_some() || args.due_for_hand_out || args.owner_due.is_some() || args.plan_points.is_some() || args.after.is_some() || args.until.is_some() || args.remind.is_some() || args.size.is_some() || args.gain.is_some() || args.urgent.is_some() || args.parent.is_some() || args.level.is_some() || args.lead.is_some() || args.measure.is_some() || args.kind.is_some() || args.kind_by.is_some() || args.kind_reason.is_some() || args.kind_answer.is_some() {
                 return Err("id_required".into());
             }
             let session = ctx.session.as_deref().map(canonical).or(own_session);

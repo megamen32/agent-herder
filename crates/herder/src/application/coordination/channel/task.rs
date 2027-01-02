@@ -69,6 +69,9 @@ pub struct TaskLine {
     pub date_from_goal_set: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_points: Option<Vec<super::PlanPoint>>,
+    /// The hand-out's own look-again time, not a requested deferral.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub due_for_hand_out: bool,
     /// The items to close first; an empty list clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<String>>,
@@ -155,6 +158,8 @@ pub struct Task {
     pub due_by: Option<super::DueBy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub plan_points: Vec<super::PlanPoint>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub due_for_hand_out: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
     /// A condition in words; its branch's planner looks at it again.
@@ -382,6 +387,10 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
             None => current.and_then(|task| task.due_by),
         },
         plan_points: line.plan_points.unwrap_or_else(|| current.map_or_else(Vec::new, |task| task.plan_points.clone())),
+        due_for_hand_out: match &line.due {
+            Some(_) => line.due_for_hand_out && given(&line.due).is_some(),
+            None => current.is_some_and(|task| task.due_for_hand_out),
+        },
         after: line.after.unwrap_or_else(|| current.map_or(vec![], |task| task.after.clone())),
         until: kept(&line.until, current
             .filter(|task| !(line.due_by == Some(super::DueBy::HandOut)
@@ -516,6 +525,15 @@ fn check_letter(topic: &str, task: &Task, by: &str) -> String {
     )
 }
 
+/// An explicit release for new work drops only the hand-out's own timer.
+fn clears_hand_out_due(current: Option<&Task>, line: &TaskLine) -> bool {
+    current.is_some_and(|task| task.due_for_hand_out)
+        && line.goal.state == Some(GoalState::Open)
+        && line.assignee.is_some()
+        && given(&line.assignee).is_none()
+        && line.due.is_none()
+}
+
 /// Decides a change of a shared item. An item nobody holds is offered to the
 /// member of its area by a letter, which is what wakes that member.
 pub fn decide_task(
@@ -534,11 +552,15 @@ pub fn decide_task(
     let line = super::owner_say::said(channel, current, line)?;
     let late = owner_ask::too_late(current, &line);
     // A follower's call changes nothing else, but one that asks or answers does.
-    let line = if line.question.is_some() || line.choice.is_some() {
+    let mut line = if line.question.is_some() || line.choice.is_some() {
         owner_ask::settled(current, line, clock.now_ms)
     } else {
         follow::as_follower(current, line)
     };
+    if clears_hand_out_due(current, &line) {
+        // Record the clear explicitly so rereads do not reinterpret older lines.
+        line.due = Some(String::new());
+    }
     let (mut line, defaulted_due) = super::remind::dated(current, line, clock.now_ms);
     line = super::date_origin::classify(channel, current, line, clock.now_ms);
     line.date_from_goal_set = false;

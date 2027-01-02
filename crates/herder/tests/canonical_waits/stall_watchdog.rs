@@ -167,7 +167,7 @@ async fn run_ticks(case: Case) {
         let held = acquire_pinned(&o.store.gate, m.dev(), m.ino()).unwrap();
         // Discovery reaches the session wake lock even while another owner writes.
         for _ in 0..3 {
-            watcher.tick(&identity()).await;
+            watcher.tick_on_wake(&identity()).await;
         }
         // The stall rule wakes even while another owner writes; the handoff
         // watcher wakes its own rule beside it, and nothing dispatches.
@@ -189,8 +189,8 @@ async fn run_ticks(case: Case) {
         assert_eq!(o.native.submits.load(Ordering::SeqCst), 1);
         drop(held);
     }
-    watcher.tick(&identity()).await;
-    watcher.tick(&identity()).await;
+    watcher.tick_on_wake(&identity()).await;
+    watcher.tick_on_wake(&identity()).await;
     assert_eq!(browser.0.load(Ordering::SeqCst), 0);
     if case == Case::PriorManual {
         o.store.change("INSERT INTO humanstop_interrupts(intent_id,session_ref,native_turn_id,state,updated_at)
@@ -198,7 +198,7 @@ async fn run_ticks(case: Case) {
     }
     for n in [1, 2, 3, 3, 3] {
         o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
-        tick().tick(&identity()).await;
+        tick().tick_on_wake(&identity()).await;
         if case == Case::Stale {
             assert_eq!(browser.0.load(Ordering::SeqCst), 0);
             return;
@@ -248,7 +248,7 @@ async fn run_ticks(case: Case) {
                     .await;
             }
             o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
             assert_eq!(
                 o.native.submits.load(Ordering::SeqCst),
                 if case == Case::Superseded { 2 } else { 1 }
@@ -284,7 +284,7 @@ async fn run_ticks(case: Case) {
             .await;
         for _ in 0..2 {
             o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall' AND scope LIKE '%\"stall\"%'");
-            tick().tick(&identity()).await;
+            tick().tick_on_wake(&identity()).await;
         }
         assert_eq!(browser.0.load(Ordering::SeqCst), 2);
     }
@@ -404,10 +404,10 @@ async fn watchdog_reads_native_history_outside_the_write_gate() {
         o.policy.clone(),
     )
     .with_stall_watchdog(browser, Some(r#"[{"session_ref":"session-stall"}]"#));
-    watcher.tick(&identity()).await;
+    watcher.tick_on_wake(&identity()).await;
     for _ in 0..6 {
         o.store.change("UPDATE settings SET value_json=json_set(value_json,'$.due',0,'$.at',1,'$.last_restart',1) WHERE setting_key='session-stall'");
-        watcher.tick(&identity()).await;
+        watcher.tick_on_wake(&identity()).await;
     }
     assert!(
         o.native.history_reads.load(Ordering::SeqCst) > 0,

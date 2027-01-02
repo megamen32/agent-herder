@@ -1,7 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { FleetClientError } from "../src/web-ui/fleet/client.js";
 import { creationModels } from "../src/web-ui/creation-models.js";
-import { queueTrouble, creationPreset, projectName, availableHosts, creationHost, creationSummary, recentProjects, startFailure, whyNotStart } from '../src/web-ui/composer-queue.js';
+import { queueTrouble, creationPreset, projectName, agentLabel, availableHosts, creationHost, creationSummary, recentProjects, startFailure, whyNotStart } from '../src/web-ui/composer-queue.js';
+it('labels known and negotiated harness IDs without prototype leakage',()=>{
+  expect(agentLabel('opencode')).toBe('OpenCode');
+  expect(agentLabel('unseen-worker.v2')).toBe('unseen-worker.v2');
+  expect(agentLabel('constructor')).toBe('constructor');
+});
 it('offers only live machines with creation and shows a human-readable preset',()=>{
   const host={hostId:'roomhacker-server-100',label:'local',state:'ready' as const,expiresAt:12,createHarnesses:['opencode' as const],fetchedAt:1,generation:null};
   expect(availableHosts([{...host,state:'offline'},{...host,expiresAt:10},{...host,createHarnesses:[]},host],10)).toEqual([host]);

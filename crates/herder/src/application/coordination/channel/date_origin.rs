@@ -36,7 +36,7 @@ pub(super) fn classify(channel: &Channel, current: Option<&Task>, mut line: Task
         || recorded == Some(DueBy::Owner)
     {
         DueBy::Owner
-    } else if from_hands {
+    } else if line.due_for_hand_out || from_hands {
         DueBy::HandOut
     } else if inherited == Gain::Owner
         && (due > now_ms.saturating_add(DAY_MS) || recorded == Some(DueBy::AgentAdvisory))
