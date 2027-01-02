@@ -87,26 +87,53 @@ fn retry_recovery(attempt: u64, outcome: Outcome) -> Outcome {
     }
 }
 
+fn trajectory_answer(trace: &Value) -> Option<String> {
+    // A resumed export includes earlier turns; never use their answer.
+    let step = trace["steps"]
+        .as_array()?
+        .iter()
+        .rev()
+        .take_while(|step| step["source"] != "user")
+        .find(|step| step["source"] == "agent")?;
+    let mut answer = match &step["message"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    answer.truncate(answer.trim_end().len());
+    (!answer.is_empty()).then_some(answer)
+}
+
 fn failure(stderr: &str) -> Outcome {
-    let lower = stderr.to_ascii_lowercase();
-    if [
-        "429",
-        "quota exceeded",
-        "insufficient_quota",
-        "quota exhausted",
-        "rate_limit",
-        "rate limit",
-        "too many requests",
-        "usage limit",
-    ]
-    .iter()
-    .any(|s| lower.contains(*s))
-    {
-        return Outcome::Quota(None);
-    }
-    let mut lines = stderr
+    // FastAgent logs the previous error before its retry notice, or on the same
+    // line in viewport mode. Only diagnostics from the final attempt count.
+    let terminal = stderr
         .lines()
         .rev()
+        .take_while(|line| !line.to_ascii_lowercase().contains("retrying in "));
+    if terminal.clone().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        [
+            "429",
+            "quota exceeded",
+            "insufficient_quota",
+            "quota exhausted",
+            "rate_limit",
+            "rate limit",
+            "too many requests",
+            "usage limit",
+        ]
+        .iter()
+        .any(|s| lower.contains(*s))
+    }) {
+        return Outcome::Quota(None);
+    }
+    let mut lines = terminal
         .filter(|line| !line.trim().is_empty())
         .take(3)
         .map(|line| {
@@ -299,7 +326,6 @@ fn execute_cli(dir: &Path, row: &mut Value) -> io::Result<Outcome> {
         &json!({"messages":[{"role":"user","content":{"type":"text","text":text}}]}),
     )?;
     let trajectory = dir.join(format!("trajectory-{}.json", uuid()?));
-    let mut stdout = tempfile::tempfile_in(dir)?;
     let mut stderr = tempfile::tempfile_in(dir)?;
     let mut cmd = Command::new(env::var_os("FAST_AGENT_BIN").unwrap());
     crate::child_env::strip_owner_credentials(&mut cmd);
@@ -329,7 +355,7 @@ fn execute_cli(dir: &Path, row: &mut Value) -> io::Result<Outcome> {
     let mut child = match cmd
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
+        .stdout(Stdio::null())
         .stderr(stderr.try_clone()?)
         .spawn()
     {
@@ -372,9 +398,6 @@ fn execute_cli(dir: &Path, row: &mut Value) -> io::Result<Outcome> {
         }
     };
     let status = supervise(&mut child, &stop, &mut discover)?;
-    stdout.rewind()?;
-    let mut answer = String::new();
-    stdout.read_to_string(&mut answer)?;
     let trace = load(&trajectory).unwrap_or_default();
     let _ = fs::remove_file(trajectory);
     let expected = row["nativeId"].as_str();
@@ -402,23 +425,25 @@ fn execute_cli(dir: &Path, row: &mut Value) -> io::Result<Outcome> {
     if ended(Outcome::Unknown, status) == Outcome::Cut {
         return Ok(Outcome::Cut);
     }
-    if !status.success() || answer.trim().is_empty() {
-        let start = stderr.metadata()?.len().saturating_sub(8192);
-        stderr.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes)?;
-        let tail = String::from_utf8_lossy(&bytes);
-        return Ok(failure(if start == 0 {
-            &tail
+    if status.success()
+        && let Some(answer) = trajectory_answer(&trace)
+    {
+        return Ok(if verified {
+            Outcome::Answer(answer)
         } else {
-            tail.split_once('\n').map_or("", |(_, s)| s)
-        }));
+            Outcome::Unknown
+        });
     }
-    Ok(if verified {
-        Outcome::Answer(answer.trim_end().into())
+    let start = stderr.metadata()?.len().saturating_sub(8192);
+    stderr.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    stderr.read_to_end(&mut bytes)?;
+    let tail = String::from_utf8_lossy(&bytes);
+    Ok(failure(if start == 0 {
+        &tail
     } else {
-        Outcome::Unknown
-    })
+        tail.split_once('\n').map_or("", |(_, s)| s)
+    }))
 }
 
 #[test]
@@ -440,6 +465,52 @@ fn retry_and_continuation_preserve_the_original_task() {
         retry_recovery(1, Outcome::Quota(None)),
         Outcome::Quota(None)
     );
+}
+
+#[test]
+fn failure_uses_the_error_after_the_last_retry() {
+    let retry = "▲ Provider Error: 429 Too Many Requests\n⟳ Retrying in 2s... (Attempt 1/3)";
+    for (tail, expected) in [
+        ("worker crashed", Outcome::Failed("worker crashed".into())),
+        (
+            "▲ Provider error: 429 — retrying in 1s (attempt 2/3)\r\nconnection lost",
+            Outcome::Failed("connection lost".into()),
+        ),
+        ("429 Too Many Requests", Outcome::Quota(None)),
+        ("", Outcome::Failed("FastAgent returned no answer".into())),
+    ] {
+        assert_eq!(failure(&format!("{retry}\n{tail}")), expected);
+    }
+}
+
+#[test]
+fn trajectory_answer_reads_only_the_last_agent_step_of_this_turn() {
+    let user = json!({"source":"user","message":"task"});
+    let agent = |message: Value| json!({"source":"agent","message":message});
+    let prior = agent(json!("old answer"));
+    let system = json!({"source":"system","message":"export"});
+    for (steps, expected) in [
+        (json!([prior, user]), None),
+        (json!([user, prior, agent(json!("  "))]), None),
+        (
+            json!([user, prior, agent(json!("  final answer\n")), system]),
+            Some("  final answer"),
+        ),
+        (
+            json!([user, agent(json!([
+                {"type":"text","text":"first"},
+                {"type":"image","source":{"path":"screenshot.png","media_type":"image/png"}},
+                {"type":"text","text":"second"}
+            ]))]),
+            Some("first\nsecond"),
+        ),
+        (Value::Null, None),
+    ] {
+        assert_eq!(
+            trajectory_answer(&json!({"steps":steps})).as_deref(),
+            expected
+        );
+    }
 }
 
 #[test]
