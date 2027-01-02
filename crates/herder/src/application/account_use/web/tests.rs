@@ -119,3 +119,19 @@ fn hourly_gate_uses_the_attempt_not_a_successful_result() {
     assert!(!due(Some(10), 10 + HOUR_MS - 1));
     assert!(due(Some(10), 10 + HOUR_MS));
 }
+
+#[test]
+fn duplicate_result_events_keep_the_highest_per_event_usage() {
+    let start = 1_798_621_200_000;
+    let lower = evt(
+        "2026-12-30T09:00:00.000Z",
+        json!({"type":"result","usage":{"output_tokens":20}}),
+    );
+    let higher = evt(
+        "2026-12-30T09:00:00.001Z",
+        json!({"type":"result","usage":{"output_tokens":80}}),
+    );
+    let mut thread = Thread::new("chan_ABC".into(), start);
+    assert_eq!(thread.read_page(&[higher, lower], start, start + 1), Ok(false));
+    assert_eq!(thread.results.values().map(|r| r.output).sum::<u64>(), 80);
+}

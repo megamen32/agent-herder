@@ -193,8 +193,14 @@ impl Thread {
                     };
                     // modelUsage and total_cost_usd may be cumulative. The
                     // result's usage is per turn, not an additional API call.
-                    self.results
-                        .insert(id.to_owned(), ResultUsage { at, output });
+                    let keep = self
+                        .results
+                        .get(id)
+                        .is_none_or(|old| output >= old.output);
+                    if keep {
+                        self.results
+                            .insert(id.to_owned(), ResultUsage { at, output });
+                    }
                 }
                 _ => {}
             }
