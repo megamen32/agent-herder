@@ -123,6 +123,10 @@ impl BrowserMcp for NoTab {
                         let exact=self.chat_tab_says.lock().unwrap().as_deref()==Some("fixture-recovery-parent");
                         json!({"id":REMOTE,"messages":[{"id":if exact {"recovery-input"} else {"other-input"},"role":"user","text":"synthetic","create_time":null,"model":null}]})
                     }
+                    else if expr.starts_with("/* herder.chatgpt.read */") && closed != 0
+                        && self.navigated.lock().unwrap().contains(&tab) {
+                        json!({"id":REMOTE,"messages":[]})
+                    }
                     else if expr.contains("herder.chatgpt.baseline") { json!([]) }
                     else if expr.contains("herder.chatgpt.click") { self.clicks.fetch_add(1, Ordering::SeqCst); self.last_click.store(tab as usize, Ordering::SeqCst); json!(true) }
                     else if expr.contains("herder.chatgpt.receipt") { json!({"id":REMOTE,"messageId":"receipt"}) }
@@ -549,6 +553,39 @@ async fn a_send_into_a_page_that_could_not_open_its_chat_presses_try_again_and_g
     assert_eq!(receipt.unwrap(), "receipt");
     assert_eq!((browser.reloads.load(Ordering::SeqCst), browser.clicks.load(Ordering::SeqCst)), (0, 1), "sent once, nothing reloaded");
     sessions.close().await;
+}
+
+#[tokio::test]
+async fn closing_the_anchor_of_a_bound_chat_uses_only_the_tab_that_shows_it() {
+    for restored in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let name = if restored { "anchor-restored-by-chrome" } else { "anchor-needs-restoration" };
+        let (config, browser) = no_tab_config(home.path(), name);
+        let mut sessions = Sessions::open(&config).await.unwrap();
+        let draft = sessions.drafts.create("fixture").unwrap();
+        sessions.drafts.begin(&draft.id).unwrap();
+        let anchor = sessions.anchor.target().to_owned();
+        sessions.drafts.bind(&draft.id, REMOTE, "input", &anchor).unwrap();
+        let id = config.provider.public_draft(&draft);
+        let anchor = anchor.strip_prefix("bezbrowser-tab-").unwrap().parse().unwrap();
+        browser.anchor_closed.store(anchor, Ordering::SeqCst);
+
+        if restored {
+            *browser.chat_tab_says.lock().unwrap() = Some("fixture-recovery-parent".into());
+        }
+        let rows = sessions.messages(&config, &id, 10).await.unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), if restored { 1 } else { 0 });
+
+        let created = browser.created.load(Ordering::SeqCst);
+        if restored {
+            assert!(browser.asked_777.load(Ordering::SeqCst));
+            assert_eq!(created, 0, "Chrome restored the route: no extra tab");
+        } else {
+            assert_eq!(created, 1, "only the chat tab, not a replacement blank anchor");
+            assert_eq!(browser.navigated.lock().unwrap().len(), 1, "the new tab was sent to the chat");
+        }
+        sessions.close().await;
+    }
 }
 
 /// Every read of a chat asked the tab kept for its running turn, even after somebody closed that tab: the answer came from
