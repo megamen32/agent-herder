@@ -429,3 +429,12 @@ def test_rule_reason_tracks_the_exact_line_without_chat_text():
     assert ci.pr_findings(before, {policy: before[policy]})[0]
     assert ci.pr_findings(before, {**before, policy: before[policy] + "- New guard.\n"})[0]
     assert not ci.pr_findings(before, {policy: "", sidecar: ""})[0]
+
+    # A corrupt sidecar is reported as unknown, not as evidence of removal.
+    broken = {**before, sidecar: "[[rule"}
+    assert report(broken)["rule_problems"]
+    assert ci.pr_findings(before, broken)[0]
+    assert not ci.pr_findings(broken, {**broken, "unrelated.txt": "ok"})[0]
+
+    owner_mark = report({**after, sidecar: row + "owner = true\n"})["marks"][0]
+    assert owner_mark["who"] == "owner"

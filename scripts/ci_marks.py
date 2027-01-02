@@ -159,9 +159,11 @@ def rule_marks(tree: Tree, sidecar: str) -> tuple[list[Mark], list[str]]:
             or "item" in mark.keys or "by" in mark.keys):
             mark = replace(mark, problems=mark.problems + (
                 "rule retirement needs remove with when=; do not adopt an item or invent a date",))
-        if when.startswith("gone:") and (PurePosixPath(when[5:]).is_absolute()
-                                         or ".." in PurePosixPath(when[5:]).parts):
-            mark = replace(mark, problems=mark.problems + ("gone: must name a repository path",))
+        if when.startswith("gone:"):
+            path_to_check = PurePosixPath(when[5:])
+            if (not path_to_check.parts or path_to_check.is_absolute() or ".." in path_to_check.parts
+                or str(path_to_check) != when[5:].rstrip("/")):
+                mark = replace(mark, problems=mark.problems + ("gone: must name a repository path",))
         marks.append(replace(mark, rule=rule.line, rule_source=rule.source, owner=rule.owner,
                              source=repr((rule.line, rule.retire, rule.why, rule.source, rule.owner))))
     return marks, problems
@@ -360,7 +362,8 @@ def scan_report(repo: str, commit: str, tree: Tree, marks: list[Mark], today: dt
                                 and (path != mark.path or n not in (mark.line, mark.end))
                                 and not START.match(line))
         ready = count == 0 if when in ("", "count0") else (
-            when[5:] not in tree and not any(p.startswith(when[5:].rstrip("/") + "/") for p in tree)
+            when[5:].rstrip("/") not in tree
+            and not any(p.startswith(when[5:].rstrip("/") + "/") for p in tree)
             if when.startswith("gone:") else
             uses == 0 if when.startswith("unused:") else False
         )
