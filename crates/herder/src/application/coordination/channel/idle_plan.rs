@@ -143,7 +143,7 @@ Use goal_list to check the current state before changing any item. Use goal_set 
 - Look at the listed put-off items below {id}; do not reopen other items. Recheck that each has no owner reminder, owner question, lead, assignee, unmet dependency or named wait. Start up to ten whose only reason for waiting was order, time or priority: set state "open", size ("S", "M" or "L"), assignee "", until "", and due "". Set an absolute cwd if the topic has no folder.
 - Close listed work that is already done only with proof in note. Join listed duplicates under one canonical item and record its id on each duplicate. Leave alone work that waits for the owner, a named outside event, a quota or a real date; if unsure, do not release it.
 - Also size the free, unassigned items without a size anywhere in this topic: set size ("S", "M" or "L"), and an absolute cwd if the topic has no folder. Do not assign them or change their state.
-- Answer outcome done with the decision in result, or not_done with the reason.
+- Answer outcome done with the decision in result, or not_done with the reason. Begin result with one plain Russian sentence for the owner, no ids or code names; details may follow after a line break, in English.
 "#
         );
         let off = "\nPut-off items to review:\n";

@@ -79,6 +79,7 @@ fn spare_place_goes_to_one_direction_with_the_most_put_off_work() {
         "only with proof",
         "duplicates",
         "named outside event",
+        "Begin result with one plain Russian sentence for the owner",
         "- wide-first:",
         "- wide-second:",
         "its direction picks it",
