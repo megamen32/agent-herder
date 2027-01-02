@@ -38,7 +38,7 @@ class AdapterTestPlan(unittest.TestCase):
         leaf='crates/herder/src/adapters/fast_agent/mod.rs'
         for shared in ('crates/herder/src/adapters/ahap_contract.rs',
                        'crates/herder/src/adapters/ahap_dispatch/mod.rs',
-                       'crates/herder/src/bin/herder_native_stdio/owner_extra_harnesses/ports.rs',
+                       'crates/herder/src/bin/herder_native_stdio/scoped_profile/launch.rs',
                        'crates/herder/src/application/scoped_stop/target.rs',
                        'crates/herder/Cargo.lock','crates/herder-http/src/lib.rs',
                        'src/unknown_adapter.ts'):
