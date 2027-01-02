@@ -301,6 +301,13 @@ reread target state. A JSON-RPC ID is not a deduplication key.
 | `createSessionWithOptions` | options:CreateSessionOptions | AgentSession | O | once |
 | `getQueuedContinuationState` | id | AgentSession? | O | read |
 
+A finished assistant message may carry optional
+`observedModel: {harness, model}` metadata. It describes the runtime model
+reported for that message, not the session's current selection or the model
+requested at create time. Omit it if there is no runtime evidence. Herder
+uses it for a FastAgent coordinator question only on an authorized child
+history read that binds the assistant message to the recorded delivery.
+
 `getArchiveObservation` is optional and returns an empty message envelope when
 there is no retained observation. It is not a request to fetch a chat:
 a runner must not open, navigate, or claim a tab or send to a provider in

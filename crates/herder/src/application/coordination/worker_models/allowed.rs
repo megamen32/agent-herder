@@ -63,6 +63,39 @@ pub(in crate::application::coordination) fn unambiguous_account(
     account(models, instance, Some(model))
 }
 
+/// FastAgent reports the backend ID, not the Herder account alias. Resolve
+/// only a unique configured pin and take its service from the worker's place;
+/// the default account at that place is not the observed account.
+pub(in crate::application::coordination) fn observed_backend_account(
+    models: &WorkerModels, instance: &str, observed: &str,
+) -> Option<String> {
+    let (backend, model) = observed.strip_prefix("opencodex/")?.split_once('/')?;
+    if backend.is_empty() || model.is_empty() || model.contains('/') {
+        return None;
+    }
+    let mut aliases = models.accounts.iter()
+        .filter(|(_, mapping)| mapping.get("opencodex").is_some_and(|id| id == backend));
+    let (alias, _) = aliases.next()?;
+    if aliases.next().is_some() {
+        return None;
+    }
+    let place = unambiguous_account(models, instance, "opencodex")?;
+    Some(format!("{}/{alias}", service(&place)))
+}
+
+#[test]
+fn observed_backend_identifies_the_pin_not_the_default_account() {
+    let mut models = WorkerModels::default();
+    models.account_places.insert("gpt/pro100".into(), vec!["fast/opencodex".into()]);
+    models.accounts.insert("maha".into(), [("opencodex".into(), "main".into())].into());
+    let observe = |models, emitted| observed_backend_account(models, "fast", emitted);
+    assert_eq!(observe(&models, "opencodex/main/gpt").as_deref(), Some("gpt/maha"));
+    assert_eq!(observe(&models, "opencodex/unknown/gpt"), None);
+    assert_eq!(observe(&models, "opencodex/maha/gpt"), None);
+    models.accounts.insert("other".into(), [("opencodex".into(), "main".into())].into());
+    assert_eq!(observe(&models, "opencodex/main/gpt"), None);
+}
+
 pub(in crate::application::coordination) fn service(account: &str) -> &str {
     account.split_once('/').map_or(account, |(service, _)| service)
 }

@@ -184,6 +184,35 @@ fn usage(trace: &Value, session: &Value, spec: &str) -> Option<Value> {
     )
 }
 
+// The adapter can vouch for a backend ID reported by the runtime trace,
+// not for a requested alias or the billing fallback to the launch spec.
+fn observed_opencodex(trace: &Value, spec: &str) -> Option<String> {
+    let runtime = trace["agent"]["model_name"].as_str()?.split('?').next()?;
+    let (backend, model) = runtime.split_once('/')?;
+    if !spec.starts_with("opencodex/") || backend == "opencodex"
+        || backend.is_empty() || model.is_empty() || model.contains('/')
+        || runtime.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(format!("opencodex/{runtime}"))
+}
+
+#[test]
+fn observed_model_never_substitutes_the_launch_alias() {
+    let spec = "opencodex/maha/gpt-6.2-sol-medium";
+    for (model, expected) in [
+        ("main/gpt-6.2-sol", Some("opencodex/main/gpt-6.2-sol")),
+        (spec, None),
+        ("gpt-6.2-sol", None),
+        ("main/", None),
+        ("", None),
+    ] {
+        let trace = json!({"agent":{"model_name":model}});
+        assert_eq!(observed_opencodex(&trace, spec).as_deref(), expected);
+    }
+}
+
 fn load(path: &Path) -> io::Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
@@ -283,7 +312,12 @@ fn execute(
         }));
     }
     Ok(if verified {
-        Outcome::Answer(answer.trim_end().into())
+        let text = answer.trim_end().to_owned();
+        if let Some(model) = observed_opencodex(&trace, spec) {
+            Outcome::AnswerWithModel { text, model }
+        } else {
+            Outcome::Answer(text)
+        }
     } else {
         Outcome::Unknown
     })

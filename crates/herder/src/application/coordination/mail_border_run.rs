@@ -83,26 +83,35 @@ fn question_worker(job: &JobRecord, post: &Post, topic: &str) -> Option<Worker> 
         );
         (actual_nonce == nonce).then_some((key, dispatch))
     }))?;
-    let mut worker = worker(dispatch)?;
-    if worker.remote && worker.harness == "opencode" {
-        worker.observed_model = question_model(job, key, dispatch).map(str::to_owned);
+    if let Some((harness, model)) = question_model(job, key, dispatch) {
+        let mut observed = dispatch.clone();
+        observed["harness"] = Value::String(harness.to_owned());
+        let mut worker = worker(&observed)?;
+        worker.observed_model = Some(model.to_owned());
+        return Some(worker);
     }
-    Some(worker)
+    worker(dispatch)
 }
 
 /// Only a successful answer observation for this exact pending ask is evidence.
 /// The requested model and old observations from a reused session are not.
-fn question_model<'a>(job: &JobRecord, key: &str, dispatch: &'a Value) -> Option<&'a str> {
+fn question_model<'a>(job: &JobRecord, key: &str, dispatch: &'a Value) -> Option<(&'a str, &'a str)> {
     let result = job.result.as_ref()?;
     unique(result["pending"].as_array()?.iter().filter(|entry| entry["key"] == key))?;
     if result["journal"].get(key).is_some()
         || dispatch["dispatched"] != true
+        || dispatch["remote"] != true
         || dispatch["question"]["state"] != "coordinator"
         || dispatch["instance"] != dispatch["child_instance"]
     {
         return None;
     }
     let receipt = &dispatch["actual_model_receipt"];
+    let harness = receipt["harness"].as_str()?;
+    match (dispatch["harness"].as_str()?, harness) {
+        ("opencode", "opencode") | ("" | "fast-agent", "fast-agent") => {}
+        _ => return None,
+    }
     let model = dispatch["actual_model"].as_str()?;
     let (provider, id) = model.split_once('/')?;
     if provider.is_empty() || id.is_empty()
@@ -116,7 +125,7 @@ fn question_model<'a>(job: &JobRecord, key: &str, dispatch: &'a Value) -> Option
     if message.is_empty() || receipt["message_id"] != message {
         return None;
     }
-    for field in ["harness", "turn_id", "delivery_key", "native_session_id",
+    for field in ["turn_id", "delivery_key", "native_session_id",
         "session_ref", "child_instance", "instance"]
     {
         let observed = receipt[field].as_str()?;
@@ -124,7 +133,7 @@ fn question_model<'a>(job: &JobRecord, key: &str, dispatch: &'a Value) -> Option
             return None;
         }
     }
-    Some(model)
+    Some((harness, model))
 }
 
 /// A run can distribute several items, even in one topic. Only the unique
@@ -184,7 +193,11 @@ fn worker_facts(
     };
     facts.session = Some(worker.session());
     if let Some(model) = &worker.observed_model {
-        facts.account = allowed::unambiguous_account(models, &worker.instance, model);
+        facts.account = if worker.harness == "fast-agent" {
+            allowed::observed_backend_account(models, &worker.instance, model)
+        } else {
+            allowed::unambiguous_account(models, &worker.instance, model)
+        };
         facts.model = Some(model.clone());
         return facts;
     }
