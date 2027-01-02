@@ -411,6 +411,23 @@ test("paired wait snapshots render only after both sources update", async () => 
   assert.deepEqual(seen, ["list", "runs", "show"]);
 });
 
+test("idle rows prefer the actual goal_list explanation over browser guesses", () => {
+  const reason = {kind: "due", line: "Отложил Вера · Когда: не знаю."};
+  const items = [task("queued", {size: "S", why: reason}), task("stuck", {state: "blocked", size: "S", why: reason}), task("rest", {assignee: "dot", standing: "later", why: reason}), task("asked", {needsOwner: true, question:{text:"Проверить?"}, why: reason})];
+  const out = page.view(items, [], [], [], now, "t");
+  for (const [section,id] of [["queue","queued"],["stuck","stuck"],["rest","rest"],["asks","asked"]]) {
+    assert.equal(out[section].find(r=>r.id===id)?.why, reason.line);
+  }
+});
+
+test("the activity board preserves the wait reason when a personal goal mirrors the item", () => {
+  const why = { line: "Дело застряло, им занимается координатор проекта · Когда: не знаю." };
+  const shared = task("broken", { state: "blocked", assignee: "dot", why });
+  const goal = { topic: "t", from: "dot", text: shared.text, state: "active", at };
+  const { live } = people.activity([goal], [shared], now);
+  assert.deepEqual(live.map(row => [row.item, row.why]), [["broken", why.line]]);
+});
+
 const crewPure = new Function(`${pure}${activityPure};return{crew,shortLine}`)();
 
 test("executors form one node each, however many there are, one-off workers together and last", () => {

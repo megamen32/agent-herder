@@ -37,7 +37,7 @@ struct Load {
     units: f64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Pace {
     shares: BTreeMap<String, Share>,
     running: BTreeMap<String, Load>,
@@ -122,6 +122,31 @@ impl Pace {
             Some(Share { room: Some(room), .. }) => load.percent < *room,
             Some(Share { room: None, .. }) => load.items == 0,
         }
+    }
+
+    /// Estimate only the observed aggregate mark. A per-account target may
+    /// be reset independently, so its release time is unknown here.
+    #[cfg(unix)]
+    pub(super) fn explain_at<'a>(&self, model: &str, limit: &Value, accounts: impl Iterator<Item = &'a String>, now: i64) -> (bool, Option<i64>) {
+        let Some(current) = self.shares.get(model) else { return (false, None); };
+        if !current.accounts.is_empty() { return (true, None); }
+        if !self.by_mark || current.room.is_none() { return (false, None); }
+        let estimate = (|| {
+            let period = limit_period::period(
+                limit["weekReset"].as_i64(), super::super::limit_board::week_period(limit),
+                limit["weekSpendAt"].as_i64(), now,
+            )?;
+            let load = self.load(accounts, model).percent;
+            let mut lo = now;
+            let mut hi = period.end;
+            while lo < hi {
+                let at = lo + (hi - lo) / 2;
+                if share(limit, None, at).room.is_some_and(|room| room > load) { hi = at; }
+                else { lo = at + 1; }
+            }
+            (lo > now).then_some(lo)
+        })();
+        (true, estimate)
     }
 
     pub fn charge<'a>(&mut self, model: &str, accounts: impl Iterator<Item = &'a String>) {

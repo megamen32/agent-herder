@@ -616,8 +616,9 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             let args: ListArgs = refusal::arguments(args)?;
             let picked = pick_topic(args.topic.as_deref(), args.cwd.as_deref())?;
             let asks = args.start.is_some() || args.hand.is_some() || args.watch.is_some() || args.answer.is_some() || args.wait_questions;
-            if super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
-                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms)
+            if !args.results && super::goal_brief::wants_brief(picked.is_some(), args.id.is_some(), args.brief, asks) {
+                let schedule = super::why_not_running::Schedule::read(store, jobs, ctx.now_ms)?;
+                return super::goal_brief::read(store, picked.as_deref(), args.id.as_deref(), ctx.now_ms, &schedule)
                     .map(|brief| super::goal_tree::with_link(brief, &ctx.public_base, picked.as_deref()))
                     .map_err(Refusal::from);
             }
@@ -658,16 +659,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
             if let Some(said) = args.answer {
                 return Ok(json!({"answer": hand_out::pr_ask(said.outcome, said.pr.as_deref(), &said.result)}));
             }
-            let (models, _) = worker_models::file::read(store);
-            let (models, limits, targets) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
-                super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
-            } else { (models, Value::Null, Default::default()) };
-            let mut models = models;
-            if let Some(jobs) = jobs.filter(|_| args.start.is_some() && models.ladder.is_some()) {
-                models.tried = super::model_results_read::tried(store, jobs);
-            }
-            let mut slots = hand_out::Slots::read(&models, limits, &targets, store, jobs, ctx.now_ms).map_err(io)?;
             if let Some(requested) = args.start {
+                let (models, _) = worker_models::file::read(store);
+                let (models, limits, targets) = super::worker_limits::for_start(store, models, ctx.now_ms / 1000);
+                let models = super::model_results_read::with_ladder_results(models, store, jobs);
+                let mut slots = hand_out::Slots::read(&models, limits, &targets, store, jobs, ctx.now_ms).map_err(io)?;
                 let members: std::collections::BTreeSet<String> = models.places.values().flat_map(|place| place.members.clone()).collect();
                 if !members.is_empty() {
                     let members: Vec<String> = members.into_iter().collect();
@@ -699,6 +695,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
             }
+            let schedule = super::why_not_running::Schedule::read(store, jobs, ctx.now_ms)?;
             let harnesses = lists_json(&(ctx.harnesses)(), picked.as_deref());
             let mut goals = Vec::new();
             let mut tasks = Vec::new();
@@ -725,8 +722,11 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 }
                 let items = shown_tasks(&channel, args.all);
                 closed += channel.goals.len() - shown.len() + channel.tasks.len() - items.len();
+                let reasons = schedule.topic(&channel, topic);
                 tasks.extend(items.into_iter().map(|task| {
-                    with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &models, topic, task, &slots)
+                    let mut row = with_models(&folders, task_json(&channel, topic, task, ctx.now_ms), &schedule.models, topic, task, &schedule.slots);
+                    reasons.annotate(task, &mut row);
+                    row
                 }));
                 areas.extend(areas_json(topic, &channel));
                 goals.extend(shown.into_iter().map(|goal| {

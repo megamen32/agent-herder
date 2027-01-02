@@ -110,6 +110,18 @@ fn sizes_of(store: &ChannelStore, topic: &str, items: &BTreeSet<String>) -> Vec<
     out
 }
 
+/// The same measured ladder for dispatch and read-only wait explanations.
+pub(super) fn with_ladder_results(
+    mut models: super::worker_models::WorkerModels,
+    store: &ChannelStore,
+    jobs: Option<&JobRegistry>,
+) -> super::worker_models::WorkerModels {
+    if let Some(jobs) = jobs.filter(|_| models.ladder.is_some()) {
+        models.tried = tried(store, jobs);
+    }
+    models
+}
+
 /// How often each model solved an item of each size at the first try, and how often not.
 pub fn tried(store: &ChannelStore, jobs: &JobRegistry) -> BTreeMap<(String, Size), (u32, u32)> {
     let (asks, sizes, _) = inputs(store, jobs);
@@ -150,6 +162,11 @@ fn inputs(store: &ChannelStore, jobs: &JobRegistry) -> (Vec<Dispatch>, Vec<Sized
     (asks, sizes, issues)
 }
 
+const DURATIONS_FILE: &str = "model-results-durations.json";
+pub(super) fn durations(root: &Path) -> super::why_not_running::Durations {
+    serde_json::from_value(crate::adapters::worker_usage::load(&root.join(DURATIONS_FILE))).unwrap_or_default()
+}
+
 /// The table of results per model, with what could not be read.
 pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
     let (mut asks, sizes, mut issues) = inputs(store, jobs);
@@ -164,6 +181,11 @@ pub fn read(store: &ChannelStore, jobs: &JobRegistry) -> Value {
         costs.attribute_legacy_ask(ask);
     }
     let rows = attempts(&asks, &sizes);
+    let duration_file = store.root().join(DURATIONS_FILE);
+    let known = json!(super::model_results::typical_duration(&rows));
+    if crate::adapters::worker_usage::load(&duration_file) != known {
+        crate::adapters::worker_usage::save(&duration_file, &known);
+    }
     let routes = std::cell::OnceCell::new();
     let price = |session: &str, model: &str| {
         let routes = routes.get_or_init(crate::adapters::worker_usage::Routes::read);

@@ -370,6 +370,12 @@ test("question text accepts the server's 160 Unicode scalar limit", () => {
   assert.ok(!rows.some(row=>row.id === "charlie"));
 });
 
+test("map cards keep the goal_list reason even without dependency edges", () => {
+  const reason = "У подходящих аккаунтов почти исчерпан лимит короткого окна · Когда: не знаю.";
+  const data = items([task("deploy", {why:{kind:"short_window",line:reason}})]);
+  assert.equal(page.filteredWaitMap(data, "t", new Set()).loose[0].why, reason);
+});
+
 test("waiting on a standing branch of the plan is not a wait on a missing item", () => {
   const seen = items([task("trunk", { standing: "branch" }), task("leaf", { standing: "after", after: ["trunk"] })]);
   assert.deepEqual(seen.map(i => [i.id, i.kind, i.said]), [["leaf", "open", ""]]);

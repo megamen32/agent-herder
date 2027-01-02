@@ -254,6 +254,12 @@ impl Targets {
         })
     }
 
+    pub(super) fn observed(root: &Path, read: &Value, now: i64) -> Self {
+        let mut observed = Self::read(root).unwrap_or_default();
+        observed.finished(read, now);
+        observed
+    }
+
     pub(super) fn for_run(root: &Path, read: &Value, now: i64) -> Self {
         let result = (|| {
             let mut observed = Self::read(root)?;
