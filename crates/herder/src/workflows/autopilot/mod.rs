@@ -13,6 +13,7 @@ mod chat_delivery_e2e_tests;
 mod chat_level_tests;
 #[cfg(test)]
 mod restart_e2e_tests;
+mod restart_clock;
 #[cfg(test)]
 mod new_chat_e2e_tests;
 #[cfg(test)]
@@ -335,6 +336,11 @@ pub fn claim_next(record: &ChatRecord) -> Option<ChatRecord> {
 pub trait DiscoveryEdge {
     type Error;
     fn load(&self, profile: &str, chat: &str) -> Result<(ChatRecord, CasToken), Self::Error>;
+    /// Refresh the clock from the workflow scheduler's recovery receipt.
+    /// False leaves the chat alone while its interrupted handle awaits replay.
+    fn prepare_tick(&self, _record: &mut ChatRecord, _now_ms: u64) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
     fn compare_and_set(
         &self,
         record: &ChatRecord,
