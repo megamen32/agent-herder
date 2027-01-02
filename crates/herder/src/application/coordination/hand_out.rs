@@ -181,6 +181,7 @@ pub(super) fn names(models: &WorkerModels, topic: &str, task: &Task, size: Size)
     let mut names = worker_models::for_item_kind(models, topic, size, task.kind.as_deref());
     let gpt = |name: &String| models.places.get(name).is_some_and(|place| worker_models::gpt(models, place));
     names.retain(|name| !task.without_gpt || !gpt(name));
+    worker_models::unlimited::prioritize(models, &mut names);
     names
 }
 
@@ -472,7 +473,9 @@ mod tests {
         let set: WorkerModels = serde_json::from_value(json!({"parallel":3,
             "projects":{"a":{"parallel":1},"b":{"handOut":false}}})).unwrap();
         assert_eq!(limit(&set, "unknown", false, 9), 9, "the mark decides");
-        assert_eq!(limit(&WorkerModels { by_mark: false, ..set.clone() }, "unknown", false, 9), 3);
+        let mut fixed = set.clone();
+        fixed.by_mark = false;
+        assert_eq!(limit(&fixed, "unknown", false, 9), 3);
         assert_eq!(limit(&set, "a", false, 9), 1);
         assert_eq!(limit(&set, "b", false, 9), 0);
         assert_eq!(limit(&set, "b", true, 2), 2);

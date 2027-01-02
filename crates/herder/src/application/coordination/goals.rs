@@ -659,7 +659,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                 return Ok(json!({"answer": hand_out::pr_ask(said.outcome, said.pr.as_deref(), &said.result)}));
             }
             let (models, _) = worker_models::file::read(store);
-            let (models, limits, targets) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() {
+            let (models, limits, targets) = if args.start.is_some() || models.by_mark || !models.account_parallel.is_empty() || !models.model_capabilities.is_empty() {
                 super::worker_limits::for_start(store, models, ctx.now_ms / 1000)
             } else { (models, Value::Null, Default::default()) };
             let mut models = models;
