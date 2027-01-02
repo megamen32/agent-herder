@@ -192,3 +192,80 @@ fn empty_named_fits_explain_the_missing_measurement() {
         assert!(fit.result["rateNote"].as_str().unwrap().starts_with(reason));
     }
 }
+
+/// Public build_at input only: a synthetic receipt, proxy request stream and
+/// real temporary history. No owner account, token or provider is involved.
+fn tariff_fixture() -> (tempfile::TempDir, std::path::PathBuf, Value, Value, String) {
+    use limit_history::{Sources, pass};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("limit-history.sqlite");
+    let start = NOW - DAY_MS;
+    pass(&path, &Sources::under(dir.path()), &json!([]), None, start).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let name = "fixture-user";
+    let reset = WEEK_END;
+    let week = format!("codex@{reset}");
+    db.execute("INSERT INTO account_name VALUES(?1,'fixture',?2)", rusqlite::params![name, reset]).unwrap();
+    db.execute(
+        "INSERT INTO request(source,session,account,model,at_ms,input,output,cache_read,cache_write) VALUES('codex','s',?1,'fixture-model',?2,777,0,0,0)",
+        rusqlite::params![week, start],
+    ).unwrap();
+    for i in 0..12 {
+        db.execute(
+            "INSERT INTO proxied(account,client,conversation,model,at_ms,input,output,cache_read,cache_write,refused) VALUES(?1,'fixture','','fixture-model',?2,?3,0,0,0,'')",
+            rusqlite::params![name, start + i * 60_000, if i == 0 { 777 } else { 100_000 }],
+        ).unwrap();
+    }
+    drop(db);
+    let plans = json!([{"provider":"codex","accounts":[{"backend_id":"fixture","plan_type":"pro","windows":[{"window":"weekly","used_percent":15,"reset_at":reset}]}]}]);
+    let prices = json!({"models":{"openai/fixture-model":{"models_dev":{"model":{"cost":{"input":10,"output":10,"cache_read":1}}}}}});
+    (dir, path, plans, prices, week)
+}
+
+fn tariff_reading(db: &rusqlite::Connection, account: &str, plan: &str, percent: f64, minute: i64) {
+    let at = NOW - DAY_MS + minute * 60_000;
+    db.execute(
+        "INSERT INTO reading(account,provider,plan,window_kind,period_s,reset_at,used_percent,first_seen_ms,last_seen_ms) VALUES(?1,'codex',?2,'weekly',604800,?3,?4,?5,?5)",
+        rusqlite::params![account, plan, WEEK_END, percent, at],
+    ).unwrap();
+}
+
+#[test]
+fn an_unverified_reading_can_break_a_step_but_not_supply_its_percent() {
+    for same_source in [true, false] {
+        let (dir, path, plans, prices, week) = tariff_fixture();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for (minute, percent) in [(0, 10.), (1, 11.), (4, 12.), (5, 13.), (6, 14.)] {
+            tariff_reading(&db, &week, "pro", percent, minute);
+        }
+        let unverified_source = if same_source { week.as_str() } else { "codex:fixture" };
+        tariff_reading(&db, unverified_source, "", 0., 2);
+        tariff_reading(&db, unverified_source, "", 10., 3);
+        drop(db);
+        let out = build_at(&path, dir.path(), &plans, &prices, NOW);
+        let row = &out.accounts[0];
+        // In the same-source case only the 13→14 step is sharp on both ends
+        // after the free reset. A separate source's monotone values neither
+        // create a reset nor become measured percentages.
+        assert_eq!(row["steps"], json!(if same_source { 1 } else { 3 }), "{row:#}");
+        assert!(row["timeline"].as_array().unwrap().iter().flat_map(|piece| piece.as_array().unwrap()).all(|point| point[1] != json!(0.)));
+    }
+}
+
+#[test]
+fn a_failed_history_read_is_retried_without_a_new_provider_reading() {
+    let (dir, path, plans, prices, week) = tariff_fixture();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for (minute, percent) in [(0, 10.), (1, 11.), (2, 12.), (3, 13.)] {
+        tariff_reading(&db, &week, "pro", percent, minute);
+    }
+    db.execute_batch("ALTER TABLE reading RENAME TO held_reading;").unwrap();
+    drop(db);
+    let first = build_at(&path, dir.path(), &plans, &prices, NOW);
+    assert_eq!(first.accounts[0]["steps"], json!(0));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE held_reading RENAME TO reading;").unwrap();
+    drop(db);
+    let recovered = build_at(&path, dir.path(), &plans, &prices, NOW + REFIT_MS + 1);
+    assert_eq!(recovered.accounts[0]["steps"], json!(2), "{:?}", recovered.accounts);
+}
