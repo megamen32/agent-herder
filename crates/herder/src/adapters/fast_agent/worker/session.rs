@@ -18,6 +18,18 @@ pub(super) fn safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
+/// A missing persisted identity permits the existing fresh/worktree path.
+/// An identity that is present but cannot be verified never permits that path.
+pub(super) fn resume_id(
+    recorded: Option<&str>, absent: bool, verified: bool,
+) -> Result<Option<&str>, ()> {
+    match (recorded, absent) {
+        (None, true) => Ok(None),
+        (Some(id), false) if verified && safe_id(id) => Ok(Some(id)),
+        _ => Err(()),
+    }
+}
+
 fn owner_file(id: &str) -> String {
     let digest: String = Sha256::digest(id.as_bytes())[..6]
         .iter()
@@ -141,6 +153,20 @@ fn select(candidates: Vec<(String, bool)>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn resume_requires_verification_of_a_persisted_identity() {
+        for (recorded, absent, verified, expected) in [
+            (None, true, false, Ok(None)),
+            (None, false, false, Err(())),
+            (Some("native-two"), false, false, Err(())),
+            (Some("native-two"), false, true, Ok(Some("native-two"))),
+            (Some("../unsafe"), false, true, Err(())),
+            (Some("native-two"), true, true, Err(())),
+        ] {
+            assert_eq!(resume_id(recorded, absent, verified), expected);
+        }
+    }
 
     #[test]
     fn recovery_choice_prefers_one_owner_and_rejects_ambiguity() {

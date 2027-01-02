@@ -274,10 +274,19 @@ fn execute_cli(dir: &Path, row: &mut Value) -> io::Result<Outcome> {
             atomic(&dir.join("session"), row)?;
         }
     }
-    let previous = row["nativeId"]
-        .as_str()
-        .filter(|id| session::metadata(&home, id).is_some())
-        .map(str::to_owned);
+    let recorded = row["nativeId"].as_str();
+    let verified = recorded.is_some_and(|id| session::metadata(&home, id).is_some());
+    let previous = match session::resume_id(recorded, row["nativeId"].is_null(), verified) {
+        Ok(id) => id.map(str::to_owned),
+        Err(()) => {
+            let failure = if attempt == 0 {
+                "FastAgent saved native session could not be verified; no prompt was sent"
+            } else {
+                crate::error::FAST_AGENT_RESTART_UNAVAILABLE
+            };
+            return Ok(Outcome::Failed(failure.into()));
+        }
+    };
     row["nativeId"] = json!(previous);
     let task = row["messages"].as_array().unwrap().last().unwrap()["text"]
         .as_str()
