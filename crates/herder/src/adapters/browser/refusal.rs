@@ -40,6 +40,32 @@ fn only_a_slow_bridge_call_is_logged() {
     }
 }
 
+/// Only an exact, pre-open refusal on browser_tabs:create proves that no tab was created.
+pub(super) fn map_call_error(error: ParentSinkError, creating_tab: bool) -> CdpError {
+    if creating_tab && error.code == "browser_chat_tool_error"
+        && error.message == "TAB_LIMIT_REACHED" && error.retry_after_ms.is_none()
+        && error.retry_at.is_none()
+    {
+        CdpError::TabLimitReached
+    } else {
+        map_mcp_error(error)
+    }
+}
+
+#[test]
+fn the_bridge_tab_cap_is_proven_only_for_a_create_call() {
+    for (creating, code, message, retry, expected) in [
+        (true, "browser_chat_tool_error", "TAB_LIMIT_REACHED", None, CdpError::TabLimitReached),
+        (false, "browser_chat_tool_error", "TAB_LIMIT_REACHED", None, CdpError::Protocol),
+        (true, "browser_chat_transport_unknown", "TAB_LIMIT_REACHED", None, CdpError::OutcomeUnknown { request_id: 0 }),
+        (true, "browser_chat_tool_error", "TAB_LIMIT_REACHED_EXTRA", None, CdpError::Protocol),
+        (true, "browser_chat_tool_error", "TAB_LIMIT_REACHED", Some(1000), CdpError::RateLimited { retry_after_ms: 1000 }),
+    ] {
+        let error = ParentSinkError { code, message: message.into(), retry_at: None, retry_after_ms: retry };
+        assert_eq!(map_call_error(error, creating), expected);
+    }
+}
+
 pub(super) fn map_mcp_error(error: ParentSinkError) -> CdpError {
     if let Some(retry_after_ms) = error.retry_after_ms {
         return CdpError::RateLimited { retry_after_ms };
