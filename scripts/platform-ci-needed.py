@@ -31,6 +31,7 @@ HERDER_SHARED = {
 }
 PLATFORM = re.compile(r'(?<![A-Za-z0-9])(?:darwin|macos|mac-os|osx|launchctl|launchd|apple-darwin)(?![A-Za-z0-9])', re.I)
 SHA = re.compile(r'[0-9a-f]{40}')
+BATCH_MARKER = "Herder integration CI v1\n"
 
 
 INTEL = re.compile(r'(?<![A-Za-z0-9])(?:x86_64|x64|amd64|intel)(?![A-Za-z0-9])', re.I)
@@ -102,6 +103,42 @@ def git(*args, cwd=None):
     return subprocess.check_output(['git', *args], cwd=cwd)
 
 
+def batch_base(message):
+    """The publisher's immutable base, not the moving main tracking ref."""
+    if not message.startswith(BATCH_MARKER):
+        raise ValueError("missing integration manifest")
+    manifest = json.loads(message[len(BATCH_MARKER):])
+    base = manifest["base"]
+    group, rest, probe = manifest["group"], manifest["rest"], manifest["probe"]
+    def member(row):
+        return (isinstance(row, list) and len(row) == 2
+                and type(row[0]) is int and row[0] > 0
+                and isinstance(row[1], str) and SHA.fullmatch(row[1]))
+    if (not isinstance(base, str) or not SHA.fullmatch(base)
+            or not isinstance(group, list) or not all(member(row) for row in group)
+            or not isinstance(rest, list) or not all(isinstance(part, list)
+                and all(member(row) for row in part) for part in rest)
+            or (probe is not None and not member(probe))
+            or (not group and probe is None)):
+        raise ValueError("invalid integration manifest")
+    return base
+
+
+def integration_endpoints(payload, *, cwd=None):
+    """Only a verified integration checkout can use the narrow platform selector."""
+    head = payload["after"]
+    if (payload["ref"] != "refs/heads/integration"
+            or not isinstance(head, str) or not SHA.fullmatch(head)
+            or head != git("rev-parse", "--verify", "HEAD^{commit}", cwd=cwd).decode().strip()):
+        raise ValueError("integration event does not name this checkout")
+    base = batch_base(git("show", "-s", "--format=%B", head, cwd=cwd).decode())
+    # Both the checked candidate and current main must contain the recorded base;
+    # if either history is unavailable, take both architectures as before.
+    git("merge-base", "--is-ancestor", base, head, cwd=cwd)
+    git("merge-base", "--is-ancestor", base, "refs/remotes/origin/main", cwd=cwd)
+    return base, head
+
+
 def plan(event, ref, payload, *, cwd=None):
     if event in ('schedule','workflow_dispatch') or ref.startswith('refs/tags/'):
         return FULL,targets_for(event,ref,payload)
@@ -117,7 +154,7 @@ def plan(event, ref, payload, *, cwd=None):
                 return FULL,targets_for(event,ref,payload)
             base, head = pr['base']['sha'], pr['head']['sha']
         elif event == 'push' and ref == 'refs/heads/integration':
-            base, head = 'origin/main', 'HEAD'
+            base, head = integration_endpoints(payload, cwd=cwd)
         elif event == 'push':
             base, head = payload['before'], payload['after']
         else:
