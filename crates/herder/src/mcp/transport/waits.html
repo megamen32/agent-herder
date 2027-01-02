@@ -161,7 +161,7 @@ function waitItems(tasks, going, lost, now, callbackRows = [], questions = [], r
     /* Ждёт словами («пока не выйдет версия») и подписан на дело: ждёт его. */
     const heard = t.until && !t.due && t.state === "open" && t.assignee ? live.filter(o => o !== t && arr(o.followers).includes(t.assignee)).map(o => keyOf(o.topic, o.id)) : [];
     const hours = Math.floor((now - Date.parse(t.at)) / 36e5);
-    return { key, id: t.id, topic: t.topic, title: t.title || titleOf(t) || t.id, detail: itemLabel(t).detail,
+    return { key, id: t.id, topic: t.topic, title: t.title || titleOf(t) || t.id, detail: itemLabel(t).detail, why: t.why?.line || "",
       filterKind: stateKind(kindOf(statusOf(t))), note: firstLine(t.note),
       who: String(t.assignee || "").startsWith(HANDS) ? "исполнитель пастуха" : t.assignee || "",
       kind: t.needsOwner ? "ask" : stuck ? "stuck" : t.state === "active" ? "active" : t.standing === "later" && t.due ? "later" : "open",
@@ -246,8 +246,9 @@ function filteredWaitMap(items, project, hidden) {
   const members = m => [...new Map([...m.asks, ...m.stuck, ...m.chains.flatMap(c => c.boxes.flatMap(b => b.items))]
     .map(i => [i.key, i])).values()];
   const canonical = items.map(i => ({ ...i, kind: i.filterKind || i.kind, problem: i.kind === "stuck" }));
-  const original = waitMap(canonical, project), all = members(original), visible = all.filter(i => !hidden.has(i.kind));
-  if (visible.length === all.length) return { ...original, loose: [] };
+  const original = waitMap(canonical, project), drawnOriginally = members(original);
+  const all = [...new Map([...drawnOriginally, ...canonical.filter(i => i.why && (!project || i.topic === project))].map(i => [i.key,i])).values()];
+  const visible = all.filter(i => !hidden.has(i.kind));
   const map = waitMap(visible, project), drawn = new Set(members(map).map(i => i.key));
   return { ...map, loose: visible.filter(i => !drawn.has(i.key) && i.key !== CHECKS) };
 }
@@ -325,7 +326,7 @@ function drawWaits(box, map, { el, mark, opened, phone, answer }) {
     const row = el("span", "line"), words = el("span", "", i.title);
     row.append(mark(i.kind), el("span", "sr", WORDS[i.kind]));
     if (i.key.startsWith("callback-session/") && i.topic) words.append(el("small", "still", i.topic));
-    if (i.said) words.append(el("small", "", i.said));
+    if (i.why || i.said) words.append(el("small", "", i.why || i.said));
     [i.loop && "ждут друг друга по кругу", i.still,
       also > 1 && "ждёт ещё " + (also - 1)].filter(Boolean).forEach(t => words.append(el("small", "still", t)));
     row.append(words); return row;
