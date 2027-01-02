@@ -123,10 +123,12 @@ pub struct Receipt {
 /// Seconds without progress after which a run is stopped (`expiry`). Visibility names it in the sweep.
 pub const PROGRESS_TIMEOUT_S: u64 = 1800;
 
-pub fn tick(
-    mut chat: ChatRecord,
-    observation: Observation<'_>,
-    now_ms: u64,
+pub fn tick(chat: ChatRecord, observation: Observation<'_>, now_ms: u64) -> (ChatRecord, Vec<Effect>) {
+    tick_with_mention(chat, observation, now_ms, None)
+}
+
+pub(super) fn tick_with_mention(
+    mut chat: ChatRecord, observation: Observation<'_>, now_ms: u64, mention: Option<&str>,
 ) -> (ChatRecord, Vec<Effect>) {
     let Some(version) = chat.version.checked_add(1) else {
         return (chat, vec![]);
@@ -136,7 +138,10 @@ pub fn tick(
         Observation::RoleReview(observation, review) => (*observation, review),
         other => (other, Review::Normal),
     };
-    let effects = decide(&mut chat, observation, review, now_ms);
+    let mut effects = decide(&mut chat, observation, review, now_ms);
+    if let Err(reason) = super::correction_budget::prepare(&mut chat, &mut effects, mention) {
+        effects = stop(&mut chat, reason.into());
+    }
     expiry::clear_settled_recovery(&mut chat);
 
     chat.version = version;

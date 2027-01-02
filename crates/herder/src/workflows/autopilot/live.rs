@@ -5,7 +5,7 @@
 use super::{
     ask_queue::Ask,
     executor::{self, Step},
-    chat_level, effect_receipt, live_admit, new_chat, prompts, session_source, stop_receipt,
+    chat_level, effect_receipt, live_admit, new_chat, session_source, stop_receipt,
     tick::{self, Effect, Handed, Intent, Observation},
     ChatRecord,
 };
@@ -43,12 +43,7 @@ pub fn plan_with(chat: ChatRecord, observation: Observation<'_>, now_ms: u64, re
         .into_iter()
         .chain(effect_receipt::owed_callbacks(&chat.runtime.callbacks))
         .collect();
-    let (mut next, effects) = tick::tick(chat, observation, now_ms);
-    for intent in next.runtime.pending.iter_mut().filter(|intent| !known.contains(&intent.key)) {
-        if let Effect::SendCorrection { text, .. } = &mut intent.effect {
-            *text = prompts::with_mention(voice.mention, text);
-        }
-    }
+    let (next, effects) = tick::tick_with_mention(chat, observation, now_ms, voice.mention);
     let mut next = hand(next, voice.model);
     // Redelivery reads the record the tick left: a correction the tick removed (an off, the end of the run) is not sent.
     let redelivery = if redeliver { redelivery_steps(&next.runtime.pending, &known) } else { vec![] };

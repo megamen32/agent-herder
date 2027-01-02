@@ -208,6 +208,39 @@ fn drive_to_done(store: &Store, world: &World) {
 }
 
 #[test]
+fn correction_delivery_keeps_the_owner_task_inside_the_wire_limit() {
+    let task = format!("{}\nDo not run cargo here.", "x".repeat(22_970));
+    let suggestion = "Проверь результаты CI. ".repeat(200);
+    let response = json!({"verdict":"continue","next_prompt":suggestion,"reason":null}).to_string();
+    let (store, world) = started_chat();
+    world.messages.borrow_mut()[0].text = format!("/autopilot {task}");
+    world.script(&[GOAL, &response]);
+    for now in [1_000, 2_000, 3_000, 4_000] { tick(&store, &world, now); }
+    let log = world.log.borrow();
+    let delivery: Vec<_> = log.iter().filter(|line| line.starts_with("deliver:")).collect();
+    assert_eq!(delivery.len(), 1);
+    let messages = world.messages.borrow();
+    let sent = &messages.last().unwrap().text;
+    assert!(sent.encode_utf16().count() <= crate::domain::attachment::BROWSER_MESSAGE_UNITS,
+        "message has {} UTF-16 units", sent.encode_utf16().count());
+    assert!(sent.contains(&task), "the owner task must remain verbatim");
+    assert!(sent.contains("сокращено"), "the partial suggestion must be named");
+}
+
+#[test]
+fn an_owner_task_alone_over_the_wire_limit_is_not_delivered() {
+    let task = "x".repeat(crate::domain::attachment::BROWSER_MESSAGE_UNITS + 1);
+    let (store, world) = started_chat();
+    world.messages.borrow_mut()[0].text = format!("/autopilot {task}");
+    world.script(&[GOAL, CONTINUE]);
+    for now in [1_000, 2_000, 3_000, 4_000] { tick(&store, &world, now); }
+    let log = world.log.borrow();
+    assert!(!log.iter().any(|line| line.starts_with("deliver:")));
+    assert!(log.iter().any(|line| line.starts_with("stop:") && line.contains("не отправлена")));
+    assert!(store.stored.borrow().active.is_none());
+}
+
+#[test]
 fn autopilot_chain_from_leader_answer_to_done_is_reported_once() {
     let (store, world) = started_chat();
     world.script(&[GOAL, CONTINUE, CONTINUE, DONE]);
