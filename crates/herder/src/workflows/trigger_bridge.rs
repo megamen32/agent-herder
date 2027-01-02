@@ -98,3 +98,10 @@ pub(super) fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog:
     ])
 }
 
+/// The source ships its schedule switched off (`export const on = { cron, enabled: false }`):
+/// a new automation waits for the page, what the owner switched on stays.
+pub(super) fn source_starts_disabled(source: &str) -> bool {
+    source_export_object(source, "export const on")
+        .and_then(|object| object.get("enabled").cloned())
+        == Some(Value::Bool(false))
+}

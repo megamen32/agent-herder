@@ -144,6 +144,14 @@ fn the_nightly_live_path_workflow_compiles() {
 }
 
 #[test]
+fn the_skill_review_workflow_compiles_and_ships_its_weekly_schedule_switched_off() {
+    let source = include_str!("../../workflows/skill-review.ts");
+    compile_workflow(source).unwrap();
+    assert_eq!(workflow_triggers_from_source(source).unwrap()[0].cron.as_deref(), Some("0 7 * * 0"));
+    assert!(source_starts_disabled(source));
+}
+
+#[test]
 fn the_unfinished_review_workflow_compiles() {
     compile_workflow(include_str!("../../workflows/unfinished-review.ts")).unwrap();
 }
