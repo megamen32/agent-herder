@@ -17,22 +17,24 @@ impl ScopedAuthority {
         crate::store::authority::store(&self.db).stats()
     }
 
-    /// Once at owner startup, before background scans compete with readers.
-    pub(crate) fn enable_wal(&self) -> Result<(), GateError> {
-        let (_guard, writer) = self.lock_bounded(std::time::Duration::from_secs(5))?;
-        let file = std::fs::symlink_metadata(&self.db).map_err(|_| GateError::Unavailable)?;
-        let mode = writer
-            .connection()
-            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0));
-        if !mode.is_ok_and(|value| value.eq_ignore_ascii_case("wal")) {
-            return Err(GateError::Store);
-        }
-        // The SQLite connection is no longer needed. Keep the scoped gate
-        // until the serving owner has pinned the WAL.
+    /// Serving admission, not a best-effort callback setup. A standalone client
+    /// may open a live authority, but a second serving owner cannot claim it.
+    pub(crate) fn enable_wal(&self) -> Result<(), String> {
+        let (_guard, writer) = self
+            .lock_bounded(std::time::Duration::from_secs(5))
+            .map_err(|error| format!(
+                "Cannot start the authority writer at {}: {error:?}; check the authority and its gate, then retry.",
+                self.db.display()
+            ))?;
+        let file = std::fs::symlink_metadata(&self.db).map_err(|error| format!(
+            "Cannot inspect authority at {}: {error}", self.db.display()
+        ))?;
+        // Keep the validated gate until register claims serving ownership and
+        // enables WAL on the long-lived connection. Do not change journal mode
+        // through a standalone client before obtaining that claim.
         drop(writer);
         crate::store::authority::register(&self.db, (file.dev(), file.ino())).map_err(|error| {
-            crate::application::log_queue::line(format!("authority: {error}"));
-            GateError::Unavailable
+            format!("Cannot start the authority writer at {}: {error}", self.db.display())
         })
     }
 

@@ -205,6 +205,9 @@ async fn assemble(
             );
         }
     }
+    for profile in &profiles {
+        profile.authority.enable_wal()?;
+    }
     // Match the legacy store's first Codex owner when profiles share a database.
     let mut codex: Vec<_> = profiles
         .iter_mut()
@@ -340,6 +343,7 @@ impl LiveOwners {
     /// pushed to the roster last, after every registration has succeeded.
     pub async fn add(&self, profile: OpenedOwner) -> Result<(), String> {
         self.check_add(&profile.owner.principal, &profile.owner.instance)?;
+        let authority = profile.authority.clone();
         let list_config = list_configs(std::slice::from_ref(&profile));
         let source = launched_source(&profile);
         let registry = self.registry.clone();
@@ -352,6 +356,7 @@ impl LiveOwners {
         }
         let _admission = self.admission.lock().await;
         self.check_add(&binding.policy.principal.0, &binding.instance.instance_id)?;
+        authority.enable_wal()?;
         self.admit_new(&mut binding, &list_config)?;
         self.roster.push(binding);
         self.waker.roster_changed();
@@ -435,6 +440,7 @@ impl LiveOwners {
             .position(|binding| binding.instance.instance_id == instance)
             .ok_or_else(|| ("no such owner".to_owned(), false))?;
         let fingerprint = profile.fingerprint.clone();
+        let authority = profile.authority.clone();
         let list_config = list_configs(std::slice::from_ref(&profile));
         let source = launched_source(&profile);
         let registry = self.registry.clone();
@@ -454,6 +460,7 @@ impl LiveOwners {
         if !publication::wanted(desired.as_ref(), &instance, fingerprint.as_deref()) {
             return Err(("owner profile is no longer desired".into(), false));
         }
+        authority.enable_wal().map_err(|reason| (reason, false))?;
         self.replace(index, binding, list_config, source).map_err(|reason| (reason, false))
     }
 

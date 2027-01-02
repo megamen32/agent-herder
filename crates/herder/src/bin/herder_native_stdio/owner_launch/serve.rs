@@ -13,6 +13,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
     if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
         return super::super::owner_opencode::serve(opened).await;
     }
+    opened.authority.enable_wal()?;
     let registry = Arc::new(DependencyRegistry::new());
     let fallback = opened.clone();
     let harness = opened.owner.kind.clone();

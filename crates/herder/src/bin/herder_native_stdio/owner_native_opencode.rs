@@ -388,6 +388,7 @@ pub(super) async fn prepare(
     }, activate))
 }
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
+    opened.authority.enable_wal()?;
     let registry = Arc::new(DependencyRegistry::new());
     let fallback = opened.clone();
     let binding = match build(opened, registry.clone()).await {

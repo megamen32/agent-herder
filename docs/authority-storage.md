@@ -11,8 +11,9 @@ watchdog check, but reservations and delivery keys stay durable.
 
 Check `authority operation=pool` for opens, reuse, waits and timeouts. Durations
 over 250 ms log separately for queue, checkout and first mutation to commit hook
-or rollback. Checkout includes gate time and is not transaction duration. A WAL
-startup warning means check the actual journal mode. Back up with SQLite online
+or rollback. Checkout includes gate time and is not transaction duration. If a
+serving owner cannot pin the authority and enable WAL, it reports why before
+serving. Check the gate and journal mode before retrying. Back up with SQLite online
 backup, never copy a live `state.db` alone. Compare per-owner list latency and
 `scope_unavailable` counts under concurrent callback scans before and after rollout.
 
@@ -25,9 +26,11 @@ on a fresh connection before starting the older binary. Never delete sidecars by
 ## Detached authority files
 
 The serving process holds an exclusive advisory claim on
-\`state.db.herder-writer.lock\`. A second serving owner cannot register the same
-database. Ordinary Herder clients (including launcher, registration, and
-permission commands) can still read and write through SQLite; their
+\`state.db.herder-writer.lock\`. A second serving owner targeting the same
+database is refused before its roster or background writers become active.
+The running owner is unchanged; use a read-only client, or retry after the
+running writer has stopped. Ordinary Herder clients (including launcher,
+registration, and permission commands) can still read and write through SQLite; their
 connections disable checkpoint-on-close, which is the SQLite path that can
 remove the WAL. Keep both lock files in place. The owner publishes the live
 DB/WAL/SHM identities; independent clients check them before opening and

@@ -47,6 +47,7 @@ use std::{
 const WRITER_LEASE_DIR: &str = "adapter-lease";
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
+    opened.authority.enable_wal()?;
     let registry = Arc::new(DependencyRegistry::new());
     let fallback = opened.clone();
     let source = herder::workflows::InstanceSource::launched(&opened.owner.instance, &opened.owner.ahap_env, &opened.owner.code_home);

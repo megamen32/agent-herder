@@ -1,6 +1,7 @@
 //! Exercise the real pooled store in separate processes, bypassing SQLite's
 //! normal close-time checkpoint to model a service restart.
 use super::*;
+use crate::application::scoped_stop::ScopedAuthority;
 use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 
@@ -22,9 +23,10 @@ fn deleted_wal_writes_survive_authority_restart() {
                 .unwrap();
             drop(client);
             assert_eq!(wal.metadata().unwrap().ino(), inode);
-            let meta = path.metadata().unwrap();
-            let error = register(&path, (meta.dev(), meta.ino()))
-                .expect_err("second serving owner claimed the live authority");
+            let error = ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into())
+                .unwrap()
+                .enable_wal()
+                .expect_err("second serving owner was admitted to the live authority");
             assert!(
                 error
                     .to_string()
@@ -47,13 +49,10 @@ fn deleted_wal_writes_survive_authority_restart() {
             assert!(error.to_string().contains("are changing"), "{error}");
             assert!(!path.with_file_name("state.db-wal").exists());
         } else if phase == "write" {
-            let init = Writer::open_file(&path).unwrap();
-            init.connection()
-                .query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
+            ScopedAuthority::new(path.clone(), path.with_file_name("gate"), "v5-fixture".into())
+                .unwrap()
+                .enable_wal()
                 .unwrap();
-            drop(init);
-            let meta = path.metadata().unwrap();
-            register(&path, (meta.dev(), meta.ino())).unwrap();
             let mut writer = Writer::open_file(&path).unwrap();
             writer
                 .put_setting_once("test", expected[0], expected[0], "now")
@@ -115,7 +114,8 @@ fn deleted_wal_writes_survive_authority_restart() {
         }
         std::process::exit(0);
     }
-    let (_dir, path, _gate) = crate::store::test_support::v4_fixture();
+    let (_dir, path, gate) = crate::store::test_support::v4_fixture();
+    drop(gate);
     for phase in ["write", "restart"] {
         run_phase(TEST, DB, PHASE, &path, phase);
     }

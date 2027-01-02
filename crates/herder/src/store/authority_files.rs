@@ -63,6 +63,13 @@ pub(super) fn keeper(path: &Path, expected: Identity) -> Result<(Connection, Fil
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     no_close_checkpoint(&db)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(failure(
+            ffi::SQLITE_CANTOPEN,
+            "Cannot enable WAL for the authority.",
+        ));
+    }
     let _: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let files = Files::read(path);
     if files.db != Some(expected) || !files.complete() {
