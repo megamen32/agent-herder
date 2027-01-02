@@ -1,9 +1,10 @@
-// «Кто кого ждёт»: the pure part of the waiting map of the progress page.
+// «Кто кого ждёт»: waiting map of the progress page.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-const pureOf = name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8")
+const htmlOf = name => readFileSync(new URL(`../crates/herder/src/mcp/transport/${name}`, import.meta.url), "utf8");
+const pureOf = name => htmlOf(name)
   .split("/* pure:start")[1].split("/* pure:end */")[0].replace(/^[^\n]*\n/, "");
 const page = new Function(`${pureOf("progress.html")}${pureOf("waits.html")};return{waitItems,waitGraph,waitMap,placeWaits,waitWay,goingOf,filteredWaitMap}`)();
 
@@ -67,6 +68,32 @@ test("a project shows its clusters, questions and stuck items", () => {
   const only = page.waitMap(all, "u");
   assert.deepEqual([only.chains.length, only.asks.length, only.stuck.length, only.waiting], [1, 0, 1, 1]);
   assert.equal(page.waitMap(all, "").waiting, 2);
+});
+
+test("expanded wait cards distinguish tasks with the same title by project and assignee", () => {
+  const script = htmlOf("waits.html").split("<script>")[1].split("</script>")[0];
+  const drawWaits = new Function(`${pureOf("progress.html")}${script};return drawWaits`)();
+  const el = (tag, cls, text = "") => ({
+    cls, children: [], classList: { toggle() {} }, dataset: {},
+    get textContent() { return text + this.children.map(child => child.textContent ?? child).join(""); },
+    append(...children) { this.children.push(...children); },
+    addEventListener(event, callback) { this[event] = callback; },
+    setAttribute() {},
+  });
+  const map = { loose: [], ...page.waitMap(items([
+    task("check", { topic: "alpha", title: "Проверка", assignee: "dot", state: "blocked" }),
+    task("check", { topic: "beta", title: "Проверка", assignee: "sonnet", state: "blocked" }),
+  ]), "") };
+  const box = el("div");
+  drawWaits(box, map, { el, mark: () => el("span"), opened: new Set() });
+  const grid = box.children.find(child => child.cls === "asks");
+  const ownership = grid.children.map(({ children: [button, details] }) => {
+    assert.equal(details.hidden, true);
+    button.click();
+    assert.equal(details.hidden, false);
+    return details.children[0].children.slice(0, 2).map(line => line.textContent);
+  }).sort((a, b) => a[0].localeCompare(b[0]));
+  assert.deepEqual(ownership, [["alpha", "dot"], ["beta", "sonnet"]]);
 });
 
 test("long cards and open details do not overlap any other placed card", () => {

@@ -78,7 +78,26 @@ pub(super) fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                         | "AHAP_USERIO_PRINCIPAL_ID"
                 )
         }
-        _ => false,
+        _ => generic_adapter_env(name),
+    }
+}
+
+// Only this reserved adapter-private namespace crosses to a generic runner.
+fn generic_adapter_env(name: &str) -> bool {
+    name.strip_prefix("AHAP_ADAPTER_").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    })
+}
+
+#[test]
+fn generic_env_does_not_override_runner_identity_or_loader() {
+    for (name, allowed) in [
+        ("AHAP_ADAPTER_ENDPOINT", true), ("AHAP_ADAPTER_", false),
+        ("AHAP_ADAPTER_bad", false), ("AHAP_ADAPTER_X=Y", false),
+        ("AHAP_HARNESS", false), ("LD_PRELOAD", false), ("HOME", false),
+    ] {
+        assert_eq!(allowed_adapter_env("new-adapter", name), allowed, "{name}");
     }
 }
 

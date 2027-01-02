@@ -3,7 +3,7 @@ import * as React from "react";
 import { LimitPeek } from "./quota-panel.js";
 
 /** Разделы сайта: название, пояснение и место в меню. Чистые данные, общие для меню и заголовков. */
-export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "resources" | "search" | "machines" | "disks" | "statistics" | "quota" | "logs" | "projects" | "settings";
+export type SectionId = "chat" | "unfinished" | "questions" | "workflows" | "jobs" | "resources" | "search" | "machines" | "disks" | "statistics" | "quota" | "logs" | "projects" | "skills" | "settings";
 
 export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   chat: { label: "Чаты", lead: "Разговоры с агентами на всех машинах." },
@@ -19,6 +19,7 @@ export const SECTIONS: Record<SectionId, { label: string; lead: string }> = {
   quota: { label: "Лимиты", lead: "Сколько осталось у подписок и на что ушло." },
   logs: { label: "Журнал", lead: "Что происходит внутри пастуха прямо сейчас." },
   projects: { label: "Проекты", lead: "Какие модели и среды можно запускать в каждом проекте." },
+  skills: { label: "Расширения", lead: "Хуки, скиллы и MCP-серверы на одной странице." },
   settings: { label: "Настройки", lead: "Как пастух раздаёт дела и что ему разрешено." },
 };
 
@@ -68,7 +69,7 @@ export const createApi = (send: typeof fetch = (path, init) => fetch(path, init)
 export const NAVIGATION_GROUPS: readonly (readonly NavigationId[])[] = [
   ["new", "chat", "questions", "unfinished", "workflows", "jobs", "resources"],
   ["search", "machines", "disks", "statistics", "quota", "logs"],
-  ["projects", "settings", "menu"],
+  ["projects", "skills", "settings", "menu"],
 ];
 /** На телефоне внизу помещаются пять кнопок, остальное открывает «Ещё». */
 export const PHONE_NAVIGATION: readonly NavigationId[] = ["chat", "questions", "new", "unfinished", "menu"];
@@ -91,7 +92,7 @@ export const PAGE_PATHS = {
   projects: "/projects",
   settings: "/settings",
   harnesses: "/harnesses",
-  hooks: "/hooks",
+  skills: "/skills",
   autopilot: "/autopilot",
   autocontinue: "/autocontinue",
   "launch-policy": "/launch-policy",
@@ -102,21 +103,24 @@ export const pagePath = (page: HerderPage): string => PAGE_PATHS[page];
 /** Какой пункт меню подсветить для адреса страницы. */
 export function sectionOfPage(page: string): SectionId {
   if (page in SECTIONS) return page as SectionId;
-  return ["harnesses", "hooks"].includes(page) ? "settings" : "chat";
+  if (page === "hooks") return "skills";
+  return page === "harnesses" ? "settings" : "chat";
 }
 export const sectionHref = (id: SectionId, _path = "/"): string => pagePath(id);
 
-export const SETTINGS_TABS = ["projects", "settings", "harnesses", "hooks"] as const;
+export const SETTINGS_TABS = ["projects", "settings", "harnesses", "skills"] as const;
 export const AUTOMATION_PAGES = ["autocontinue", "autopilot", "launch-policy"] as const;
 export type HerderPage = SectionId | (typeof SETTINGS_TABS)[number] | (typeof AUTOMATION_PAGES)[number];
 
 export const pageFromSearch = (search: string): HerderPage => {
   const page = new URLSearchParams(search).get("page");
-  return ["statistics","search","machines","disks","projects","settings","harnesses","hooks","jobs","resources","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
+  if (page === "hooks") return "skills";
+  return ["statistics","search","machines","disks","projects","settings","harnesses","skills","jobs","resources","workflows","unfinished","questions","autopilot","autocontinue","launch-policy","logs","quota"].includes(page || "") ? page as HerderPage : "chat";
 };
 
 export const pageFromLocation = (pathname: string, search: string): HerderPage => {
   if (pathname === "/") return pageFromSearch(search);
+  if (pathname === "/hooks") return "skills";
   const entry = (Object.entries(PAGE_PATHS) as [HerderPage, string][]).find(([, path]) => path === pathname);
   return entry?.[0] ?? "chat";
 };
@@ -172,6 +176,7 @@ const paths: Record<NavigationId, string> = {
   machines: "M3 4h18v12H3ZM8 21h8M12 16v5",
   search: "M10.5 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15ZM16 16l5 5",
   projects: "M3 6h7v6H3ZM14 6h7v6h-7ZM3 16h7v4H3ZM14 16h7v4h-7Z",
+  skills: "M8 3h8v5h5v8h-5v5H8v-5H3V8h5Z",
   settings: "M4 6h16M4 12h16M4 18h16M8 3v6M16 9v6M10 15v6",
   quota: "M4 18a8 8 0 1 1 16 0M12 18l4-6",
   logs: "M4 4h16v12H4ZM8 20h8M12 16v4M7 8h10M7 12h6",
