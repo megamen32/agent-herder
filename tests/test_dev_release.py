@@ -52,6 +52,40 @@ class DevReleaseTests(unittest.TestCase):
             plan = MODULE.rollback_plan(args)
             self.assertEqual(plan["blue"], blue); self.assertEqual(plan["rollbackTo"], old)
 
+    def test_rollback_rejects_an_intervening_current_revision_before_using_receipt(self):
+        with tempfile.TemporaryDirectory() as raw:
+            catalog = Path(raw)
+            blue, old, attempted = "c" * 40, "b" * 40, "a" * 40
+            (catalog / "releases" / blue).mkdir(parents=True)
+            (catalog / "releases" / old).mkdir()
+            (catalog / "current").symlink_to(catalog / "releases" / blue)
+            (catalog / "node-config.json").write_text(json.dumps({"sourceSha": blue}))
+            backup = catalog / "rollback" / f"{old}-before-{blue[:8]}"
+            backup.mkdir(parents=True)
+            (backup / "node-config.json").write_text(json.dumps({"sourceSha": old, "runtime": "rust-http"}))
+            (catalog / "ci-receipts").mkdir()
+            (catalog / "ci-receipts" / f"{blue}.rust.json").write_text(
+                json.dumps({"state": "completed", "sha": blue, "backup": str(backup)})
+            )
+            # The input supplied by the wrapper is the candidate it attempted,
+            # even if a different release has since become current.
+            args = MODULE.parser().parse_args(["--catalog", raw, "rollback"])
+            args.expect_current = attempted
+            with self.assertRaisesRegex(RuntimeError, "rollback_current_revision_changed"):
+                MODULE.rollback_plan(args)
+            self.assertEqual(MODULE.current_sha(catalog), blue)
+            matching = MODULE.parser().parse_args(["--catalog", raw, "rollback", "--expect-current", blue])
+            plan = MODULE.rollback_plan(matching)
+            command = MODULE.promote_command(matching, plan["rollbackTo"], plan["blue"])
+            self.assertEqual(command[command.index("--previous-sha") + 1], blue)
+            # A stale config file must not defeat the fence when the live
+            # selector changed, even if it still names the expected revision.
+            (catalog / "current").unlink()
+            (catalog / "current").symlink_to(catalog / "releases" / old)
+            with self.assertRaisesRegex(RuntimeError, "rollback_current_revision_changed"):
+                MODULE.rollback_plan(matching)
+            self.assertEqual(MODULE.current_sha(catalog), old)
+
     def test_status_does_not_call_rollback_release_green(self):
         with tempfile.TemporaryDirectory() as raw:
             catalog = Path(raw); blue, old = "b" * 40, "a" * 40
