@@ -15,6 +15,7 @@ struct Said { id: String, role: &'static str, text: String }
 /// died at its click: that one could not have come back on its own.
 struct Chat {
     clicks: AtomicUsize,
+    reads: AtomicUsize,
     route: String,
     said: Mutex<Vec<Said>>,
     landing: Mutex<Option<String>>,
@@ -25,6 +26,7 @@ impl Chat {
     fn new(route: String, landing: Option<&str>, unreceipted: usize) -> Self {
         Self {
             clicks: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
             route,
             said: Mutex::new(vec![
                 Said { id: "prior".into(), role: "user", text: "PRIOR".into() },
@@ -50,6 +52,7 @@ impl Chat {
 
     /// What a read of the chat shows.
     fn rows(&self) -> Value {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         let said = self.said.lock().unwrap();
         json!({"id":REMOTE,"messages":said.iter()
             .map(|m| json!({"id":m.id,"role":m.role,"text":m.text,"create_time":null,"model":null})).collect::<Vec<_>>()})
@@ -159,6 +162,12 @@ async fn lost_answer() {
     let confirmed = call(&mut first, "getSessionMessages", &json!({"id":REMOTE,"confirmMessageId":"native-1"})).await.unwrap();
     assert_eq!(confirmed[0]["nativeMessageId"], "native-1");
     assert_eq!(confirmed.as_array().unwrap().len(), 1);
+    let reads = browser.reads.load(Ordering::SeqCst);
+    for malformed in [Value::Null, json!(""), json!(" "), json!(42)] {
+        let refused = call(&mut first, "getSessionMessages", &json!({"id":REMOTE,"confirmMessageId":malformed})).await;
+        assert_eq!(refused, Err(RpcError::Invalid));
+    }
+    assert_eq!(browser.reads.load(Ordering::SeqCst), reads, "malformed confirmations do not read history");
     let refused = call(&mut first, "getSessionMessages", &json!({"id":REMOTE,"confirmMessageId":"unknown-fixture-message"})).await;
     assert_eq!(refused, Err(RpcError::Invalid));
     // The answer never reaches herder, and the runner restarts.
@@ -166,6 +175,12 @@ async fn lost_answer() {
     drop(first);
 
     let mut second = started(chat_config(home.path(), browser.clone())).await;
+    let reads = browser.reads.load(Ordering::SeqCst);
+    let confirmed = call(&mut second, "getSessionMessages", &json!({"id":REMOTE,"confirmMessageId":"native-1"})).await.unwrap();
+    assert_eq!(confirmed[0]["nativeMessageId"], "native-1");
+    assert_eq!(confirmed.as_array().unwrap().len(), 1);
+    assert!(browser.reads.load(Ordering::SeqCst) > reads, "a receipt cache miss consults history");
+
     let admission = call(&mut second, "getMessageAdmission", &json!({"id":REMOTE,"inputId":"lost-answer"}))
         .await
         .expect("a ChatGPT runner answers the admission of its own sends");
