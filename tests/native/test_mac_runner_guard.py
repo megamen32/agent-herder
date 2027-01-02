@@ -50,6 +50,54 @@ class MacRunner(unittest.TestCase):
         self.assertIsNone(watch.candidate({**run, "pull_requests": [{"number": 47}]}, job, pr, 4, NOW))
         self.assertIsNone(watch.candidate(run, job, pr, 4, NOW + timedelta(seconds=91)))
 
+    def test_standing_batch_requires_independent_current_provenance(self):
+        # Facts stand for separate GitHub reads, not a manifest supplied by the job.
+        base, head, joined, tree, tip = (letter * 40 for letter in "abcde")
+        run = {"event": "push", "id": 71, "run_attempt": 1, "head_sha": tip,
+               "head_branch": "integration", "path": ".github/workflows/integration-ci.yml",
+               "status": "in_progress", "head_repository": {"id": 4}}
+        job = {"name": f"fleet / Mac request {ARM} batch {tip} false false",
+               "status": "in_progress", "started_at": NOW.isoformat()}
+        member = {"number": 45, "head": head, "repository_id": 4,
+                  "merge": joined, "tree": tree}
+        proof = {"main": base, "integration": tip,
+                 "manifest": {"base": base, "group": [[45, head]], "members": [member],
+                              "tree": tree},
+                 "commit": {"sha": tip, "parents": [joined], "tree": tree},
+                 "pulls": [{"number": 45, "state": "open", "draft": False,
+                            "head": {"sha": head, "repo": {"id": 4}},
+                            "base": {"ref": "main", "repo": {"id": 4}}}],
+                 "joins": [{"sha": joined, "parents": [base, head], "tree": tree}],
+                 "owner_id": 12,
+                 "receipt": {"state": "success", "creator": {"id": 12},
+                             "context": "mac-ci / batch-provenance", "sha": tip,
+                             "description": tree}}
+        receipt = watch.candidate(run, job, proof, 4, NOW)
+        self.assertIsNotNone(receipt, "an exact independently witnessed batch should be eligible")
+        self.assertEqual(receipt["source"], tip)
+        self.assertEqual(receipt["key"], f"mac-ci/{ARM}/71/1")
+        for path, replacement in [(("pulls", 0, "head", "repo", "id"), 9),
+                                  (("pulls", 0, "head", "sha"), "f" * 40),
+                                  (("integration",), "f" * 40),
+                                  (("main",), "f" * 40),
+                                  (("receipt", "creator", "id"), 99),
+                                  (("receipt", "sha"), "f" * 40),
+                                  (("receipt", "description"), "f" * 40),
+                                  (("joins", 0, "tree"), "f" * 40),
+                                  (("commit", "parents"), ["f" * 40]),
+                                  (("manifest", "group"), [[46, head]]),
+                                  (("receipt",), None)]:
+            other = copy.deepcopy(proof)
+            section = other
+            for key in path[:-1]:
+                section = section[key]
+            section[path[-1]] = replacement
+            with self.subTest(path=path):
+                self.assertIsNone(watch.candidate(run, job, other, 4, NOW))
+        self.assertIsNone(watch.candidate({**run, "head_branch": "random"}, job, proof, 4, NOW))
+        self.assertIsNone(watch.candidate({**run, "path": ".github/workflows/arbitrary.yml"}, job, proof, 4, NOW))
+        self.assertIsNone(watch.candidate(run, job, proof, 4, NOW + timedelta(seconds=91)))
+
     def test_capacity_is_native_named_idle_with_disk_headroom(self):
         free = 32 * worker.GIB
         self.assertTrue(worker.eligible("arm64", ARM, free, True))
