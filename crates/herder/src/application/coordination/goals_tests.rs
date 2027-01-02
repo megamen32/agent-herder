@@ -333,7 +333,7 @@ fn start_brief_names_committed_marks_only_under_mentioned_paths() {
     git(&["-c", "user.name=CI fixture", "-c", "user.email=ci@invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
     let store = ChannelStore::new(&store_dir);
     std::fs::create_dir_all(&store_dir).unwrap();
-    let models = json!({"projects":{"p":{"sizes":{"S":["Dot"]},"folder":repo}},"places":{"Dot":{"instance":"pro100"}}});
+    let models = json!({"sizes":{"S":["Dot"]},"projects":{"p":{"folder":repo}},"places":{"Dot":{"instance":"pro100"}}});
     std::fs::write(store_dir.join("worker-models.json"), models.to_string()).unwrap();
     let context = Context::now("mcp:test".into()).unwrap();
     let invoke = |tool, mut args: Value| {

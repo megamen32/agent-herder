@@ -33,7 +33,11 @@ fn edit_paths(input: &Value) -> Vec<&str> {
             }
         }
     } else if matches!(tool, "apply_patch" | "patch") {
-        if let Some(patch) = args["patch"].as_str().or_else(|| args.as_str()) {
+        if let Some(patch) = args["command"]
+            .as_str()
+            .or_else(|| args["patch"].as_str())
+            .or_else(|| args.as_str())
+        {
             for line in patch.lines() {
                 for prefix in [
                     "*** Update File: ",
@@ -62,14 +66,111 @@ fn valid_path(path: &str) -> bool {
     !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
 }
 
-fn scanner(cwd: &Path, path: &str, deadline: Instant) -> Option<String> {
-    if !cwd.is_absolute() || !valid_path(path) || Instant::now() >= deadline {
+// Some deployed Ubuntu hosts still ship Python 3.10 as `python3`. Pick an
+// installed 3.11+ interpreter without executing a project's shim or using uv
+// to download anything during a hook.
+fn python_in(managed: Option<&Path>) -> Option<std::path::PathBuf> {
+    let managed = managed.filter(|path| path.is_absolute());
+    for minor in (11..=15).rev() {
+        let version = format!("3.{minor}");
+        for root in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
+            let path = Path::new(root).join(format!("python{version}"));
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        let platform = format!("-{}-{}-", std::env::consts::OS, std::env::consts::ARCH);
+        let prefix = format!("cpython-{version}{platform}");
+        if let Some(path) = managed
+            .map(|dir| {
+                dir.join(prefix + "gnu")
+                    .join(format!("bin/python{version}"))
+            })
+            .filter(|path| path.is_file())
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn mentioned_paths<'a>(parts: &[&'a str]) -> Vec<&'a str> {
+    let mut paths = Vec::new();
+    for (index, fragment) in parts.iter().flat_map(|text| text.split('`').enumerate()) {
+        let quoted = index % 2 == 1;
+        let words = if quoted {
+            vec![fragment.trim()]
+        } else {
+            fragment.split_whitespace().collect()
+        };
+        for word in words {
+            let word = word.trim_matches(|c| {
+                matches!(
+                    c,
+                    '(' | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | ':'
+                        | ','
+                        | ';'
+                        | '!'
+                        | '?'
+                )
+            });
+            let word = if quoted {
+                word
+            } else {
+                word.trim_end_matches('.')
+            };
+            if valid_path(word)
+                && !word.contains("://")
+                && !word.starts_with("//")
+                && (quoted
+                    || word.contains(['/', '.'])
+                    || matches!(word, "Dockerfile" | "Makefile"))
+                && !paths.contains(&word)
+            {
+                paths.push(word);
+                if paths.len() == MAX_PATHS {
+                    return paths;
+                }
+            }
+        }
+    }
+    paths
+}
+
+pub(in crate::application) fn brief(
+    cwd: &Path,
+    parts: &[&str],
+    deadline: Instant,
+) -> Option<String> {
+    let paths = mentioned_paths(parts);
+    scanner(cwd, &["list", "--brief"], &paths, deadline).filter(|text| !text.is_empty())
+}
+
+fn scanner(cwd: &Path, mode: &[&str], paths: &[&str], deadline: Instant) -> Option<String> {
+    if !cwd.is_absolute() || paths.is_empty() || Instant::now() >= deadline {
         return None;
     }
     let mut file = tempfile::tempfile().ok()?;
-    let mut command = Command::new("python3");
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let managed = home
+        .as_deref()
+        .map(|home| home.join(".local/share/uv/python"));
+    let python = python_in(managed.as_deref()).unwrap_or_else(|| "python3".into());
+    let mut command = Command::new(python);
     command
-        .args(["-I", "-B", "-c", SCANNER, "touch", "--", path])
+        .args(["-I", "-B", "-c", SCANNER])
+        .args(mode)
+        .arg("--")
+        .args(paths)
         .current_dir(cwd)
         .env("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin")
         .env("GIT_CONFIG_COUNT", "2")
@@ -126,7 +227,7 @@ fn scanner(cwd: &Path, path: &str, deadline: Instant) -> Option<String> {
 fn advice(cwd: &Path, paths: &[&str], deadline: Instant) -> String {
     paths
         .iter()
-        .filter_map(|path| scanner(cwd, path, deadline))
+        .filter_map(|path| scanner(cwd, &["touch"], &[*path], deadline))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
@@ -157,7 +258,7 @@ mod tests {
             ("mcp__Edit", json!({"file_path":"old.py"}), vec![]),
             (
                 "apply_patch",
-                json!({"patch":"*** Update File: old.py\n+*** Add File: not-a-header\n*** Move to: new.py"}),
+                json!({"command":"*** Update File: old.py\n+*** Add File: not-a-header\n*** Move to: new.py"}),
                 vec!["new.py", "old.py"],
             ),
             ("write", json!({"filePath":"bad\nname"}), vec![]),
@@ -167,6 +268,17 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn only_item_path_mentions_are_candidates() {
+        assert_eq!(
+            mentioned_paths(&[
+                "Edit `directory with space/old.rs` and (fresh.py).",
+                "Then ./src/. See https://example.com/a."
+            ]),
+            ["directory with space/old.rs", "fresh.py", "./src/"]
+        );
     }
 
     #[test]

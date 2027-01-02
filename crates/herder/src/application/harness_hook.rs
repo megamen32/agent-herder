@@ -1,5 +1,5 @@
 //! One hook entry point; local effects are bounded and the plan is pure.
-mod ci_marks;
+pub(in crate::application) mod ci_marks;
 mod hand_out_watch;
 mod plan;
 mod process;

@@ -229,13 +229,23 @@ async fn common_pre_edit_hook_warns_about_a_committed_frozen_path() {
     git(&["-c", "user.name=CI fixture", "-c", "user.email=ci@invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base"]);
     let parts: Vec<_> = plan::builtins().into_iter()
         .filter(|part| part.id == "ci-marks").collect();
-    let answer = route(
-        json!({"hook_event_name":"PreToolUse","tool_name":"Edit","cwd":repo,
-            "tool_input":{"file_path":"old.py"}}),
-        dir.path(), &parts, Profile::Claude, dir.path(), None, |_,_,_| false
-    ).await;
-    assert!(answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").contains("new.py"),
-        "missing replacement: {answer}");
-    assert!(answer["hookSpecificOutput"]["permissionDecision"].is_null());
-    assert!(answer["decision"].is_null());
+    for (profile, tool_name, tool_input, warned) in [
+        (Profile::Claude, "Edit", json!({"file_path":"old.py"}), true),
+        (Profile::Codex, "apply_patch", json!({"command":"*** Begin Patch\\n*** Update File: old.py\\n*** End Patch"}), true),
+        (Profile::Claude, "Edit", json!({"file_path":"unmarked.py"}), false),
+    ] {
+        let answer = route(
+            json!({"hook_event_name":"PreToolUse","tool_name":tool_name,"cwd":repo,
+                "tool_input":tool_input}),
+            dir.path(), &parts, profile, dir.path(), None, |_,_,_| false
+        ).await;
+        if warned {
+            assert!(answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("").contains("new.py"),
+                "missing replacement: {answer}");
+        } else {
+            assert_eq!(answer, json!({}));
+        }
+        assert!(answer["hookSpecificOutput"]["permissionDecision"].is_null());
+        assert!(answer["decision"].is_null());
+    }
 }

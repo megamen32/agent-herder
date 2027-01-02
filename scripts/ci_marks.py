@@ -357,6 +357,25 @@ def touch_lines(marks: list[Mark], path: str) -> list[str]:
     ]
 
 
+def brief_lines(marks: list[Mark], selected: list[str], tree: Tree) -> list[str]:
+    duplicates = Counter(mark.ident for mark in marks)
+    paths = [*selected, *(path for path in tree if path != MANIFEST)]
+    lines = []
+    for mark in marks:
+        if problems_of(mark, duplicates):
+            continue
+        path = next((path for path in paths if scope_of(mark, path)), None)
+        if path is None and mark.path == MANIFEST:
+            path = next((pattern for pattern in mark.paths
+                         if any(pattern.startswith(path + "/") for path in selected)), None)
+        if path is None:
+            continue
+        replacement = " ".join(mark.keys.get("to", "").split())
+        line = f"CI mark {mark.ident}: {path} is marked {mark.kind}"
+        lines.append(line + (f"; new work goes to {replacement}." if replacement else "."))
+    return lines
+
+
 def line_edits(base: Tree, head: Tree, paths: set[str]) -> list[Edit]:
     edits = []
     for path in sorted(paths):
@@ -576,7 +595,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("scan").add_argument("--json", action="store_true")
-    commands.add_parser("list").add_argument("path", nargs="?")
+    listing = commands.add_parser("list")
+    listing.add_argument("--brief", action="store_true", help=argparse.SUPPRESS)
+    listing.add_argument("paths", nargs="*")
     commands.add_parser("touch").add_argument("path")
     pr = commands.add_parser("pr")
     pr.add_argument("base", nargs="?", default="HEAD~1")
@@ -592,10 +613,10 @@ def main(argv: list[str] | None = None) -> int:
     def revision(ref: str) -> str:
         return git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
 
-    def tree(commit: str, cache: dict[str, str | None], paths: tuple[str, ...] = ()) -> Tree:
+    def tree(commit: str, cache: dict[str, str | None], paths: tuple[str, ...] = (), *, recursive: bool = False) -> Tree:
         entries = {}
         selection = ("--", *paths) if paths else ()
-        recursion = () if paths else ("-r",)
+        recursion = ("-r",) if recursive or not paths else ()
         for record in git("--literal-pathspecs", "ls-tree", *recursion, "-z", "--full-tree", commit, *selection).split(b"\0"):
             if not record:
                 continue
@@ -663,21 +684,29 @@ def main(argv: list[str] | None = None) -> int:
                 base = git("merge-base", revision(args.base), head).decode().strip()
                 blocked = show_findings(base, head, args.text)
             return args.violation_exit_code if blocked else 0
-        if args.command == "touch":
+        brief = args.command == "list" and args.brief
+        if args.command == "touch" or brief:
             root = Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve()
-            try:
-                path = Path(args.path).resolve().relative_to(root).as_posix()
-            except ValueError:
+            selected = []
+            for candidate in args.paths if brief else (args.path,):
+                try:
+                    path = Path(candidate).resolve().relative_to(root).as_posix()
+                except (ValueError, OSError, RuntimeError):
+                    continue
+                if path != "." and path not in selected:
+                    selected.append(path)
+            if not selected:
                 return 0
-            if path == ".":
-                return 0
-            # A pre-edit hint only needs the manifest and the exact candidate file.
-            # Do not scan unrelated blobs or execute future tests on this fast path.
-            snapshot = tree(head, cache, (MANIFEST, path))
+            # Read only requested scopes plus the manifest, and never run future tests.
+            snapshot = tree(head, cache, (MANIFEST, *selected), recursive=brief)
             marks, _ = collect_marks(snapshot)
-            for line in touch_lines(marks, path):
+            lines = (brief_lines(marks, selected, snapshot) if brief
+                     else touch_lines(marks, selected[0]))
+            for line in lines:
                 print(line)
             return 0
+        if args.command == "list" and len(args.paths) > 1:
+            listing.error("list expects at most one path unless --brief is used")
         snapshot = tree(head, cache)
         marks, _ = collect_marks(snapshot)
         repo = PurePosixPath(git("rev-parse", "--show-toplevel").decode().strip()).name
@@ -685,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "scan" and args.json:
             print(json.dumps(report))
         else:
-            for line in list_lines(report, marks, getattr(args, "path", None)):
+            for line in list_lines(report, marks, args.paths[0] if args.command == "list" and args.paths else None):
                 print(line)
     except Exception as exc:
         detail = exc.stderr.decode(errors="replace").strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)

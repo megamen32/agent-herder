@@ -66,6 +66,18 @@ class PureTests(unittest.TestCase):
                     else:
                         self.assertEqual(result.stdout, "")
 
+            brief = subprocess.run(
+                [sys.executable, ci.__file__, "list", "--brief", "--",
+                 "old.py", "other.py", "nested", "fresh.py", "../outside.py"],
+                cwd=root, env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(brief.stderr, "")
+            self.assertEqual(set(brief.stdout.splitlines()), {
+                "CI mark old: old.py is marked frozen; new work goes to new.py.",
+                "CI mark other: other.py is marked no-new-use; new work goes to new.",
+                "CI mark legacy: nested/legacy.py is marked remove; new work goes to replacement.py.",
+            })
+
     def test_parse_line_and_validate(self):
         mark = ci.parse_line('//! CI-MARK frozen old size=S to="new API" -- fake=key -- rest', "x.rs", 7)
         self.assertEqual((mark.kind, mark.ident, mark.path, mark.line), ("frozen", "old", "x.rs", 7))

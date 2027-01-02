@@ -668,6 +668,7 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                     .iter().filter_map(hand_out::refusal_letter).collect();
                 let common = lessons::read(lessons::COMMON);
                 let mut start = Vec::new();
+                let mut marks_deadline = None;
                 let mut held = Vec::new();
                 for topic in &hand_out::fair(topics, ctx.now_ms) {
                     let parallel = hand_out::limit(&models, topic, picked.is_some(), requested);
@@ -684,8 +685,24 @@ pub fn call(store: &ChannelStore, name: &str, args: Value, ctx: &Context,
                             .filter(|path| std::path::Path::new(path).is_dir()).map(str::to_owned)
                     };
                     let fitting = lessons::fitting(topic, lessons::read(topic), &common);
-                    start.extend(hand_out::startable(resolve, &channel, topic, &models, parallel,
-                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), &fitting, &mut slots));
+                    let offered = hand_out::startable(resolve, &channel, topic, &models, parallel,
+                        ctx.now_ms, args.run_id.as_deref().unwrap_or(&ctx.new_id), &fitting, &mut slots);
+                    for mut item in offered {
+                        if let Some(task) = channel.tasks.get(&key(&item.id)) {
+                            let deadline = *marks_deadline.get_or_insert_with(|| {
+                                std::time::Instant::now() + std::time::Duration::from_millis(800)
+                            });
+                            if let Some(marks) = crate::application::harness_hook::ci_marks::brief(
+                                std::path::Path::new(&item.folder),
+                                &[&task.goal.text, task.goal.check.as_deref().unwrap_or_default()],
+                                deadline,
+                            ) {
+                                item.prompt.push_str("\n\nCI marks under paths mentioned in this item:\n");
+                                item.prompt.push_str(&marks);
+                            }
+                        }
+                        start.push(item);
+                    }
                 }
                 return Ok(json!({"start": start, "held": held, "letters": letters}));
             }
