@@ -78,10 +78,14 @@ export function verdict(pull: Pick<GitPull, "state" | "checks">): "green" | "red
 const AFRESH = "\n\nAn earlier try of another model did not solve this. Begin anew from the newest main branch in a fresh worktree; leave its branch and PR alone and do not read them.";
 
 type Held = { topic: string; id: string; me: string; run_id: string };
-export function deadRunNote(item: Held, run: any): string | undefined {
-  if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`
-      || !["failed", "cancelled"].includes(run?.state)) return;
-  const error = run.error || run.result?.error || "no error recorded";
+const completedGraceMs = 30 * 60000;
+// A completed run still holding an item has lost its answer. Waiting and interrupted runs remain live.
+export function deadRunNote(item: Held, run: any, nowMs = 0): string | undefined {
+  if (!item.me.startsWith("herder-hands-") || item.me !== `herder-hands-${item.run_id}`) return;
+  const lost = run?.state === "completed" && Number.isSafeInteger(run.updated_at_ms)
+    && run.updated_at_ms >= 0 && nowMs - run.updated_at_ms > completedGraceMs;
+  if (!["failed", "cancelled"].includes(run?.state) && !lost) return;
+  const error = run.error || run.result?.error || (lost ? "ended without an answer for this item" : "no error recorded");
   const text = typeof run.result === "string" ? run.result : JSON.stringify(run.result ?? "");
   const pr = text.match(/https:\/\/github\.com\/[^\s)]+\/pull\/\d+/)?.[0];
   return `Hand-out run ${item.run_id} ended ${run.state}: ${error}${pr ? `; PR ${pr}` : ""}`;
@@ -103,14 +107,17 @@ const longestLook = 20 * 3600000; // below the day after which an item in work c
 
 async function graded(url: string): Promise<"green" | "red" | undefined> {
   const until = await now() + longestLook;
+  let previousEmpty = false;
   for (let delay = firstLook; await now() < until; delay = Math.min(delay * 2, rarest)) {
     await sleep(delay);
     try {
       const pull = await git({ op: "pull", url }), said = verdict(pull);
       if (said) return said;
-      // Checks are listed within minutes, even in a long queue: a repository without any gives no verdict.
-      if (delay > firstLook && !pull.checks.passed && !pull.checks.pending.length) return undefined;
-    } catch (_) { /* the next look reads it */ }
+      // Two consecutive successful reads without any checks give no verdict; an error or pending checks breaks the streak.
+      const empty = !pull.checks.passed && !pull.checks.pending.length;
+      if (previousEmpty && empty) return undefined;
+      previousEmpty = empty;
+    } catch (_) { previousEmpty = false; }
   }
   return undefined;
 }
@@ -569,7 +576,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
   for (const item of list.held ?? []) {
     try {
       const run = (await herder("workflow_status", { run_id: item.run_id }))?.run;
-      const note = deadRunNote(item, run);
+      const note = deadRunNote(item, run, run?.state === "completed" ? await now() : 0);
       if (note) await call("goal_set", { topic: item.topic, id: item.id, me: item.me, state: "open", note });
     } catch (_) { /* Unknown run state is not evidence that its item is abandoned. */ }
   }

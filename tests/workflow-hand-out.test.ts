@@ -62,6 +62,20 @@ test.each([
   expect(sets.some(set => set.state === "open" && set.assignee === "" && set.due)).toBe(checked === "nothing");
 });
 
+test.each([
+  [new Error("offline"), checks(0), checks(1)],
+  [checks(0), new Error("offline"), checks(0), checks(1)],
+  [checks(0), checks(0, [], ["fast"]), checks(0), checks(1)],
+])("draft checks need two consecutive empty reads before giving up, %#", async (...looks) => {
+  const exec = vi.fn(async () => ({ exitCode: 0, stderr: "", stdout: "" }));
+  vi.stubGlobal("exec", exec);
+  const { answer, asked, git } = await follow([...looks], false, [{ ...done, checked: "nothing" }]);
+  expect(answer.outcome).toBe("done");
+  expect(asked).toHaveLength(1);
+  expect(exec).toHaveBeenCalledTimes(1);
+  expect(git).toHaveBeenCalledTimes(looks.length);
+});
+
 test("an item that others wait for ends with the merge, without a model", async () => {
   const open = { state: "OPEN" };
   const { answer, asked, git, sleep } = await follow([open, new Error("offline"), open, { state: "MERGED" }], true);
@@ -195,6 +209,30 @@ test("next pass reopens only a failed hand-out run and records its error and PR"
   expect(sets).toEqual([{
     topic: "p", id: "dead", me: "herder-hands-dead-run", state: "open",
     note: "Hand-out run dead-run ended failed: workflow read broke; PR https://github.com/team/project/pull/8",
+  }]);
+});
+
+test("only a still-held completed run older than its grace is recovered", async () => {
+  const time = 3_600_000;
+  vi.stubGlobal("now", async () => time);
+  const statuses = {
+    stale: { state: "completed", updated_at_ms: time - 30 * minutes - 1, result: pr },
+    edge: { state: "completed", updated_at_ms: time - 30 * minutes },
+    young: { state: "completed", updated_at_ms: time - 1 },
+    missing: { state: "completed" },
+    future: { state: "completed", updated_at_ms: time + 1 },
+    waiting: { state: "waiting", updated_at_ms: 0 },
+    interrupted: { state: "interrupted", updated_at_ms: 0 },
+    foreign: { state: "completed", updated_at_ms: 0 },
+  };
+  const holders = Object.keys(statuses).map(id => ({
+    topic: "p", id, me: id === "foreign" ? "herder-hands-other" : `herder-hands-${id}`, run_id: id,
+  }));
+  const { sets, asked } = await run([], [], undefined, holders, statuses);
+  expect(asked).toHaveLength(0);
+  expect(sets).toEqual([{
+    topic: "p", id: "stale", me: "herder-hands-stale", state: "open",
+    note: `Hand-out run stale ended completed: ended without an answer for this item; PR ${pr}`,
   }]);
 });
 
