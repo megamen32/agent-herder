@@ -287,12 +287,10 @@ impl WorkflowApplication {
         let Some(host) = &self.host else {
             return;
         };
-        let Some(port) = (if dispatch["remote"] == true {
+        let port = if dispatch["remote"] == true {
             FLEET.get()
         } else {
             Some(&host.deliver)
-        }) else {
-            return;
         };
         let idle_key = idle_delivery_pending(dispatch).then(|| {
             dispatch["idle_delivery_key"]
@@ -308,6 +306,22 @@ impl WorkflowApplication {
         ) else {
             return;
         };
+        let deadline = idle_key
+            .is_none()
+            .then(|| delivery_receipt_deadline(call, dispatch))
+            .flatten();
+        use super::ask_accepted::reconcile::hand_out_readback;
+        let hand_out_deadline = deadline.filter(|_| {
+            hand_out_readback::applies(call, dispatch)
+                && super::ask_accepted::delivery_uncertain(dispatch)
+        });
+        if hand_out_deadline.is_some() {
+            if !hand_out_readback::read_due(dispatch, unix_ms()) {
+                return;
+            }
+        } else if port.is_none() {
+            return;
+        }
         let inflight_key = format!("receipt:{id}:{}", call.key);
         {
             let mut inflight = self
@@ -328,46 +342,50 @@ impl WorkflowApplication {
             journal.clone(),
             call.clone(),
         );
-        let port = Arc::clone(port);
+        let port = port.cloned();
         let identity = host.identity.clone();
         let request = catalog::Request::Deliver(catalog::Deliver::Receipt {
             session_ref: session_ref.to_owned(),
             request_key: request_key.to_owned(),
             reconcile: true,
         });
-        let deadline = idle_key
-            .is_none()
-            .then(|| delivery_receipt_deadline(&call, dispatch))
-            .flatten();
         let receipt_key = request_key.to_owned();
         let receipt_session = session_ref.to_owned();
         let expected_dispatch = dispatch.clone();
-        let observation_port = if idle_key.is_none() && dispatch["ask_delivery_baseline"].is_object() {
-            if dispatch["remote"] == true { Some(Arc::clone(&port)) } else { host.reads.get().cloned() }
+        let observation_port = if idle_key.is_none()
+            && (hand_out_deadline.is_some() || dispatch["ask_delivery_baseline"].is_object())
+        {
+            if dispatch["remote"] == true { port.clone() } else { host.reads.get().cloned() }
         } else {
             None
         };
         tokio::spawn(async move {
-            let read = port.call(&identity, request);
-            let response = match deadline {
-                Some(deadline) => tokio::time::timeout(
-                    Duration::from_millis(receipt_look_ms(deadline, unix_ms())),
-                    read,
-                )
-                .await
-                .ok()
-                .flatten(),
-                None => read.await,
+            let response = if let Some(port) = port {
+                let read = port.call(&identity, request);
+                match (hand_out_deadline, deadline) {
+                    // A slow receipt source must not starve the independent
+                    // session read, even when the caller allowed a long wait.
+                    (Some(_), _) => tokio::time::timeout(Duration::from_secs(20), read)
+                        .await.ok().flatten(),
+                    (_, Some(deadline)) => tokio::time::timeout(
+                        Duration::from_millis(receipt_look_ms(deadline, unix_ms())), read,
+                    ).await.ok().flatten(),
+                    _ => read.await,
+                }
+            } else {
+                None
             };
             let answered = response.is_some();
             let mut rejected_original = false;
+            let mut proved_absent = false;
             let original_baseline = idle_key.is_none() && expected_dispatch["ask_delivery_baseline"].is_object();
-            if let Some(content) = response.filter(|result| !original_baseline || result.is_error != Some(true))
+            let strict = hand_out_deadline.is_some() || original_baseline;
+            if let Some(content) = response.filter(|result| !strict || result.is_error != Some(true))
                 .and_then(|result| result.structured_content)
-                .filter(|content| !original_baseline ||
+                .filter(|content| !strict ||
                     super::ask_accepted::reconcile::coherent_receipt(content, &receipt_session, &receipt_key)) {
                 if let Some(failure) = content.get("turn_failure").filter(|v| crate::error::admitted_turn_failure(v)
-                    && (!original_baseline || super::ask_accepted::reconcile::admitted_receipt(&content))) {
+                    && (!strict || super::ask_accepted::reconcile::admitted_receipt(&content))) {
                     if application.save_failed_admission(&id,&call,generation,&receipt_key,failure,true) {
                         application.fail_ask_with_retry(&id,&source,&journal,&call,&format!("deliver failed after admission: {}",failure["reason"]),false,None);
                     }
@@ -389,12 +407,13 @@ impl WorkflowApplication {
                     } else if content["found"] == false {
                         application.settle_idle_delivery(&id, &call.key, &idle_key, None);
                     }
-                } else if let Some(turn_id) = turn_id.filter(|_| !rejected && (!original_baseline || super::ask_accepted::reconcile::admitted_receipt(&content))) {
+                } else if let Some(turn_id) = turn_id.filter(|_| !rejected && (!strict || super::ask_accepted::reconcile::admitted_receipt(&content))) {
                     let _ = application.jobs.update(&id, |job| {
-                        if expected_dispatch["ask_delivery_baseline"].is_object()
-                            && (!poll_matches(job, &call.key, &expected_dispatch)
-                                || !job.result.as_ref().is_some_and(|result|
-                                    result["generations"][&call.key].as_u64().unwrap_or_default() == generation))
+                        if strict && (!poll_matches(job, &call.key, &expected_dispatch)
+                            || !job.result.as_ref().is_some_and(|result|
+                                result["generations"][&call.key].as_u64().unwrap_or_default() == generation
+                                && result["dispatch"][&call.key]["delivery_key"] == receipt_key
+                                && result["dispatch"][&call.key]["awaiting_receipt"] == true))
                         {
                             return;
                         }
@@ -408,6 +427,10 @@ impl WorkflowApplication {
                             dispatch["last_activity_at"] = json!(unix_ms());
                         }
                     });
+                } else if hand_out_deadline.is_some() {
+                    proved_absent = hand_out_readback::receipt_proves_absence(
+                        &content, &receipt_session, &receipt_key,
+                    );
                 } else if rejected && (!original_baseline || super::ask_accepted::reconcile::proves_no_send(&content)) {
                     rejected_original = true;
                     if expected_dispatch["ask_delivery_baseline"].is_object() {
@@ -445,6 +468,13 @@ impl WorkflowApplication {
                         );
                     }
                 }
+            }
+            if let Some(deadline) = hand_out_deadline {
+                application.recover_hand_out_delivery(&id, &source, &journal, &call,
+                    &expected_dispatch, generation, &receipt_key, deadline, proved_absent,
+                    observation_port.as_ref(), &identity).await;
+                application.finish_host_operation(&inflight_key);
+                return;
             }
             if !rejected_original && let Some(read_port) = observation_port {
                 application.observe_uncertain_ask(&id, &call, &expected_dispatch, generation,

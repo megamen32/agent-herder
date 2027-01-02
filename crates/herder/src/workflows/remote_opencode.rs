@@ -7,6 +7,22 @@ fn finished_row(row: &Value) -> bool {
             || (!row["completed"].is_null() && !row["terminal_failure"].is_null()))
 }
 
+/// Native stop evidence belongs to the observed prompt, not just the latest
+/// idle turn. Owner projections carry the same parent link under another name.
+pub(super) fn observed_stop(state: &str, row: &Value, prompt: &str) -> bool {
+    matches!(state, "idle" | "completed" | "finished")
+        && row["role"] == "assistant"
+        && row["phase"] == "stop"
+        && row["partial"] != true
+        && row["endTurn"] != false
+        && row.get("completionStatus").is_none_or(|status| status == "finished_successfully")
+        && ["parent_id", "nativeParentMessageId"].iter()
+            .all(|field| row[*field].is_null() || row[*field] == prompt)
+        && (row["parent_id"] == prompt && row["completed"].as_f64().zip(row["created"].as_f64())
+            .is_some_and(|(end, start)| end >= start)
+            || row["nativeParentMessageId"] == prompt)
+}
+
 pub(super) fn normalize(status: &mut Value, messages: &mut Value, turn: Option<&str>) -> bool {
     let Some(turn) = turn else { return false };
     if messages["page"]["ended_message_ids"].is_array() || status["cacheMiss"] == "no_mounted_tab" {
@@ -51,6 +67,28 @@ pub(super) fn normalize(status: &mut Value, messages: &mut Value, turn: Option<&
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn observed_open_code_stop_uses_native_parent_and_completion() {
+        let prompt = "msg_prompt";
+        let native = json!({"role":"assistant","phase":"stop","partial":false,
+            "created":10.0,"completed":11.0,"parent_id":prompt});
+        let projected = json!({"role":"assistant","phase":"stop","nativeParentMessageId":prompt});
+        for row in [native.clone(), projected] {
+            assert!(observed_stop("idle", &row, prompt));
+            assert!(!observed_stop("running", &row, prompt));
+            assert!(!observed_stop("idle", &row, "different"));
+            let mut partial = row;
+            partial["partial"] = json!(true);
+            assert!(!observed_stop("idle", &partial, prompt));
+        }
+        let mut unfinished = native.clone();
+        unfinished["completed"] = Value::Null;
+        assert!(!observed_stop("idle", &unfinished, prompt));
+        let mut contradictory = native;
+        contradictory["nativeParentMessageId"] = json!("different");
+        assert!(!observed_stop("idle", &contradictory, prompt));
+    }
 
     #[test]
     fn mail_during_ask_keeps_the_json_answer() {

@@ -17,6 +17,7 @@ pub(super) use pace::fair;
 pub(super) use accounts::{Refused, Slots};
 
 mod pr;
+pub(crate) mod receipt_notice;
 pub(super) use pr::{ASK_PR, pr_ask};
 
 /// Every start has its own id, so a second run cannot take over an item.

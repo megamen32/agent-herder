@@ -4,6 +4,9 @@
 use super::super::*;
 use std::collections::HashSet;
 
+#[path = "ask_reconcile/hand_out_readback.rs"]
+pub(in crate::workflows) mod hand_out_readback;
+
 pub(in crate::workflows) const LATEST_LIMITATION: &str =
     "Показаны последние сообщения. Прежний API не предоставляет курсор для проверки полноты истории.";
 const SOURCE: &str = "message_page_after_baseline";
@@ -22,8 +25,13 @@ fn message_id(row: &Value) -> Option<&str> {
 }
 
 fn timestamp(row: &Value) -> Option<u64> {
-    let at = chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str()?).ok()?;
-    u64::try_from(at.timestamp_millis()).ok()
+    if let Some(raw) = row["timestamp"].as_str() {
+        let at = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+        return u64::try_from(at.timestamp_millis()).ok();
+    }
+    // The scoped OpenCode read serializes native milliseconds as a JSON float.
+    let at = row["created"].as_f64()?;
+    (row["timestamp"].is_null() && (0.0..u64::MAX as f64).contains(&at)).then_some(at as u64)
 }
 
 fn row_digest(row: &Value) -> String {
@@ -32,7 +40,7 @@ fn row_digest(row: &Value) -> String {
 
 struct Page<'a> {
     scope: &'a str,
-    rows: &'a [Value],
+    rows: Vec<&'a Value>,
     complete: bool,
     tail_start: Option<usize>,
 }
@@ -53,6 +61,7 @@ fn page<'a>(value: &'a Value, requested: &str) -> Option<Page<'a>> {
     let complete = page["complete"].as_bool()?;
     if !page["next_cursor"].is_null() || !page["backwards_cursor"].is_null()
         || page["gap"] == true || page["omitted"] == true || page["truncated"] == true
+        || page["draft_history_unknown"] == true || value["wait"]["readsPaused"] == true
         || !complete && (page.get("next_cursor") != Some(&Value::Null)
             || page["limitations"] != json!([LATEST_LIMITATION])) {
         return None;
@@ -63,6 +72,17 @@ fn page<'a>(value: &'a Value, requested: &str) -> Option<Page<'a>> {
     if !rows.iter().all(|row| message_id(row).is_some_and(|id| unique.insert(id))) {
         return None;
     }
+    let mut rows: Vec<_> = rows.iter().collect();
+    // A native OpenCode page can be newest first; don't reorder arbitrary
+    // projections or sort away a gap in a malformed transcript.
+    if rows.iter().all(|row| row["created"].is_number() && row["timestamp"].is_null()) {
+        if rows.first().and_then(|row| timestamp(row)) > rows.last().and_then(|row| timestamp(row)) {
+            rows.reverse();
+        }
+        if !rows.windows(2).all(|pair| timestamp(pair[0]) <= timestamp(pair[1])) {
+            return None;
+        }
+    }
     let tail_start = match page.get("contiguous_tail_start") {
         None | Some(Value::Null) => None,
         Some(id) => Some(rows.iter().position(|row| message_id(row) == short_id(id))?),
@@ -70,10 +90,14 @@ fn page<'a>(value: &'a Value, requested: &str) -> Option<Page<'a>> {
     Some(Page {scope, rows, complete, tail_start})
 }
 
-fn capture_anchor(value: &Value, requested: &str, before_send_ms: u64) -> Option<Value> {
-    let page = page(value, requested)?;
+fn capture_anchor(value: &Value, requested: &str, before_send_ms: u64, fresh_child: bool) -> Option<Value> {
+    let Some(page) = page(value, requested) else {
+        // A confirmed new child and a timestamp saved before the very first
+        // send still permit a positive match after a failed pre-send read.
+        return (fresh_child && value.is_null()).then(|| json!({"scope":requested,"kind":"empty_latest"}));
+    };
     let mut previous = 0;
-    for row in page.rows {
+    for row in &page.rows {
         let at = timestamp(row)?;
         if at < previous || at > before_send_ms { return None; }
         previous = at;
@@ -84,17 +108,24 @@ fn capture_anchor(value: &Value, requested: &str, before_send_ms: u64) -> Option
         return Some(json!({"scope":page.scope,"kind":"message","id":message_id(row)?,
             "digest":row_digest(row),"at_ms":at}));
     }
-    page.complete.then(|| json!({"scope":page.scope,"kind":"empty"}))
+    if page.complete {
+        Some(json!({"scope":page.scope,"kind":"empty"}))
+    } else {
+        // A newly created child can have an empty legacy latest window before
+        // its first send. This anchors a positive match, never a proof of absence.
+        (fresh_child && page.tail_start.is_none()).then(|| json!({"scope":page.scope,"kind":"empty_latest"}))
+    }
 }
 
 /// Pure: one baseline, including an unavailable marker. It is bound to the actual transformed
 /// wire prompt and delivery identity; it is persisted before the first possible send.
 pub(in crate::workflows) fn baseline(
     value: &Value, requested: &str, key: &str, generation: u64, prompt_digest: &str, before_send_ms: u64,
+    fresh_child: bool,
 ) -> Value {
     json!({"delivery_key":key,"session_ref":requested,"generation":generation,
         "prompt_digest":prompt_digest,"before_send_ms":before_send_ms,
-        "anchor":capture_anchor(value, requested, before_send_ms)})
+        "anchor":capture_anchor(value, requested, before_send_ms, fresh_child)})
 }
 
 fn baseline_matches(baseline: &Value, requested: &str, key: &str, generation: u64, prompt_digest: &str) -> bool {
@@ -118,19 +149,20 @@ pub(in crate::workflows) fn reconcile(baseline: &Value, value: &Value, read_at_m
             let id = short_id(&anchor["id"])?;
             let index = page.rows.iter().position(|row| message_id(row) == Some(id))?;
             if page.tail_start.is_some_and(|start| start > index) { return None; }
-            let row = &page.rows[index];
+            let row = page.rows[index];
             let at = timestamp(row)?;
             if anchor["digest"] != row_digest(row) || anchor["at_ms"].as_u64() != Some(at) {
                 return None;
             }
             (&page.rows[index + 1..], at)
         }
-        "empty" if page.complete && page.tail_start.is_none() => (page.rows, 0),
+        "empty" if page.complete && page.tail_start.is_none() => (page.rows.as_slice(), 0),
+        "empty_latest" if page.tail_start.is_none() => (page.rows.as_slice(), 0),
         _ => return None,
     };
     let expected = baseline["prompt_digest"].as_str()?;
     let mut matching = None;
-    for row in suffix {
+    for &row in suffix {
         let at = timestamp(row)?;
         if at < previous_at || at > read_at_ms { return None; }
         previous_at = at;
@@ -286,8 +318,9 @@ impl WorkflowApplication {
         if saved["delivery_key"] == key {
             return baseline_matches(saved, session, key, generation, &prompt_digest);
         }
+        let fresh_child = hand_out_readback::fresh_child(call, dispatch, generation);
         let value = read_page(port, identity, session, wall_deadline(call, started_at)).await;
-        let evidence = baseline(&value, session, key, generation, &prompt_digest, unix_ms());
+        let evidence = baseline(&value, session, key, generation, &prompt_digest, unix_ms(), fresh_child);
         let mut admitted = false;
         let saved = self.jobs.update(id, |job| {
             if !exact_pending(job, call, session, generation) { return; }
@@ -423,7 +456,7 @@ mod tests {
         value
     }
 
-    fn saved() -> Value { baseline(&before(), SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000) }
+    fn saved() -> Value { baseline(&before(), SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000, false) }
 
     fn observed_dispatch() -> Value {
         let baseline = saved();
@@ -478,20 +511,52 @@ mod tests {
     #[test]
     fn empty_baseline_requires_complete_page_and_unavailable_marker_is_bound_to_key() {
         let mut empty = latest(vec![]);
-        let unknown = baseline(&empty, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000);
+        let unknown = baseline(&empty, SESSION, KEY, 3, &digest(PROMPT.as_bytes()), 1000, false);
         assert!(unknown["anchor"].is_null());
         let bad = latest(vec![row("later","user","old",200),row("earlier","assistant","old",100)]);
-        assert!(baseline(&bad,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000)["anchor"].is_null());
+        assert!(baseline(&bad,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000,false)["anchor"].is_null());
         assert!(baseline_matches(&unknown,SESSION,KEY,3,&digest(PROMPT.as_bytes())));
         assert!(!baseline_matches(&unknown,SESSION,"new-key",3,&digest(PROMPT.as_bytes())));
         assert!(!baseline_matches(&unknown,SESSION,KEY,4,&digest(PROMPT.as_bytes())));
         assert!(!baseline_matches(&unknown,SESSION,KEY,3,"different-prompt"));
         empty["page"]["complete"]=json!(true);
-        let known = baseline(&empty,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000);
+        let known = baseline(&empty,SESSION,KEY,3,&digest(PROMPT.as_bytes()),1000,false);
         let mut page = latest(vec![row("prompt","user",PROMPT,1100)]);
         assert!(reconcile(&known,&page,1300).is_none());
         page["page"]["complete"]=json!(true);
         assert_eq!(reconcile(&known,&page,1300).unwrap()["prompt_id"], "prompt");
+    }
+
+    #[test]
+    fn fresh_legacy_and_native_pages_can_prove_the_first_send_but_never_its_absence() {
+        let start = latest(vec![]);
+        let digest = digest(PROMPT.as_bytes());
+        let saved = baseline(&start, SESSION, KEY, 0, &digest, 1000, true);
+        assert!(reconcile(&saved, &start, 1300).is_none());
+        let mut read = latest(vec![row("prompt", "user", PROMPT, 1100)]);
+        assert_eq!(reconcile(&saved, &read, 1300).unwrap()["prompt_id"], "prompt");
+        let unavailable = baseline(&Value::Null, SESSION, KEY, 0, &digest, 1000, true);
+        assert_eq!(reconcile(&unavailable, &read, 1300).unwrap()["prompt_id"], "prompt");
+        let existing = baseline(&Value::Null, SESSION, KEY, 0, &digest, 1000, false);
+        assert!(reconcile(&existing, &read, 1300).is_none());
+        read["page"]["draft_history_unknown"] = json!(true);
+        assert!(reconcile(&saved, &read, 1300).is_none());
+        read["page"]["draft_history_unknown"] = json!(false);
+        read["wait"]["readsPaused"] = json!(true);
+        assert!(reconcile(&saved, &read, 1300).is_none());
+
+        let native_row = |id, role, text, at| json!({"id":id,"role":role,"text":text,"created":at});
+        let native = |messages: Vec<Value>| json!({"session_ref":SESSION,"page":{
+            "messages":messages,"next_cursor":null,"complete":true
+        }});
+        let anchor = native_row("old", "assistant", "previous work", 400.0);
+        let saved = baseline(&native(vec![anchor.clone()]), SESSION, KEY, 0, &digest, 1000, false);
+        let prompt = native_row("prompt", "user", PROMPT, 1100.0);
+        let answer = native_row("answer", "assistant", "done", 1200.0);
+        let newest_first = native(vec![answer.clone(), prompt.clone(), anchor.clone()]);
+        assert_eq!(reconcile(&saved, &newest_first, 1300).unwrap()["prompt_id"], "prompt");
+        let scrambled = native(vec![answer, anchor, prompt]);
+        assert!(reconcile(&saved, &scrambled, 1300).is_none());
     }
 
     #[test]
