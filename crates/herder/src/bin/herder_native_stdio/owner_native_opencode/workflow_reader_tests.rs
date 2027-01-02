@@ -79,7 +79,7 @@ async fn check_opencode_reader(empty: bool, question_fixture: bool, parent_fixtu
                     if step >= 8 {
                         let mut final_row = answer("msg_answer", 3, "answer for the named prompt");
                         match step {
-                            8 => final_row["parentID"] = json!("msg_queued"),
+                            8 | 12 => final_row["parentID"] = json!("msg_queued"),
                             9 => final_row["parentID"] = json!("msg_user"),
                             11 => {
                                 final_row["parentID"] = json!("msg_queued");
@@ -89,27 +89,34 @@ async fn check_opencode_reader(empty: bool, question_fixture: bool, parent_fixtu
                             _ => {}
                         }
                         if path.contains("cursor=older") {
-                            json!({"data":[{"id":"msg_user","type":"user","text":"First",
-                                "time":{"created":1}}],"cursor":{"previous":null,"next":null}})
+                            let mut older = vec![json!({"id":"msg_user","type":"user","text":"First",
+                                "time":{"created":1}})];
+                            if step == 12 {
+                                older.insert(0, json!({"id":"msg_queued","type":"user","text":"Second",
+                                    "time":{"created":2}}));
+                            }
+                            json!({"data":older,"cursor":{"previous":null,"next":null}})
+                        } else if step == 12 {
+                            json!({"data":[final_row],"cursor":{"previous":null,"next":"older"}})
                         } else {
                             json!({"data":[final_row, {"id":"msg_queued","type":"user","text":"Second",
                                 "time":{"created":2}}],"cursor":{"previous":null,"next":"older"}})
                         }
                     } else {
-                    let mut rows = vec![answer("msg_plain", 2, "Waiting"),
-                        json!({"id":"msg_user","type":"user","text":"Work","time":{"created":1}})];
-                    if step >= 5 {
-                        rows[0] = json!({"id":"msg_question","type":"assistant","parentID":"msg_user","time":{"created":2},
-                            "content":[{"type":"tool","id":"tool_question","name":"question","state":{"status":"running"}}]});
-                    }
-                    if step == 1 {
-                        rows.insert(0, json!({"id":"msg_result","type":"synthetic","text":"<background-result />","time":{"created":4}}));
-                        rows.insert(0, answer("msg_final", 5, r#"{"ok":true}"#));
-                    }
-                    if empty {
-                        rows[0]["content"] = json!([]);
-                    }
-                    json!({"data":rows})
+                        let mut rows = vec![answer("msg_plain", 2, "Waiting"),
+                            json!({"id":"msg_user","type":"user","text":"Work","time":{"created":1}})];
+                        if step >= 5 {
+                            rows[0] = json!({"id":"msg_question","type":"assistant","parentID":"msg_user","time":{"created":2},
+                                "content":[{"type":"tool","id":"tool_question","name":"question","state":{"status":"running"}}]});
+                        }
+                        if step == 1 {
+                            rows.insert(0, json!({"id":"msg_result","type":"synthetic","text":"<background-result />","time":{"created":4}}));
+                            rows.insert(0, answer("msg_final", 5, r#"{"ok":true}"#));
+                        }
+                        if empty {
+                            rows[0]["content"] = json!([]);
+                        }
+                        json!({"data":rows})
                     }
                 }
                 _ => { status = "404 Not Found"; json!({}) }
@@ -137,7 +144,7 @@ async fn check_opencode_reader(empty: bool, question_fixture: bool, parent_fixtu
             assert!(first.last_assistant.is_none());
             assert!(first.outcome.unwrap().is_none());
         }
-        stage.store(8, SeqCst);
+        stage.store(12, SeqCst);
         let second = WorkflowCompletionReader::observe(&reader, "ses_fixture", Some("msg_queued"), None);
         assert!(second.terminal_turn);
         let answer = second.outcome.unwrap().unwrap();
