@@ -130,6 +130,9 @@ pub struct Task {
     pub area: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// Legacy open self-assignments are evidence of a take, not just an offer.
+    #[serde(skip)]
+    pub self_assigned: bool,
     /// A mailed hand-out is reserved even before its recipient confirms it.
     /// Rebuilt from the transfer lines, not from the recipient's name.
     #[serde(skip)]
@@ -315,17 +318,25 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         (None, Some(_)) => holder.or(Some(from.as_str())),
         (None, None) => holder,
     };
-    // The hand-out transfers an active hands item with an open, explicit
-    // self-assignment in the recipient's name (so no automatic letter fires).
+    let self_assigned = goal.state == GoalState::Open
+        && assignee.is_some()
+        && match &line.assignee {
+            Some(_) => assignee == Some(from.as_str()),
+            None => current.is_some_and(|task| {
+                task.self_assigned && task.assignee.as_deref() == assignee
+            }),
+        };
+    // Current offers are written by the holding hand-out; old journals
+    // instead record the offer as an open self-assignment by the recipient.
     let member_reservation = assignee.is_some_and(|to| {
         current.is_some_and(|task| {
-            (task.assignee.as_deref() == Some(to) && task.member_reservation)
+            (holder == Some(to) && task.member_reservation)
                 || (asked == Some(GoalState::Open)
-                    && line.assignee.is_some()
-                    && to == from.as_str()
+                    && assigned.is_some()
+                    && (holder == Some(from.as_str()) || to == from.as_str())
                     && task.goal.state == GoalState::Active
-                    && task.assignee.as_deref().is_some_and(super::super::hand_out::is_hands)
-                    && !super::super::hand_out::is_hands(to))
+                    && holder.is_some_and(hands)
+                    && !hands(to))
         })
     });
     let tries = line.tries.unwrap_or(if freed { 0 } else { current.map_or(0, |task| task.tries) });
@@ -355,6 +366,7 @@ pub fn next_task(current: Option<&Task>, line: TaskLine) -> Option<Task> {
         lead: kept(&line.lead, current.and_then(|task| task.lead.clone())),
         measure: super::measure::next_measure(current, line.measure),
         assignee: assignee.map(Into::into),
+        self_assigned,
         member_reservation,
         tries,
         due: kept(&line.due, current.and_then(|task| task.due.clone())),
@@ -410,12 +422,17 @@ fn held_by<'a>(channel: &Channel, current: Option<&'a Task>, line: &TaskLine, no
     let task = current.filter(|task| standing(channel, task, now_ms) != Standing::Free)?;
     let working = matches!(task.goal.state, GoalState::Active | GoalState::Blocked);
     let moves = matches!(line.goal.state, Some(GoalState::Active | GoalState::Open));
-    let taking = moves && line.assignee.is_none();
-    // A worker of the hand-out holds it for its run: a late answer of the one
-    // it was taken back from neither closes nor changes it.
+    let is_hands = super::super::hand_out::is_hands;
+    let self_assignment = line.assignee.as_ref() == Some(&line.goal.from) && !is_hands(&line.goal.from);
+    let implicit = line.assignee.is_none() || self_assignment;
+    let offering = line.goal.state == Some(GoalState::Open)
+        && is_hands(&line.goal.from)
+        && given(&line.assignee).is_some_and(|to| !is_hands(to));
+    let taking = (moves && implicit) || offering;
+    // Neither a late answer nor another hand-out offer can displace the holder.
     let says = line.goal.state.is_some() || line.goal.note.is_some();
-    let hands = |holder: &str| super::super::hand_out::is_hands(holder) && says && line.assignee.is_none();
-    let reserved = task.member_reservation && says && line.assignee.is_none();
+    let hands = |holder: &str| is_hands(holder) && says && implicit;
+    let reserved = task.member_reservation && says && (implicit || offering);
     task.assignee
         .as_deref()
         .filter(|holder| (reserved || (working && (taking || hands(holder)))) && *holder != line.goal.from)
@@ -525,6 +542,13 @@ pub fn decide_task(
     } else {
         follow::as_follower(current, line)
     };
+    // Explicitly taking a runnable item is a claim, even with no state or
+    // with an old client sending "open". Keep explicit results intact.
+    if matches!(line.goal.state, None | Some(GoalState::Open))
+        && line.assignee.as_ref() == Some(&line.goal.from)
+    {
+        line.goal.state = Some(GoalState::Active);
+    }
     if clears_hand_out_due(current, &line) {
         // Record the clear explicitly so rereads do not reinterpret older lines.
         line.due = Some(String::new());
@@ -593,10 +617,14 @@ pub fn decide_task(
     // An edit may free an item whose assignee was not told of it yet.
     let held = known.is_some_and(|task| standing(channel, task, clock.now_ms) == Standing::After);
     let blocked = next.goal.state == GoalState::Blocked;
+    // A hand-out offer uses its own brief in a separate, nonce-keyed letter.
+    let hand_out_offer = next.goal.state == GoalState::Open
+        && known.is_some_and(|task| task.assignee.as_ref() == Some(&from))
+        && super::super::hand_out::is_hands(&from);
     let asked = next
         .assignee
         .clone()
-        .filter(|to| ordinary && !blocked && *to != from && next.goal.state.open())
+        .filter(|to| ordinary && !blocked && !hand_out_offer && *to != from && next.goal.state.open())
         // Its letter comes when it is due, or when the items before it are closed.
         .filter(|_| !matches!(standing(channel, &next, clock.now_ms), Standing::Later | Standing::After))
         .filter(|to| held || known.and_then(|task| task.assignee.as_ref()) != Some(to));

@@ -406,9 +406,10 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
       asked += 1;
       const actions: any[] = [];
       const record = (kind: string, detail: unknown, atMs?: number) => actions.push({ kind, detail: String(detail ?? ""), atMs });
-      // Written in the member's name, so that herder sends no letter of its own: the one below is the only one.
-      await call("goal_set", { topic, me: member, id: start.id, state: "open", assignee: member });
-      record("goal_set active", `item=${start.id}; assignee=${member}`);
+      // The workflow makes the offer; only the member can acknowledge it.
+      const offered = await call("goal_set", { ...item, state: "open", assignee: member });
+      if (offered.heldBy) return { gone: true };
+      record("goal_set offer", `item=${start.id}; assignee=${member}`);
       const givenMs = await now();
       let reminded = false;
       const sent = await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: chosen.letter, nonce: letterNonce(start.id, givenMs, "") });
@@ -451,7 +452,7 @@ export default async function main(args: { takeMs?: number; quietMs?: number; lo
         record(`goal_list ${seen.step}`, seen.note);
         await call("goal_set", { ...item, state: "active", assignee: start.me, note: seen.note });
         if (seen.step === "done") return exportResult({ outcome: "done", result: seen.note, pr: seen.pr, member });
-        await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "log", text: seen.late, nonce: letterNonce(start.id, givenMs, "late") });
+        await call("mailbox_post", { topic: chosen.pick.topic, me: start.me, to: [member], tag: "important", text: seen.late, nonce: letterNonce(start.id, givenMs, "late") });
         record("mailbox_post hand-back", seen.late, await now());
         return { back: true, note: seen.note, ...(await exportResult({ outcome: "not_done", result: seen.note, member })) };
       }

@@ -408,6 +408,7 @@ async function member(looks: any[], answers: any[] = [], over: Record<string, an
   vi.stubGlobal("state", { list: async () => [], set: async () => {} });
   vi.stubGlobal("ask", async (prompt: string, options: any) => {
     if (options.schema.properties.exports) return { exports: [] };
+    calls.push(["ask", options.route]);
     asked.push({ prompt, route: options.route });
     return answers.shift();
   });
@@ -444,7 +445,7 @@ test("a Dot takes the item by one letter and closes it", async () => {
   const writes = calls.filter(([tool, args]) => tool === "goal_set" || tool === "mailbox_post").map(([tool, args]) => [tool, args]);
   expect(writes).toEqual([
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "active" }],
-    ["goal_set", { topic: "p", me: "pro100-dot", id: "a", state: "open", assignee: "pro100-dot" }],
+    ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "open", assignee: "pro100-dot" }],
     ["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "important", text: "Fix it\n\nHow to answer", nonce: "a-0" }],
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", state: "active", assignee: "herder-hands-1", note: "checked" }],
     ["goal_set", { topic: "p", me: "herder-hands-1", id: "a", answer: { outcome: "done", result: "checked", again: 0 } }],
@@ -454,14 +455,16 @@ test("a Dot takes the item by one letter and closes it", async () => {
 });
 
 test("a silent Dot gives the item back and the model hears what it reported", async () => {
-  const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 30 minutes.", late: "went on" }],
+  const stop = "The item a went on to another worker; stop working on it now.";
+  const { result, calls, asked } = await member([{ step: "back", note: "pro100-dot did not take it within 30 minutes.", late: stop }],
     [{ outcome: "done", result: "fixed" }]);
   expect(result).toEqual([{ id: "a", outcome: "done", dotActionExports: ["dot-actions-p-a-pro100-dot-1"] }]);
   expect(asked).toHaveLength(1);
   expect(asked[0].route).toEqual([{ instance: "oc", model: "glm", cwd: "/srv/p", retries: 2 }]);
   expect(asked[0].prompt).toContain("pro100-dot did not take it within 30 minutes.");
-  const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.tag === "log");
-  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "log", text: "went on", nonce: "a-0-late" }]]);
+  const late = calls.filter(([tool, args]) => tool === "mailbox_post" && args.nonce === "a-0-late");
+  expect(late).toEqual([["mailbox_post", { topic: "roadmap", me: "herder-hands-1", to: ["pro100-dot"], tag: "important", text: stop, nonce: "a-0-late" }]]);
+  expect(calls.indexOf(late[0])).toBeLessThan(calls.findIndex(([tool]) => tool === "ask"));
 });
 
 test("a head member has first refusal even with a measurement ladder", async () => {

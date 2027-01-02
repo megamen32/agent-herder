@@ -109,10 +109,36 @@ fn a_held_item_is_not_taken_by_accident() {
 }
 
 #[test]
+fn explicit_self_assignment_activates_but_an_offer_does_not() {
+    let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
+    let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
+    let (file, offered) = after(&file, TaskLine {
+        assignee: Some("pro100-dot".into()),
+        ..line("herder-hands-r", "x", Some(GoalState::Open))
+    });
+    assert_eq!((offered.task.goal.state, offered.asked), (GoalState::Open, None));
+    for (state, wanted) in [
+        (None, GoalState::Active),
+        (Some(GoalState::Open), GoalState::Active),
+        (Some(GoalState::Active), GoalState::Active),
+        (Some(GoalState::Blocked), GoalState::Blocked),
+        (Some(GoalState::Done), GoalState::Done),
+        (Some(GoalState::Cancelled), GoalState::Cancelled),
+    ] {
+        let (taken_file, taken) = after(&file, TaskLine {
+            assignee: Some("pro100-dot".into()),
+            ..if wanted == GoalState::Done { done("pro100-dot", "x") } else { line("pro100-dot", "x", state) }
+        });
+        assert_eq!(taken.task.goal.state, wanted, "{state:?}");
+        assert_eq!(fold(&taken_file).tasks["x"], taken.task);
+    }
+}
+
+#[test]
 fn a_late_answer_does_not_touch_an_item_the_hand_out_took_back() {
     let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
     let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
-    let given = TaskLine { assignee: Some("pro100-dot".into()), ..line("pro100-dot", "x", Some(GoalState::Open)) };
+    let given = TaskLine { assignee: Some("pro100-dot".into()), ..line("herder-hands-r", "x", Some(GoalState::Open)) };
     let (file, given) = after(&file, given);
     assert_eq!((given.task.assignee.as_deref(), given.asked.as_deref()), (Some("pro100-dot"), None), "given without a letter of its own");
     let back = TaskLine { assignee: Some("herder-hands-r".into()), ..line("herder-hands-r", "x", Some(GoalState::Active)) };
@@ -120,7 +146,8 @@ fn a_late_answer_does_not_touch_an_item_the_hand_out_took_back() {
     assert_eq!(back.task.assignee.as_deref(), Some("herder-hands-r"), "taken back while the member holds it");
     let mut said = line("pro100-dot", "x", None);
     said.goal.note = Some("half".into());
-    for late in [done("pro100-dot", "x"), line("pro100-dot", "x", Some(GoalState::Blocked)), said] {
+    let reclaim = TaskLine { assignee: Some("pro100-dot".into()), ..line("pro100-dot", "x", Some(GoalState::Open)) };
+    for late in [done("pro100-dot", "x"), line("pro100-dot", "x", Some(GoalState::Blocked)), said, reclaim] {
         let (_, late) = after(&file, late);
         assert_eq!((late.held_by.as_deref(), late.line), (Some("herder-hands-r"), None));
     }
@@ -130,44 +157,69 @@ fn a_late_answer_does_not_touch_an_item_the_hand_out_took_back() {
 
 #[test]
 fn the_next_mailed_member_keeps_the_offer_when_the_previous_one_answers_late() {
-    let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
-    let give = |file: &str, member: &str| {
-        let mut offer = line(member, "x", Some(GoalState::Open));
-        offer.assignee = Some(member.into());
-        offer.goal.at = Some("1970-01-01T00:00:00Z".into());
-        after(file, offer)
-    };
-    let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
-    let (file, _) = give(&file, "first");
-    let (file, _) = after(&file, TaskLine {
-        assignee: Some("herder-hands-r".into()),
-        ..line("herder-hands-r", "x", Some(GoalState::Active))
-    });
-    let (file, offered) = give(&file, "second");
-    assert_eq!(offered.task.assignee.as_deref(), Some("second"));
-    assert_eq!(offered.asked, None, "only the workflow sends the offer");
-    // Reload from the journal, including after the ordinary one-hour offer
-    // window: a letter reply could have taken the job without setting active.
-    let channel = fold(&file);
-    let clock = Clock { now_ms: ANSWER_MS + 1, ..CLOCK };
-    for late in [
-        line("first", "x", Some(GoalState::Active)),
-        line("first", "x", Some(GoalState::Blocked)),
-        done("first", "x"),
-    ] {
-        let late = decide_task(&channel, "roadmap", late, &clock).unwrap();
-        assert_eq!((late.held_by.as_deref(), late.line), (Some("second"), None));
-        assert_eq!(late.task.goal.state, GoalState::Open);
+    for legacy in [false, true] {
+        let (file, _) = after("", TaskLine { id: "x".into(), ..filed("lead", "one", None) });
+        let give = |file: &str, member: &str| {
+            let from = if legacy { member } else { "herder-hands-r" };
+            let mut offer = line(from, "x", Some(GoalState::Open));
+            offer.assignee = Some(member.into());
+            offer.goal.at = Some("1970-01-01T00:00:00Z".into());
+            let file = if legacy {
+                // Older hand-outs wrote in the member's name. Replay that
+                // journal line rather than submitting it as a new claim.
+                format!("{file}{}\n", render_entry(&Entry::Task(offer)))
+            } else {
+                let (file, offered) = after(file, offer);
+                assert_eq!(offered.held_by, None);
+                assert_eq!(offered.asked, None, "only the workflow sends the offer");
+                file
+            };
+            let channel = fold(&file);
+            let task = &channel.tasks["x"];
+            assert_eq!(task.assignee.as_deref(), Some(member));
+            assert_eq!(task.goal.state, GoalState::Open);
+            assert!(task.member_reservation);
+            assert_eq!(task.self_assigned, legacy, "a current offer is not an acceptance");
+            file
+        };
+        let (file, _) = after(&file, line("herder-hands-r", "x", Some(GoalState::Active)));
+        let file = give(&file, "first");
+        let (file, _) = after(&file, TaskLine {
+            assignee: Some("herder-hands-r".into()),
+            ..line("herder-hands-r", "x", Some(GoalState::Active))
+        });
+        let file = give(&file, "second");
+        // Reload after the ordinary one-hour offer window: a letter reply
+        // could have taken the job without setting active.
+        let channel = fold(&file);
+        let clock = Clock { now_ms: ANSWER_MS + 1, ..CLOCK };
+        for late in [
+            line("first", "x", Some(GoalState::Active)),
+            line("first", "x", Some(GoalState::Blocked)),
+            done("first", "x"),
+            TaskLine {
+                assignee: Some("first".into()),
+                ..line("first", "x", Some(GoalState::Open))
+            },
+            TaskLine {
+                assignee: Some("third".into()),
+                ..line("herder-hands-other", "x", Some(GoalState::Open))
+            },
+        ] {
+            let late = decide_task(&channel, "roadmap", late, &clock).unwrap();
+            assert_eq!((late.held_by.as_deref(), late.line), (Some("second"), None));
+            assert_eq!(late.task.goal.state, GoalState::Open);
+        }
+        let (_, taken) = after(&file, line("second", "x", Some(GoalState::Active)));
+        assert_eq!(taken.task.assignee.as_deref(), Some("second"));
+        assert_eq!(taken.task.goal.state, GoalState::Active);
+        let (file, handed_back) = after(&file, TaskLine {
+            assignee: Some("herder-hands-r".into()),
+            ..line("herder-hands-r", "x", Some(GoalState::Active))
+        });
+        assert_eq!(handed_back.task.assignee.as_deref(), Some("herder-hands-r"));
+        assert_eq!(fold(&file).tasks["x"], handed_back.task);
     }
-    let (_, taken) = after(&file, line("second", "x", Some(GoalState::Active)));
-    assert_eq!(taken.task.assignee.as_deref(), Some("second"));
-    assert_eq!(taken.task.goal.state, GoalState::Active);
-    let (file, handed_back) = after(&file, TaskLine {
-        assignee: Some("herder-hands-r".into()),
-        ..line("herder-hands-r", "x", Some(GoalState::Active))
-    });
-    assert_eq!(handed_back.task.assignee.as_deref(), Some("herder-hands-r"));
-    assert_eq!(fold(&file).tasks["x"], handed_back.task);
 }
 
 #[test]
