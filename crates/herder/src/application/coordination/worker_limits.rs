@@ -595,9 +595,10 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
     // The start never waits for the network: what is read now serves the next one.
     if needs_limits(&models) && !inputs::fresh(&file, TTL) {
         let draft = models.clone();
+        let refresh_root = root.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                snapshot(&root, &draft).await;
+                snapshot(&refresh_root, &draft).await;
             });
         } else {
             let _ = std::thread::Builder::new().spawn(move || {
@@ -605,7 +606,7 @@ pub(super) fn for_start(store: &ChannelStore, models: WorkerModels, now: i64) ->
                     .enable_all()
                     .build()
                 {
-                    runtime.block_on(snapshot(&root, &draft));
+                    runtime.block_on(snapshot(&refresh_root, &draft));
                 }
             });
         }
