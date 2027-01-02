@@ -259,3 +259,52 @@ fn serial_dependencies_add_measured_times_and_parallel_ones_wait_for_the_last() 
     assert_eq!(moscow(0).as_deref(), Some("01.01.1970 в 03:00 МСК"));
     assert_eq!(moscow(i64::MAX), None);
 }
+
+#[test]
+fn a_parallel_wait_names_the_controlling_prerequisite_in_any_order() {
+    let quick = ("Быстрое".into(), Some(5 * MINUTE));
+    let slow = ("Долгое".into(), Some(20 * MINUTE));
+    let unknown = ("Неясное".into(), None);
+    let tied = ("Альфа".into(), Some(20 * MINUTE));
+    for (dependencies, name, expected) in [
+        (vec![quick.clone(), slow.clone()], "Долгое", AboutWhen::Estimate { ms: 20 * MINUTE }),
+        (vec![slow.clone(), quick.clone()], "Долгое", AboutWhen::Estimate { ms: 20 * MINUTE }),
+        (vec![quick.clone(), unknown.clone()], "Неясное", AboutWhen::Unknown),
+        (vec![unknown, quick.clone()], "Неясное", AboutWhen::Unknown),
+        (vec![slow.clone(), tied.clone()], "Альфа", AboutWhen::Estimate { ms: 20 * MINUTE }),
+        (vec![tied, slow.clone()], "Альфа", AboutWhen::Estimate { ms: 20 * MINUTE }),
+    ] {
+        let why = decide(&Facts {
+            dependencies,
+            estimate: Some(MINUTE),
+            ..Facts::default()
+        }, 0).unwrap();
+        assert_eq!(why.name.as_deref(), Some(name), "{why:?}");
+        assert_eq!(why.about_when, expected, "{why:?}");
+        assert!(why.line.contains(&format!("«{name}»")), "{why:?}");
+        assert!(why.line.contains("другие зависимости"), "{why:?}");
+        assert!(!why.line.contains('\n'));
+    }
+
+    let later = Facts {
+        dependencies: vec![quick, slow],
+        estimate: Some(30 * MINUTE),
+        deferred: Some(Deferral {
+            who: "вы".into(),
+            date: Some(40 * MINUTE),
+            condition: None,
+            reason: None,
+        }),
+        ..Facts::default()
+    };
+    let why = decide(&later, 0).unwrap();
+    assert_eq!(why.name.as_deref(), Some("Долгое"));
+    assert_eq!(why.about_when, AboutWhen::Estimate { ms: 40 * MINUTE });
+    assert!(why.line.contains("более позднее ограничение"), "{why:?}");
+    assert!(why.line.contains("примерно"), "{why:?}");
+
+    let why = decide(&Facts { checks: true, ..later }, 0).unwrap();
+    assert_eq!(why.name.as_deref(), Some("Долгое"));
+    assert_eq!(why.about_when, AboutWhen::Unknown);
+    assert!(why.line.contains("другие условия"), "{why:?}");
+}
