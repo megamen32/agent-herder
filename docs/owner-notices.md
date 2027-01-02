@@ -37,6 +37,9 @@ open | answered | closed, whose, project, ring_at, options, chosen}`
 
 A turn of a session ended and it is quiet for `quiet_minutes` (default 3),
 with no further turn, no open question, no unfinished children or waits.
+Before publishing an otherwise eligible turn, the HTTP shell checks the
+canonical wait authority for that session. An active wait or stop suppresses
+the notice; an unavailable authority is logged and does not stop notices.
 
 - Title = the session's title, text = the first line of its last answer;
   ended by an error: «Закончилась с ошибкой: …».
@@ -49,9 +52,16 @@ with no further turn, no open question, no unfinished children or waits.
 - Optional extra `{summary, options:[{label, text}]}` from the thread
   «Подсказывать, как продолжить сессию»: the summary replaces the line, the
   options stand on the page. Without it the notice goes out plain; it never
-  waits longer than `extra_wait_seconds` (default 0). A chosen option comes
-  out of `Store::choose` once, to be delivered with `deliver_message` into the
-  session as the owner's message.
+  waits longer than `extra_wait_seconds` (default 0). The first tap reserves
+  the option on disk. A successful send response can mean only admission.
+  The notice closes only when the durable receipt for that session and
+  request key confirms delivery. «Проверить доставку» checks the receipt
+  before resubmitting and sends the same option only if the key is still unused.
+  A terminal failure shows its reason. A rejection with durable proof that
+  nothing was sent releases the reservation so the owner can select another
+  option; the rejected key is never submitted again. If a turn already took
+  the input and then failed, the reservation is kept: open the session to
+  inspect the result rather than resending from the notice.
 
 ## Channels (`fanout.rs`)
 
@@ -81,16 +91,17 @@ Read on every look, no restart needed; broken text gives the defaults.
 | `channels` | all on | Какие каналы включены |
 | `extra_wait_seconds` | 0 | Сколько ждать подсказку, как продолжить |
 
-## Standing cost (`look.rs`, `human_questions/shared.rs`)
+## Standing cost (`human_questions/shared.rs`, `human_questions/forms.rs`)
 
 The notice loop looks every 20 s. One question snapshot is shared between the
 loop and open pages: a snapshot younger than 15 s is handed out as it is, and
 an answer forgets it so the page never shows a question just answered
 (`shared.rs`, test `an_idle_minute_reads_the_sources_far_less_often`: 7 looks
-of an idle minute, at most 4 reads). The folder planner (`look::plan`, reread
-only folders whose sessions moved, a full look every 5 minutes; core test
-`an_idle_minute_costs_few_requests`, 57 requests down to 15) is not yet called
-inside the OpenCode source read: that is the next step.
+of an idle minute, at most 4 source reads). On each source read, OpenCode asks
+for forms only in folders with running sessions and stops paging as soon as
+those sessions are found (#2024, test `only_folders_of_running_sessions_are_asked`).
+Forms are read fresh in those folders: a running session can open a question
+without a change to its update stamp.
 
 ## In herder-http
 
@@ -140,15 +151,14 @@ behind a real listener, a fake owner that resolves a session and records
 deliveries. It checks: the owner's question rings once at once on every
 device; an unknown one once with the mark and never after «Не моя»; an
 agent's only after `agent_minutes`; one end notice for the owner's session
-and none for an agent's, unknown, stopped or old one; an answer closes the
-others; a chosen option is delivered once; a restart repeats nothing; a
+and none for a waiting, agent's, unknown, stopped or old one; an answer closes
+the others; a refused or admitted option stays open until confirmed and is
+delivered only once; a proved before-send rejection unlocks the other
+option without repeating the rejected key; a restart repeats nothing; a
 failing device holds up only itself.
 
 ## Left
 
-- Call the folder planner inside the OpenCode source read.
-- `waiting` of a session view is read from a `waiting` field of the row; no
-  owner fills it yet.
 - An index that lags may give the answer before the last one as the line of an
   end notice.
 

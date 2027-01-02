@@ -1,11 +1,12 @@
 //! HTTP of the owner notices, inside the owner-only cabinet router:
 //! the page «Вопросы» (both kinds), the settings, «Не моя», a chosen way to
 //! continue a finished session, and the summary from another thread.
+use super::continuation::{choice_action, delivery_action, ChoiceAction, DeliveryAction};
 use super::{super::{error, Error, Panel}, lock, views, Notices};
 use axum::{extract::State, http::StatusCode, routing::{get, post}, Json, Router};
 use herder::application::owner_notices::{
     finished::Extra,
-    model::{Choice, Settings},
+    model::{first_line, Choice, Settings, State as NoticeState, LINE_CHARS},
     page,
 };
 use serde::Deserialize;
@@ -97,31 +98,57 @@ struct Choose {
     index: usize,
 }
 
-/// The owner chose a way to continue: delivered once into that session as
-/// the owner's message. The request key is stable, so a repeat after an
-/// unknown outcome is the same delivery, never a second message.
+/// Reserve the option, read the exact receipt, and apply the resulting action.
 async fn choose(State(state): State<Notified>, Json(body): Json<Choose>) -> Result<Json<Value>, Error> {
     let notices = notices(&state)?;
-    let (choice, session): (Choice, String) = {
+    let (choice, session) = {
         let mut store = lock(&notices.store);
-        let notice = store.notice(&body.id).cloned().ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_notice"))?;
-        match store.choose(&body.id, body.index).map_err(|_| unavailable())? {
-            Some(choice) => (choice, notice.session),
-            // Chosen before: the same choice again repeats the same delivery.
-            None if notice.chosen == Some(body.index) => (notice.options[body.index].clone(), notice.session),
-            None => return Ok(Json(json!({"ok":false,"status":"already_closed"}))),
-        }
+        let notice = store.notice(&body.id).ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_notice"))?;
+        let session = notice.session.clone();
+        let choice = match choice_action(notice, body.index) {
+            ChoiceAction::CheckReceipt => notice.options[body.index].clone(),
+            ChoiceAction::Reserve => store.choose(&body.id, body.index).map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?,
+            ChoiceAction::AlreadyAnswered => return Ok(Json(json!({"ok":true,"status":"answered"}))),
+            ChoiceAction::Unavailable => return Ok(Json(json!({"ok":false,"status":"already_closed"}))),
+        };
+        (choice, session)
     };
     let (host, harness, id) = views::session_target(&session).ok_or_else(|| error(StatusCode::CONFLICT, "no_session"))?;
     let (panel, target) = state.panel.target(&harness, Some(host.as_str()), &id).await?;
-    let args = json!({
-        "session_ref": target["session_ref"],
-        "message": choice.text,
-        "request_key": format!("{}:{}", body.id, body.index),
-        "mode": "queue",
-    });
-    let result = panel.call("deliver_message", args).await?;
-    Ok(Json(json!({"ok":true,"status":"answered","receipt":result})))
+    let session_ref = target["session_ref"].as_str().ok_or_else(|| error(StatusCode::CONFLICT, "no_session"))?;
+    let key = format!("{}:{}", body.id, body.index);
+    let read_receipt = || panel.call("deliver_receipt", json!({"session_ref":session_ref,"request_key":key}));
+    // Check even after a new reservation: this key could have been rejected
+    // and released on a previous tap.
+    let mut receipt = read_receipt().await?;
+    let mut send_error = None;
+    if delivery_action(&receipt, session_ref, &key, true) == DeliveryAction::Submit {
+        send_error = panel.call("deliver_message", json!({
+            "session_ref": session_ref,
+            "message": choice.text,
+            "request_key": key,
+            "mode": "queue",
+        })).await.err();
+        // Both admission and errors can hide the actual result.
+        receipt = read_receipt().await?;
+    }
+    match delivery_action(&receipt, session_ref, &key, false) {
+        DeliveryAction::Settle => {
+            lock(&notices.store).settle(&body.id, NoticeState::Answered).map_err(|_| unavailable())?;
+            Ok(Json(json!({"ok":true,"status":"answered","receipt":receipt})))
+        }
+        DeliveryAction::Failed { reason, release_choice } => {
+            let can_choose_again = release_choice && lock(&notices.store)
+                .release_choice(&body.id, body.index).map_err(|_| unavailable())?;
+            Ok(Json(json!({"ok":false,"status":"failed","reason":first_line(reason, LINE_CHARS),
+                "can_choose_again":can_choose_again})))
+        }
+        DeliveryAction::Pending | DeliveryAction::Submit => match send_error {
+            Some(err) => Err(err),
+            None => Ok(Json(json!({"ok":false,"status":"pending"}))),
+        },
+    }
 }
 
 #[derive(Deserialize)]
