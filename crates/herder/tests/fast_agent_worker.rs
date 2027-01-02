@@ -174,6 +174,7 @@ print('ok')
     for (id, msg, status) in [
         (&a, "", "idle"),
         (&b, "", "idle"),
+        (&b, "missing", "failed"),
         (&b, "second", "idle"),
         (&cut, "firstcut", "idle"),
         (&a, "latercut", "idle"),
@@ -191,6 +192,13 @@ print('ok')
     ] {
         let key = json!({"id":id});
         let mut sent = Value::Null;
+        // A persisted native identity must not silently become a fresh
+        // session if its metadata cannot currently be verified.
+        let hidden = root.join("sessions/native-two/session.json");
+        let saved = hidden.with_extension("saved");
+        if msg == "missing" {
+            fs::rename(&hidden, &saved).unwrap();
+        }
         if !msg.is_empty() {
             sent = rpc("sendMessage", send(id, msg));
             assert_eq!(sent["ok"], true, "{sent}");
@@ -231,6 +239,15 @@ print('ok')
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(row["status"], status, "{row}");
+        if msg == "missing" {
+            assert_eq!(row["failure"], "FastAgent saved native session could not be verified; no prompt was sent", "{row}");
+            assert!(!fs::read_to_string(root.join("calls")).unwrap().lines().any(|line| line == "missing"));
+            let stored: Value = serde_json::from_slice(&fs::read(
+                root.join("herder-workers").join(id.as_str().unwrap()).join("session")
+            ).unwrap()).unwrap();
+            assert_eq!(stored["nativeId"], "native-two");
+            fs::rename(&saved, &hidden).unwrap();
+        }
         if matches!(msg, "firstcut" | "orphan") {
             let stored: Value = serde_json::from_slice(
                 &fs::read(
