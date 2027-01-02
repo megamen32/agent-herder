@@ -487,8 +487,13 @@ fn search_busy(_: i32) -> bool {
     let Some(budget) = crate::application::session_search_budget::current() else {
         return false;
     };
-    let Some(left) = budget.remaining() else { return false };
-    std::thread::sleep(left.min(Duration::from_millis(5)));
+    let Some(delay) = crate::application::session_search_budget::retry_delay(
+        budget.remaining(),
+        Duration::from_millis(5),
+    ) else {
+        return false;
+    };
+    std::thread::sleep(delay);
     budget.remaining().is_some()
 }
 

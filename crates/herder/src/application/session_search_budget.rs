@@ -78,6 +78,12 @@ pub fn checkpoint() -> Result<(), &'static str> {
     }
 }
 
+/// Pure policy for a SQLite busy retry. Missing or exhausted budgets stop;
+/// an active budget sleeps for at most the configured slice.
+pub(crate) fn retry_delay(remaining: Option<Duration>, max_delay: Duration) -> Option<Duration> {
+    remaining.filter(|left| !left.is_zero()).map(|left| left.min(max_delay))
+}
+
 fn stop_reason(expired: bool, caller_left: bool) -> Option<&'static str> {
     match (expired, caller_left) {
         (true, _) => Some("read_deadline"),
@@ -89,6 +95,19 @@ fn stop_reason(expired: bool, caller_left: bool) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_retry_policy_stops_without_a_live_budget_and_caps_active_waits() {
+        let slice = Duration::from_millis(5);
+        for (remaining, expected) in [
+            (None, None),
+            (Some(Duration::ZERO), None),
+            (Some(Duration::from_millis(2)), Some(Duration::from_millis(2))),
+            (Some(Duration::from_millis(20)), Some(slice)),
+        ] {
+            assert_eq!(retry_delay(remaining, slice), expected);
+        }
+    }
 
     #[test]
     fn distinguishes_abandonment_from_the_deadline() {
