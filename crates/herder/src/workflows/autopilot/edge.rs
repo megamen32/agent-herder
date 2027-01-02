@@ -18,6 +18,10 @@ impl DiscoveryEdge for WorkflowEdge<'_> {
         load_chat(&self.application.workflows, &self.selected.name, profile, chat, Some(self.selected.revision))
     }
 
+    fn prepare_tick(&self, record: &mut ChatRecord, now_ms: u64) -> io::Result<bool> {
+        super::restart_clock::prepare(self.application, record, now_ms)
+    }
+
     fn compare_and_set(&self, record: &ChatRecord, expected_version: CasToken) -> io::Result<bool> {
         if record.profile != self.profile || record.chat != self.chat {
             return Err(io::Error::other("autopilot chat identity mismatch"));
